@@ -720,6 +720,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn an_isolated_action_cannot_reach_imds_or_external_ip() {
+        if unprivileged() {
+            return;
+        }
+        let script = r#"
+for target in 169.254.169.254 1.1.1.1; do
+  if (exec 3<>"/dev/tcp/${target}/80") 2>/dev/null; then
+    echo "REACHED:${target}"
+    exit 1
+  fi
+done
+echo "BLOCKED"
+"#;
+        let (mut spec, _root) = sandboxed(script);
+        spec.isolate_network = true;
+        assert_eq!(stdout_of(spec).await, "BLOCKED\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn an_action_with_a_uid_of_its_own_signals_neither_the_worker_nor_another_action() {
         let Some(users) = crate::action_user::ActionUsers::for_this_process() else {
             return;

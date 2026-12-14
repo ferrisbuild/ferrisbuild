@@ -1,13 +1,13 @@
-//! The Mattermost post of a patch: one post per patch that ferris-ci edits as
-//! its runs progress, a section per revision (newest first, a job table
-//! with the same emojis and columns) and a hashtag that finds the post again
-//! after a restart. The whole state travels in the post's props.
+//! The Mattermost post of a patch: one post per patch that the Radicle CI
+//! broker edits as its runs progress, a section per revision (newest first, a
+//! job table with the same emojis and columns) and a hashtag that finds the
+//! post again after a restart. The whole state travels in the post's props.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-/// The props key holding [`Board`], next to the merge requests' `cosmos_ci`.
+/// The props key holding [`Board`], next to the merge requests' CI props key.
 pub const PROPS_KEY: &str = "ferris_ci";
 
 /// Mattermost refuses longer posts; older revisions shrink to fit.
@@ -33,7 +33,7 @@ pub struct Board {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RevisionRow {
     pub head: String,
-    /// When ferris-ci first saw it, to order revisions newest first.
+    /// When the broker first saw it, to order revisions newest first.
     pub seen_ms: u64,
     pub jobs: BTreeMap<String, JobRow>,
 }

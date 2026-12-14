@@ -1,0 +1,30 @@
+{
+  "unit": "forge_job",
+  "source": "gitlab_export",
+  "start": "2026-11-01T00:00:00Z",
+  "end": "2026-11-15T00:00:00Z",
+  "records": [
+    {"id": "1001", "started_at": "2026-11-01T01:00:00Z", "duration_ms": 60000, "status": "success"},
+    {"id": "1002", "started_at": "2026-11-02T01:00:00Z", "duration_ms": 120000, "status": "success"},
+    {"id": "1003", "started_at": "2026-11-03T01:00:00Z", "duration_ms": 180000, "status": "failed"},
+    {"id": "1004", "started_at": "2026-11-04T01:00:00Z", "duration_ms": 240000, "status": "canceled"},
+    {"id": "1005", "started_at": "2026-11-05T01:00:00Z", "duration_ms": 300000, "status": "running"},
+    {"id": "1006", "started_at": "2026-12-01T01:00:00Z", "duration_ms": 60000, "status": "success"}
+  ],
+  "node_groups": [
+    {
+      "nodegroup": "ci-runners",
+      "node_seconds": 7200.0,
+      "cold_starts": 7,
+      "hourly_rate": 0.25,
+      "instance_type": "m7g.8xlarge",
+      "zone": "us-east-1a"
+    },
+    {
+      "nodegroup": "rbe-workers",
+      "node_seconds": 3600.0,
+      "cold_starts": 3,
+      "cost_dollars": 0.5
+    }
+  ]
+}

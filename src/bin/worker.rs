@@ -17,6 +17,7 @@
 use rbe_core::exec_path::{self, ExecPathError};
 use rbe_core::grpc_credentials::{with_tls, BearerAuth};
 use rbe_core::output_limits::{inline_output_threshold, max_capture_size};
+use rbe_core::tenant::Tenant;
 use rbe_core::types::DigestInfo;
 use rbe_proto as proto;
 use rbe_storage::cas::backends::{DiskBackend, GrpcCasBackend};
@@ -95,6 +96,41 @@ const BLOB_CACHE_DIR: &str = "blob-cache";
 /// startup so it never counts against the volume.
 const LEGACY_CACHE_DIR: &str = "cas-cache";
 
+/// Network isolation policy of the worker (`FERRIS_WORKER_NETWORK` /
+/// `RBE_WORKER_NETWORK`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerNetworkMode {
+    /// Actions get network unless their platform sets `Network=off`.
+    On,
+    /// Actions run in an isolated network namespace unless their platform sets
+    /// `Network=on`.
+    Off,
+    /// Actions ALWAYS run in an isolated network namespace, ignoring
+    /// `Network=on`; startup fails closed if network isolation is unavailable.
+    Never,
+}
+
+impl WorkerNetworkMode {
+    fn parse(raw: Option<&str>) -> anyhow::Result<Self> {
+        match raw {
+            None | Some("on") => Ok(Self::On),
+            Some("off") => Ok(Self::Off),
+            Some("never") => Ok(Self::Never),
+            Some(other) => {
+                anyhow::bail!("FERRIS_WORKER_NETWORK must be on, off, or never, not {other:?}")
+            }
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Never => "never",
+        }
+    }
+}
+
 /// Worker settings, read from the environment once at startup.
 struct ResilientWorkerConfig {
     /// `WORKER_ID`, else `HOSTNAME`, else a random `worker-<uuid>`.
@@ -122,9 +158,8 @@ struct ResilientWorkerConfig {
     /// `FERRIS_WORKER_CACHE_MAX_GB`: size budget of the local blob cache, in
     /// GiB; least recently used blobs are evicted past it. `0` is unbounded.
     cache_max_gb: u64,
-    /// `FERRIS_WORKER_NETWORK`: `on` (the default) or `off`, the network access
-    /// of an action whose platform sets no `Network` property.
-    network_by_default: bool,
+    /// `FERRIS_WORKER_NETWORK`: `on` (the default), `off`, or `never`.
+    network_mode: WorkerNetworkMode,
     /// `FERRIS_WORKER_SANDBOX`: `off` (the default) or `bwrap`, which runs every
     /// action under the `bwrap` found on `PATH`.
     sandbox: Option<PathBuf>,
@@ -134,6 +169,9 @@ struct ResilientWorkerConfig {
     /// `FERRIS_WORKER_CGROUP_RESERVE_MB`: memory of the container kept for the
     /// worker itself, out of the actions' share.
     cgroup_reserve_bytes: u64,
+    /// `FERRIS_WORKER_MEMORY_MB`: explicit memory budget in MiB advertised at
+    /// registration, overriding cgroup / host detection when set and positive.
+    memory_mb: Option<i32>,
 }
 
 impl ResilientWorkerConfig {
@@ -147,11 +185,8 @@ impl ResilientWorkerConfig {
 
         let auth = BearerAuth::from_env("FERRIS_WORKER_TOKEN")
             .map_err(|e| anyhow::anyhow!("FERRIS_WORKER_TOKEN: {e}"))?;
-        let network_by_default = match rbe_core::env::var("FERRIS_WORKER_NETWORK").as_deref() {
-            Err(_) | Ok("on") => true,
-            Ok("off") => false,
-            Ok(other) => anyhow::bail!("FERRIS_WORKER_NETWORK must be on or off, not {other:?}"),
-        };
+        let network_mode =
+            WorkerNetworkMode::parse(rbe_core::env::var("FERRIS_WORKER_NETWORK").ok().as_deref())?;
         let sandbox = match rbe_core::env::var("FERRIS_WORKER_SANDBOX").as_deref() {
             Err(_) | Ok("off") => None,
             Ok("bwrap") => {
@@ -169,6 +204,7 @@ impl ResilientWorkerConfig {
             "FERRIS_WORKER_CGROUP_RESERVE_MB",
             DEFAULT_CGROUP_RESERVE_MB,
         ) << 20;
+        let memory_mb = rbe_core::env::parsed::<i32>("FERRIS_WORKER_MEMORY_MB").filter(|&m| m > 0);
 
         Ok(Self {
             worker_id,
@@ -193,10 +229,11 @@ impl ResilientWorkerConfig {
                 "FERRIS_WORKER_CACHE_MAX_GB",
                 DEFAULT_CACHE_MAX_GB,
             ),
-            network_by_default,
+            network_mode,
             sandbox,
             cgroups,
             cgroup_reserve_bytes,
+            memory_mb,
         })
     }
 }
@@ -210,15 +247,26 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .and_then(|path| path.canonicalize().ok())
 }
 
-/// Runs `/bin/true` in the sandbox, with and without network, so a worker
-/// that cannot sandbox fails at startup instead of failing every action.
-async fn check_sandbox(bwrap: &Path, workdir: &Path, user: Option<u32>) -> anyhow::Result<()> {
+/// Runs `/bin/true` in the sandbox so a worker that cannot sandbox fails at
+/// startup instead of failing every action. Under `WorkerNetworkMode::Never`
+/// only the network-isolated mode is exercised.
+async fn check_sandbox(
+    bwrap: &Path,
+    workdir: &Path,
+    user: Option<u32>,
+    network_mode: WorkerNetworkMode,
+) -> anyhow::Result<()> {
     let dir = workdir.join("sandbox-check");
     tokio::fs::create_dir_all(dir.join(".tmp")).await?;
     if let Some(user) = user {
         action_user::hand_over(&dir, user)?;
     }
-    for isolate_network in [false, true] {
+    let modes: &[bool] = if network_mode == WorkerNetworkMode::Never {
+        &[true]
+    } else {
+        &[false, true]
+    };
+    for &isolate_network in modes {
         let spec = ProcessSpec {
             program: "/bin/true".to_string(),
             args: Vec::new(),
@@ -250,6 +298,43 @@ async fn check_sandbox(bwrap: &Path, workdir: &Path, user: Option<u32>) -> anyho
     let _ = tokio::fs::remove_dir_all(&dir).await;
     for stream in ["stdout", "stderr"] {
         let _ = tokio::fs::remove_file(dir.with_extension(stream)).await;
+    }
+    Ok(())
+}
+
+/// Runs `/bin/true` with network namespace isolation when `bwrap` is off and
+/// `FERRIS_WORKER_NETWORK=never`, so the worker fails closed at startup if the
+/// kernel refuses network namespaces.
+async fn check_network_isolation(workdir: &Path) -> anyhow::Result<()> {
+    let dir = workdir.join("netns-check");
+    tokio::fs::create_dir_all(&dir).await?;
+    let spec = ProcessSpec {
+        program: "/bin/true".to_string(),
+        args: Vec::new(),
+        env: vec![("PATH".to_string(), DEFAULT_PATH.to_string())],
+        working_dir: dir.clone(),
+        timeout: Duration::from_secs(30),
+        isolate_network: true,
+        sandbox: None,
+        stdout_path: dir.with_extension("stdout"),
+        stderr_path: dir.with_extension("stderr"),
+        capture_limit: 64 * 1024,
+        cgroup_procs: None,
+    };
+    let outcome = process::run(spec, std::future::pending())
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("FERRIS_WORKER_NETWORK=never: network isolation unavailable: {e}")
+        })?;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    for stream in ["stdout", "stderr"] {
+        let _ = tokio::fs::remove_file(dir.with_extension(stream)).await;
+    }
+    if outcome.exit_code() != 0 {
+        anyhow::bail!(
+            "FERRIS_WORKER_NETWORK=never: network isolation probe exited with {}",
+            outcome.exit_code()
+        );
     }
     Ok(())
 }
@@ -308,11 +393,15 @@ impl Executions {
     }
 }
 
+type TenantCasIo = (Arc<Materializer>, Arc<OutputUploader>);
+
 struct ResilientRbeWorker {
     config: ResilientWorkerConfig,
     connection: Arc<Connection>,
+    cas_base: Arc<GrpcCasBackend>,
     materializer: Arc<Materializer>,
     output_uploader: Arc<OutputUploader>,
+    tenant_io: tokio::sync::Mutex<HashMap<Tenant, TenantCasIo>>,
     /// Set on SIGTERM; heartbeats then report `DRAINING`.
     draining: Arc<AtomicBool>,
     /// The actions' cgroups, when `FERRIS_WORKER_CGROUPS` set them up.
@@ -350,8 +439,9 @@ impl ResilientRbeWorker {
         );
         warm_up_blob_cache(blob_cache.clone());
 
-        let cas_backend: Arc<dyn CasBackend> =
+        let cas_base =
             Arc::new(GrpcCasBackend::new(&config.cas_endpoint, config.auth.clone()).await?);
+        let cas_backend: Arc<dyn CasBackend> = cas_base.clone();
         let materializer = Arc::new(Materializer::new(
             cas_backend.clone(),
             blob_cache,
@@ -362,13 +452,51 @@ impl ResilientRbeWorker {
         Ok(Self {
             config,
             connection,
+            cas_base,
             materializer,
             output_uploader,
+            tenant_io: tokio::sync::Mutex::new(HashMap::new()),
             draining: Arc::new(AtomicBool::new(false)),
             cgroups,
             action_users,
             cache_since,
         })
+    }
+
+    /// Materializer and output uploader scoped to `tenant_name`'s CAS
+    /// namespace (and isolated local blob cache subdirectory). Empty
+    /// `tenant_name` uses the default shared namespace.
+    async fn cas_io_for(&self, tenant_name: &str) -> Result<TenantCasIo, String> {
+        if tenant_name.is_empty() {
+            return Ok((self.materializer.clone(), self.output_uploader.clone()));
+        }
+        let tenant = Tenant::parse(tenant_name)
+            .ok_or_else(|| format!("Invalid assignment tenant {tenant_name:?}"))?;
+        let mut cache = self.tenant_io.lock().await;
+        if let Some(existing) = cache.get(&tenant) {
+            return Ok(existing.clone());
+        }
+        let tenant_cache_dir = PathBuf::from(&self.config.workdir)
+            .join("blob-cache-tenants")
+            .join(tenant.as_str());
+        let blob_cache = Arc::new(
+            DiskBackend::with_max_size(tenant_cache_dir, self.config.cache_max_gb)
+                .await
+                .map_err(|e| format!("Failed to open blob cache for tenant {tenant}: {e}"))?
+                .without_fsync(),
+        );
+        warm_up_blob_cache(blob_cache.clone());
+        let cas: Arc<dyn CasBackend> = Arc::new(self.cas_base.with_instance_name(tenant.as_str()));
+        let io = (
+            Arc::new(Materializer::new(
+                cas.clone(),
+                blob_cache,
+                MaterializerConfig::default(),
+            )),
+            Arc::new(OutputUploader::new(cas, UploaderConfig::default())),
+        );
+        cache.insert(tenant, io.clone());
+        Ok(io)
     }
 
     /// Serves the scheduler until `max_reconnect_attempts` consecutive
@@ -378,14 +506,7 @@ impl ResilientRbeWorker {
         info!("Worker ID: {}", self.config.worker_id);
         info!("Server: {}", self.config.server_endpoint);
         info!("CAS: {}", self.config.cas_endpoint);
-        info!(
-            "Network by default: {}",
-            if self.config.network_by_default {
-                "on"
-            } else {
-                "off"
-            }
-        );
+        info!("Network mode: {}", self.config.network_mode.as_str());
 
         let mut executions = Executions::new();
         let mut drain_deadline = None;
@@ -581,13 +702,21 @@ impl ResilientRbeWorker {
     }
 
     fn registration(&self, running: Vec<WorkAssignment>) -> WorkerMessage {
+        let memory_mb = reported_memory_mb(
+            self.config.memory_mb,
+            self.cgroups
+                .as_deref()
+                .and_then(Delegation::actions_memory_max),
+            self.config.cgroup_reserve_bytes,
+            detect_container_or_host_memory_bytes(),
+        );
         WorkerMessage {
             payload: Some(worker_message::Payload::Registration(WorkerRegistration {
                 worker_id: self.config.worker_id.clone(),
                 worker_type: self.config.worker_type.clone(),
                 labels: self.config.labels.clone(),
                 capabilities: Some(WorkerCapabilities {
-                    memory_mb: 4096,
+                    memory_mb,
                     cpu_millicores: 2000,
                     max_concurrent: self.config.max_concurrent as i32,
                 }),
@@ -744,6 +873,8 @@ impl ResilientRbeWorker {
             stdout_digest: None,
             stderr_digest: None,
             missing_blobs: vec![],
+            oom_kills: 0,
+            memory_peak_bytes: 0,
         }
     }
 
@@ -765,6 +896,13 @@ impl ResilientRbeWorker {
         };
         info!("Executing assignment {}", execution_id);
 
+        let (materializer, output_uploader) = match self.cas_io_for(&assignment.tenant).await {
+            Ok(io) => io,
+            Err(e) => {
+                return self.failed_result(execution_id, started, timestamps, e);
+            }
+        };
+
         let exec_dir = PathBuf::from(&self.config.workdir)
             .join(format!("exec-{}", execution_id.replace('/', "_")));
         if let Err(e) = tokio::fs::create_dir_all(&exec_dir).await {
@@ -780,7 +918,7 @@ impl ResilientRbeWorker {
         if let Some(input_root_digest) = &assignment.input_root_digest {
             timestamps.input_fetch_start_ms = now_ms();
             let materialized = self
-                .materialize_input_root(input_root_digest, &exec_dir)
+                .materialize_input_root(&materializer, input_root_digest, &exec_dir)
                 .await;
             timestamps.input_fetch_completed_ms = now_ms();
             match materialized {
@@ -824,7 +962,7 @@ impl ResilientRbeWorker {
             }
         };
 
-        let isolate_network = !network_allowed(&assignment, self.config.network_by_default);
+        let isolate_network = !network_allowed(&assignment, self.config.network_mode);
         let created = self.cgroups.as_ref().map(|cgroups| {
             cgroups.action(
                 &cgroup::action_name(&execution_id),
@@ -912,8 +1050,8 @@ impl ResilientRbeWorker {
             )
             .await;
         }
-        let (stdout, stdout_digest) = self.stdio_result(&outcome.stdout).await;
-        let (stderr, stderr_digest) = self.stdio_result(&outcome.stderr).await;
+        let (stdout, stdout_digest) = self.stdio_result(&output_uploader, &outcome.stdout).await;
+        let (stderr, stderr_digest) = self.stdio_result(&output_uploader, &outcome.stderr).await;
 
         let (output_files, output_directories, output_symlinks, upload_error) =
             match outcome.termination {
@@ -921,7 +1059,7 @@ impl ResilientRbeWorker {
                 _ => {
                     timestamps.output_upload_start_ms = now_ms();
                     let uploaded = self
-                        .upload_outputs(&exec_dir, &working_dir, &assignment)
+                        .upload_outputs(&output_uploader, &exec_dir, &working_dir, &assignment)
                         .await;
                     timestamps.output_upload_completed_ms = now_ms();
                     uploaded
@@ -953,6 +1091,8 @@ impl ResilientRbeWorker {
             timestamps: Some(timestamps),
             input_stats,
             missing_blobs: vec![],
+            oom_kills: usage.oom_kills,
+            memory_peak_bytes: usage.memory_peak.unwrap_or(0),
         }
     }
 
@@ -975,14 +1115,14 @@ impl ResilientRbeWorker {
     /// is why: an action never runs without all its inputs.
     async fn materialize_input_root(
         &self,
+        materializer: &Materializer,
         input_root_digest: &Digest,
         exec_dir: &Path,
     ) -> Result<MaterializedRoot, (String, Vec<Digest>)> {
         let digest_info = DigestInfo::new(&input_root_digest.hash, input_root_digest.size_bytes)
             .map_err(|e| (format!("Invalid input_root_digest: {}", e), vec![]))?;
 
-        let stats = self
-            .materializer
+        let stats = materializer
             .materialize_directory_recursive(&digest_info, exec_dir)
             .await
             .map_err(|e| {
@@ -1014,6 +1154,7 @@ impl ResilientRbeWorker {
     /// that fails the upload too.
     async fn upload_outputs(
         &self,
+        output_uploader: &OutputUploader,
         exec_dir: &Path,
         working_dir: &Path,
         assignment: &WorkAssignment,
@@ -1023,8 +1164,7 @@ impl ResilientRbeWorker {
         Vec<OutputSymlink>,
         Option<String>,
     ) {
-        let uploaded = self
-            .output_uploader
+        let uploaded = output_uploader
             .upload_outputs_beneath(
                 exec_dir,
                 &assignment.working_directory,
@@ -1078,12 +1218,16 @@ impl ResilientRbeWorker {
     /// neither the result message nor the server holds a large output. A
     /// failed upload sends the threshold's worth inline instead. The file is
     /// removed either way.
-    async fn stdio_result(&self, captured: &Captured) -> (Vec<u8>, Option<Digest>) {
+    async fn stdio_result(
+        &self,
+        output_uploader: &OutputUploader,
+        captured: &Captured,
+    ) -> (Vec<u8>, Option<Digest>) {
         let threshold = inline_output_threshold();
         let result = if captured.size <= threshold as u64 {
             (captured.read().await.unwrap_or_default(), None)
         } else {
-            match self.output_uploader.upload_file(&captured.path).await {
+            match output_uploader.upload_file(&captured.path).await {
                 Ok(digest) => (
                     Vec::new(),
                     Some(Digest {
@@ -1354,9 +1498,14 @@ fn working_dir(exec_dir: &Path, working_directory: &str) -> PathBuf {
     }
 }
 
-/// Whether the action may use the network: its `Network` platform property,
-/// else the worker's default.
-fn network_allowed(assignment: &WorkAssignment, by_default: bool) -> bool {
+/// Whether the action may use the network: `WorkerNetworkMode::Never` always
+/// forbids network access even when the assignment requests `Network=on`;
+/// otherwise the assignment's `Network` property overrides the worker default.
+fn network_allowed(assignment: &WorkAssignment, mode: WorkerNetworkMode) -> bool {
+    if mode == WorkerNetworkMode::Never {
+        return false;
+    }
+    let by_default = mode == WorkerNetworkMode::On;
     match NetworkAccess::try_from(assignment.network) {
         Ok(NetworkAccess::NetworkOff) => false,
         Ok(NetworkAccess::NetworkOn) => true,
@@ -1370,6 +1519,73 @@ fn timeout_of(assignment: &WorkAssignment) -> Duration {
         .ok()
         .filter(|&secs| secs > 0)
         .map_or(DEFAULT_ACTION_TIMEOUT, Duration::from_secs)
+}
+
+/// Converts a positive byte count to MiB, saturating at `i32::MAX`.
+fn bytes_to_mb(bytes: u64) -> i32 {
+    if bytes == 0 {
+        return 0;
+    }
+    (bytes >> 20).clamp(1, i32::MAX as u64) as i32
+}
+
+/// Parses a cgroup v2 `memory.max` file; `"max"` or non-positive values yield `None`.
+fn parse_cgroup_memory_max(contents: &str) -> Option<u64> {
+    let trimmed = contents.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
+/// Parses `MemTotal` from Linux `/proc/meminfo` into bytes.
+fn parse_meminfo_total_bytes(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+        return kib.checked_mul(1024).filter(|&n| n > 0);
+    }
+    None
+}
+
+/// Reads the container cgroup limit or host memory when running on Linux.
+fn detect_container_or_host_memory_bytes() -> Option<u64> {
+    if let Ok(contents) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") {
+        if let Some(bytes) = parse_cgroup_memory_max(&contents) {
+            return Some(bytes);
+        }
+    }
+    std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|contents| parse_meminfo_total_bytes(&contents))
+}
+
+/// Memory in MiB advertised in `WorkerCapabilities`: explicit env override,
+/// then delegated `actions/memory.max`, then container/host memory minus the
+/// worker reserve, or `0` when unavailable.
+fn reported_memory_mb(
+    configured_mb: Option<i32>,
+    actions_memory_max: Option<u64>,
+    reserve_bytes: u64,
+    detected_bytes: Option<u64>,
+) -> i32 {
+    if let Some(mb) = configured_mb.filter(|&m| m > 0) {
+        return mb;
+    }
+    if let Some(bytes) = actions_memory_max.filter(|&b| b > 0) {
+        return bytes_to_mb(bytes);
+    }
+    if let Some(bytes) = detected_bytes.filter(|&b| b > 0) {
+        let usable = if bytes > reserve_bytes {
+            bytes - reserve_bytes
+        } else {
+            bytes
+        };
+        return bytes_to_mb(usable);
+    }
+    0
 }
 
 /// The command's environment: `PATH`, `HOME` and `TMPDIR` defaults, each
@@ -1420,7 +1636,13 @@ async fn run_worker() -> anyhow::Result<()> {
         .and_then(|_| ActionUsers::for_this_process());
     if let Some(bwrap) = &config.sandbox {
         let first_user = action_users.as_ref().map(|_| action_user::FIRST_UID);
-        check_sandbox(bwrap, Path::new(&config.workdir), first_user).await?;
+        check_sandbox(
+            bwrap,
+            Path::new(&config.workdir),
+            first_user,
+            config.network_mode,
+        )
+        .await?;
         match first_user {
             Some(uid) => info!(
                 "Actions run under {}, each as a uid of its own from {}",
@@ -1432,6 +1654,8 @@ async fn run_worker() -> anyhow::Result<()> {
                 bwrap.display()
             ),
         }
+    } else if config.network_mode == WorkerNetworkMode::Never {
+        check_network_isolation(Path::new(&config.workdir)).await?;
     }
     let cgroups = set_up_cgroups(&config)?.map(Arc::new);
     config.labels.push(cgroups_label(cgroups.is_some()));
@@ -1575,20 +1799,49 @@ mod tests {
     }
 
     #[test]
-    fn the_network_property_overrides_the_worker_default() {
+    fn the_network_property_overrides_the_worker_default_except_never() {
         let with = |network: NetworkAccess| WorkAssignment {
             network: network as i32,
             ..Default::default()
         };
-        for by_default in [true, false] {
-            assert!(!network_allowed(
-                &with(NetworkAccess::NetworkOff),
-                by_default
-            ));
-            assert!(network_allowed(&with(NetworkAccess::NetworkOn), by_default));
+        assert_eq!(
+            WorkerNetworkMode::parse(None).unwrap(),
+            WorkerNetworkMode::On
+        );
+        assert_eq!(
+            WorkerNetworkMode::parse(Some("on")).unwrap(),
+            WorkerNetworkMode::On
+        );
+        assert_eq!(
+            WorkerNetworkMode::parse(Some("off")).unwrap(),
+            WorkerNetworkMode::Off
+        );
+        assert_eq!(
+            WorkerNetworkMode::parse(Some("never")).unwrap(),
+            WorkerNetworkMode::Never
+        );
+        assert!(WorkerNetworkMode::parse(Some("sometimes")).is_err());
+
+        for (mode, by_default) in [
+            (WorkerNetworkMode::On, true),
+            (WorkerNetworkMode::Off, false),
+        ] {
+            assert!(!network_allowed(&with(NetworkAccess::NetworkOff), mode));
+            assert!(network_allowed(&with(NetworkAccess::NetworkOn), mode));
             assert_eq!(
-                network_allowed(&with(NetworkAccess::NetworkWorkerDefault), by_default),
+                network_allowed(&with(NetworkAccess::NetworkWorkerDefault), mode),
                 by_default
+            );
+        }
+
+        for access in [
+            NetworkAccess::NetworkOff,
+            NetworkAccess::NetworkOn,
+            NetworkAccess::NetworkWorkerDefault,
+        ] {
+            assert!(
+                !network_allowed(&with(access), WorkerNetworkMode::Never),
+                "FERRIS_WORKER_NETWORK=never must forbid {access:?}"
             );
         }
     }
@@ -1759,5 +2012,29 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), cancelled(cancel_rx))
             .await
             .expect("an explicit cancel resolves");
+    }
+
+    #[test]
+    fn reported_memory_prefers_override_then_cgroup_then_detected_minus_reserve() {
+        let gib = 1024_u64 * 1024 * 1024;
+        assert_eq!(
+            reported_memory_mb(Some(16384), Some(13 * gib), gib, Some(32 * gib)),
+            16384
+        );
+        assert_eq!(
+            reported_memory_mb(None, Some(13 * gib), gib, Some(32 * gib)),
+            13 * 1024
+        );
+        assert_eq!(
+            reported_memory_mb(None, None, gib, Some(14 * gib)),
+            13 * 1024
+        );
+        assert_eq!(reported_memory_mb(None, None, gib, None), 0);
+        assert_eq!(parse_cgroup_memory_max("max\n"), None);
+        assert_eq!(parse_cgroup_memory_max("15032385536\n"), Some(15032385536));
+        assert_eq!(
+            parse_meminfo_total_bytes("MemTotal:       16384000 kB\nMemFree: 100 kB\n"),
+            Some(16_384_000 * 1024)
+        );
     }
 }

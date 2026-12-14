@@ -120,6 +120,8 @@ mod tests {
             worker_id: String::new(),
             timestamps: PhaseTimestamps::default(),
             input_stats: None,
+            oom_kills: 0,
+            memory_peak_bytes: None,
         };
         store.store(
             op_id,

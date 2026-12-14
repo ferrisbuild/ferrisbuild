@@ -1,5 +1,6 @@
 //! The server's registry of connected workers and what it assigns to them.
 
+pub use rbe_core::principal::WorkerPool;
 use rbe_core::tenant::Tenant;
 pub use rbe_core::worker_report::{
     ExecutionResult, FleetLoad, InputStats, OutputDirectory, OutputFile, OutputSymlink,
@@ -224,6 +225,12 @@ pub struct WorkerInfo {
     /// tenant's actions only. `None` for a worker of the platform, which
     /// receives everyone's.
     pub tenant: Option<Tenant>,
+    /// Execution pool the worker's credential binds it to: actions only land
+    /// on workers in the exact same pool.
+    pub pool: WorkerPool,
+    /// Memory available for actions on this worker in bytes; `None` when
+    /// unreported (e.g. an older worker sending `memory_mb <= 0`).
+    pub memory_bytes: Option<u64>,
 }
 
 impl WorkerInfo {
@@ -262,6 +269,12 @@ pub struct WorkerView {
     /// The tenant the worker serves; absent for a worker of the platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tenant: Option<String>,
+    /// Non-default execution pool the worker serves (e.g. `"public"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    /// Memory available for actions on this worker in bytes, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_bytes: Option<u64>,
 }
 
 /// A worker chosen for an assignment and the channel to reach it.
@@ -292,9 +305,11 @@ impl WorkerRegistry {
     pub fn register(&self, info: WorkerInfo) -> Registration {
         use dashmap::mapref::entry::Entry;
         let outcome = match self.workers.entry(info.worker_id.clone()) {
-            Entry::Occupied(held) if held.get().tenant != info.tenant => {
+            Entry::Occupied(held)
+                if held.get().tenant != info.tenant || held.get().pool != info.pool =>
+            {
                 warn!(
-                    "Refusing worker {}: a worker of another tenant holds that id",
+                    "Refusing worker {}: a worker of another tenant or pool holds that id",
                     info.worker_id
                 );
                 return Registration::Refused;
@@ -369,6 +384,8 @@ impl WorkerRegistry {
                 capacity: w.capacity,
                 heartbeat_age_secs: w.last_heartbeat.elapsed().as_secs(),
                 tenant: w.tenant.as_ref().map(|t| t.as_str().to_string()),
+                pool: (!w.pool.is_default()).then(|| w.pool.as_str().to_string()),
+                memory_bytes: w.memory_bytes,
             })
             .collect();
         workers.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
@@ -382,14 +399,21 @@ impl WorkerRegistry {
             .any(|entry| entry.value().has_free_slot())
     }
 
-    /// The worker matching `requirements` with a free slot and the fewest
-    /// running executions, the one that heard from the server least recently
-    /// among equals, spreading load across the fleet.
+    /// The worker matching `requirements` with a free slot, smallest sufficient
+    /// memory tier first (to avoid occupying large workers with small actions),
+    /// then the fewest running executions and the oldest heartbeat among equals.
     pub fn select_worker(&self, requirements: &WorkerRequirements) -> Option<SelectedWorker> {
         self.workers
             .iter()
             .filter(|entry| entry.value().has_free_slot() && requirements.matches(entry.value()))
-            .min_by_key(|entry| (entry.value().running.len(), entry.value().last_heartbeat))
+            .min_by_key(|entry| {
+                let info = entry.value();
+                (
+                    info.memory_bytes.unwrap_or(u64::MAX),
+                    info.running.len(),
+                    info.last_heartbeat,
+                )
+            })
             .map(|entry| {
                 let info = entry.value();
                 debug!("Selected worker {} for assignment", info.worker_id);
@@ -407,6 +431,30 @@ impl WorkerRegistry {
             let worker = entry.value();
             worker.accepts_work() && requirements.matches(worker)
         })
+    }
+
+    /// Reported memory in bytes of `worker_id`, or `None` when unknown or
+    /// unregistered.
+    pub fn worker_memory_bytes(&self, worker_id: &str) -> Option<u64> {
+        self.workers.get(worker_id).and_then(|w| w.memory_bytes)
+    }
+
+    /// Largest reported memory in bytes among connected workers that accept
+    /// work and match `requirements` ignoring `min_memory_bytes`.
+    pub fn max_matching_memory_bytes(&self, requirements: &WorkerRequirements) -> Option<u64> {
+        let mut base = requirements.clone();
+        base.min_memory_bytes = 0;
+        self.workers
+            .iter()
+            .filter_map(|entry| {
+                let worker = entry.value();
+                if worker.accepts_work() && base.matches(worker) {
+                    worker.memory_bytes
+                } else {
+                    None
+                }
+            })
+            .max()
     }
 
     /// Takes a slot of `worker_id` for `execution_id`.
@@ -444,14 +492,22 @@ impl WorkerRegistry {
         }
     }
 
-    /// Drains one worker of the platform that runs nothing, so its pod can
-    /// be removed without losing work, and returns its id. A worker bound to
-    /// a tenant is never picked: it runs on that tenant's hardware, not in
-    /// the Deployment. The check and the drain happen under the worker's
-    /// entry lock, which [`WorkerRegistry::reserve`] also takes, so no
-    /// assignment slips in between.
+    /// Drains one worker of the default platform pool that runs nothing, so
+    /// its pod can be removed without losing work, and returns its id.
     pub fn drain_one_idle(&self) -> Option<String> {
-        let idle = |w: &WorkerInfo| w.tenant.is_none() && w.accepts_work() && w.running.is_empty();
+        self.drain_one_idle_in_pool(&WorkerPool::default_pool())
+    }
+
+    /// Drains one worker of `pool` (not bound to a single tenant) that runs
+    /// nothing, so its pod can be removed without losing work, and returns
+    /// its id. Workers in other pools or bound to a tenant are never picked.
+    /// The check and the drain happen under the worker's entry lock, which
+    /// [`WorkerRegistry::reserve`] also takes, so no assignment slips in
+    /// between.
+    pub fn drain_one_idle_in_pool(&self, pool: &WorkerPool) -> Option<String> {
+        let idle = |w: &WorkerInfo| {
+            w.tenant.is_none() && w.pool == *pool && w.accepts_work() && w.running.is_empty()
+        };
         let mut candidates: Vec<String> = self
             .workers
             .iter()
@@ -481,15 +537,20 @@ impl WorkerRegistry {
         }
     }
 
-    /// How many registered workers belong to the platform, i.e. are pods of
-    /// the worker Deployment rather than bound to a tenant, not counting the
-    /// ones draining: like the ReplicaSet, which already replaces a pod that
+    /// How many registered workers belong to the default platform pool (not
+    /// bound to a tenant and not draining).
+    pub fn platform_workers(&self) -> usize {
+        self.platform_workers_in_pool(&WorkerPool::default_pool())
+    }
+
+    /// How many registered workers belong to `pool` (not bound to a tenant and
+    /// not draining): like the ReplicaSet, which already replaces a pod that
     /// is shutting down, the autoscaler must see the replacement still
     /// starting as missing, or it drains a healthy idle worker instead.
-    pub fn platform_workers(&self) -> usize {
+    pub fn platform_workers_in_pool(&self, pool: &WorkerPool) -> usize {
         self.workers
             .iter()
-            .filter(|w| w.tenant.is_none() && w.state != WorkerState::Draining)
+            .filter(|w| w.tenant.is_none() && w.pool == *pool && w.state != WorkerState::Draining)
             .count()
     }
 
@@ -537,6 +598,24 @@ impl WorkerRegistry {
         load
     }
 
+    /// Capacity and load of workers belonging to `pool` only.
+    pub fn load_for_pool(&self, pool: &WorkerPool) -> FleetLoad {
+        let mut load = FleetLoad::default();
+        for entry in self.workers.iter() {
+            let worker = entry.value();
+            if worker.pool != *pool {
+                continue;
+            }
+            load.running += worker.running.len();
+            if worker.accepts_work() {
+                load.workers += 1;
+                load.slots += worker.capacity;
+                load.free_slots += worker.capacity.saturating_sub(worker.running.len());
+            }
+        }
+        load
+    }
+
     #[cfg(test)]
     fn draining(&self) -> usize {
         self.workers
@@ -561,6 +640,13 @@ pub struct WorkerRequirements {
     /// The tenant of the action: a worker bound to another tenant may not
     /// run it.
     pub tenant: Tenant,
+    /// Execution pool required for this action; must match `WorkerInfo::pool`
+    /// exactly.
+    pub pool: WorkerPool,
+    /// Minimum worker memory in bytes required to schedule this action; `0`
+    /// places no memory floor. Workers that do not report their memory
+    /// (`memory_bytes == None`) remain eligible for backward compatibility.
+    pub min_memory_bytes: u64,
 }
 
 /// The worker `arch` label of a REAPI platform-lexicon `ISA` value.
@@ -596,6 +682,7 @@ impl WorkerRequirements {
         extra: &[String],
     ) -> Result<Self, String> {
         let mut labels = Vec::new();
+        let mut min_memory_bytes = 0;
         for (name, value) in properties {
             let label = match name.as_str() {
                 "OSFamily" => format!("os={value}"),
@@ -617,7 +704,7 @@ impl WorkerRequirements {
                     continue;
                 }
                 "Memory" => {
-                    parse_memory(value)?;
+                    min_memory_bytes = parse_memory(value)?;
                     continue;
                 }
                 other if extra.iter().any(|e| e == other) => format!("{name}={value}"),
@@ -642,21 +729,31 @@ impl WorkerRequirements {
             worker_type: None,
             labels,
             tenant: Tenant::shared(),
+            pool: WorkerPool::default_pool(),
+            min_memory_bytes,
         })
     }
 
-    /// Whether `info` has the required type (if any) and every required
-    /// label, and serves the action's tenant: a worker bound to a tenant
-    /// runs only that tenant's actions, whatever labels it declares.
+    /// Whether `info` has the required type (if any), every required label,
+    /// matching execution pool, sufficient reported memory, and serves the
+    /// action's tenant: a worker bound to a tenant runs only that tenant's
+    /// actions, whatever labels it declares, and a worker in another
+    /// [`WorkerPool`] never matches.
     pub fn matches(&self, info: &WorkerInfo) -> bool {
-        self.worker_type
-            .as_ref()
-            .is_none_or(|required| &info.worker_type == required)
+        self.pool == info.pool
+            && self
+                .worker_type
+                .as_ref()
+                .is_none_or(|required| &info.worker_type == required)
             && self.labels.iter().all(|label| info.labels.contains(label))
             && info
                 .tenant
                 .as_ref()
                 .is_none_or(|bound| *bound == self.tenant)
+            && (self.min_memory_bytes == 0
+                || info
+                    .memory_bytes
+                    .is_none_or(|available| available >= self.min_memory_bytes))
     }
 }
 
@@ -683,6 +780,8 @@ mod tests {
             last_heartbeat: Instant::now(),
             assignment_tx,
             tenant: None,
+            pool: WorkerPool::default_pool(),
+            memory_bytes: None,
         });
     }
 
@@ -706,6 +805,8 @@ mod tests {
             last_heartbeat: Instant::now(),
             assignment_tx,
             tenant: Tenant::parse("acme"),
+            pool: WorkerPool::default_pool(),
+            memory_bytes: None,
         });
         registered(&registry, "b-pod", 1);
 
@@ -767,6 +868,8 @@ mod tests {
             last_heartbeat: Instant::now(),
             assignment_tx,
             tenant: Tenant::parse("acme"),
+            pool: WorkerPool::default_pool(),
+            memory_bytes: None,
         });
         let for_tenant = |tenant: Option<&str>| {
             let mut requirements =
@@ -1001,8 +1104,32 @@ mod tests {
             last_heartbeat: Instant::now(),
             assignment_tx: assignment_tx.clone(),
             tenant,
+            pool: WorkerPool::default_pool(),
+            memory_bytes: None,
         };
         (info, assignment_tx)
+    }
+
+    fn registered_with_memory(
+        registry: &WorkerRegistry,
+        worker_id: &str,
+        capacity: usize,
+        memory_bytes: Option<u64>,
+    ) {
+        let (assignment_tx, _) = mpsc::channel(1);
+        registry.register(WorkerInfo {
+            worker_id: worker_id.to_string(),
+            worker_type: "default".to_string(),
+            labels: vec!["os=linux".to_string()],
+            state: WorkerState::Idle,
+            capacity,
+            running: vec![],
+            last_heartbeat: Instant::now(),
+            assignment_tx,
+            tenant: None,
+            pool: WorkerPool::default_pool(),
+            memory_bytes,
+        });
     }
 
     #[test]
@@ -1031,5 +1158,122 @@ mod tests {
         assert!(registry.holds("w", &second_stream));
         assert!(registry.unregister_stream("w", &second_stream));
         assert!(!registry.contains("w"));
+    }
+
+    #[test]
+    fn select_worker_filters_by_memory_and_prefers_smallest_sufficient() {
+        let registry = WorkerRegistry::new();
+        let gib = 1024_u64 * 1024 * 1024;
+        registered_with_memory(&registry, "w-large", 4, Some(32 * gib));
+        registered_with_memory(&registry, "w-small", 4, Some(8 * gib));
+        registered_with_memory(&registry, "w-medium", 4, Some(16 * gib));
+
+        let small_req = WorkerRequirements {
+            min_memory_bytes: 4 * gib,
+            ..Default::default()
+        };
+        assert_eq!(
+            registry
+                .select_worker(&small_req)
+                .map(|w| w.worker_id)
+                .as_deref(),
+            Some("w-small")
+        );
+
+        let medium_req = WorkerRequirements {
+            min_memory_bytes: 12 * gib,
+            ..Default::default()
+        };
+        assert_eq!(
+            registry
+                .select_worker(&medium_req)
+                .map(|w| w.worker_id)
+                .as_deref(),
+            Some("w-medium")
+        );
+
+        let huge_req = WorkerRequirements {
+            min_memory_bytes: 64 * gib,
+            ..Default::default()
+        };
+        assert!(!registry.can_serve(&huge_req));
+        assert!(registry.select_worker(&huge_req).is_none());
+
+        let snapshot = registry.snapshot();
+        let large = snapshot.iter().find(|w| w.worker_id == "w-large").unwrap();
+        assert_eq!(large.memory_bytes, Some(32 * gib));
+    }
+
+    #[test]
+    fn workers_without_reported_memory_remain_eligible_for_memory_requirements() {
+        let registry = WorkerRegistry::new();
+        let gib = 1024_u64 * 1024 * 1024;
+        registered_with_memory(&registry, "legacy", 2, None);
+        registered_with_memory(&registry, "small", 2, Some(4 * gib));
+
+        let req = WorkerRequirements::from_platform(&props(&[("Memory", "8Gi")])).unwrap();
+        assert_eq!(req.min_memory_bytes, 8 * gib);
+        assert!(registry.can_serve(&req));
+        assert_eq!(
+            registry.select_worker(&req).map(|w| w.worker_id).as_deref(),
+            Some("legacy")
+        );
+    }
+
+    #[test]
+    fn worker_pools_are_strictly_isolated_for_selection_registration_and_autoscaling() {
+        let registry = WorkerRegistry::new();
+        let (mut pub_info, pub_stream) = worker_of("w-public", None);
+        pub_info.pool = WorkerPool::public();
+        pub_info.labels = vec!["os=linux".to_string(), "arch=arm64".to_string()];
+        assert_eq!(registry.register(pub_info), Registration::New);
+
+        let (mut hijack, _) = worker_of("w-public", None);
+        hijack.pool = WorkerPool::default_pool();
+        assert_eq!(registry.register(hijack), Registration::Refused);
+        assert!(registry.holds("w-public", &pub_stream));
+
+        assert!(registry
+            .select_worker(&WorkerRequirements::default())
+            .is_none());
+        assert_eq!(registry.platform_workers(), 0);
+        assert_eq!(registry.platform_workers_in_pool(&WorkerPool::public()), 1);
+        assert!(registry.drain_one_idle().is_none());
+
+        let public_req = WorkerRequirements {
+            pool: WorkerPool::public(),
+            labels: vec!["os=linux".to_string()],
+            ..Default::default()
+        };
+        assert_eq!(
+            registry
+                .select_worker(&public_req)
+                .map(|w| w.worker_id)
+                .as_deref(),
+            Some("w-public")
+        );
+
+        let (mut def_info, _) = worker_of("w-default", None);
+        def_info.labels = vec!["os=linux".to_string(), "pool=public".to_string()];
+        assert_eq!(registry.register(def_info), Registration::New);
+
+        registry.reserve("w-public", "exec-pub");
+        assert!(
+            registry.select_worker(&public_req).is_none(),
+            "a default worker cannot serve a public action even if it advertises pool=public"
+        );
+        assert_eq!(
+            registry.load_for_pool(&WorkerPool::default_pool()).running,
+            0
+        );
+        assert_eq!(registry.load_for_pool(&WorkerPool::public()).running, 1);
+        assert_eq!(registry.platform_workers(), 1);
+        assert_eq!(registry.drain_one_idle().as_deref(), Some("w-default"));
+
+        let snap = registry.snapshot();
+        let pub_view = snap.iter().find(|w| w.worker_id == "w-public").unwrap();
+        let def_view = snap.iter().find(|w| w.worker_id == "w-default").unwrap();
+        assert_eq!(pub_view.pool.as_deref(), Some("public"));
+        assert_eq!(def_view.pool, None);
     }
 }

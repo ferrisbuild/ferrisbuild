@@ -1,5 +1,5 @@
 //! The revision heads this process took on, so each is checked once while
-//! it runs; a bounded set, as `ferris-ci` lives for weeks.
+//! it runs; a bounded set, as the Radicle broker lives for weeks.
 
 use std::collections::{HashSet, VecDeque};
 

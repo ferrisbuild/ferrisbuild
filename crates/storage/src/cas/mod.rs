@@ -14,8 +14,10 @@ use rbe_core::types::DigestInfo;
 
 pub mod backends;
 pub mod error;
+pub mod namespace;
 
 pub use error::CasError;
+pub use namespace::{CasNamespace, CasStore, PublicCasConfig, QuotaCasBackend};
 
 /// Result type of CAS operations.
 pub type CasResult<T> = Result<T, CasError>;

@@ -5,11 +5,13 @@
 //! and `job-warm` are the producers and the job pods' warm-up built on those.
 
 mod bazel_server;
+mod client_adapters;
 mod cpu;
 mod host_files;
 mod image;
 #[cfg(target_os = "linux")]
 mod job_warm;
+mod nbd;
 mod prepare;
 #[cfg(target_os = "linux")]
 mod produce;
@@ -56,26 +58,34 @@ USAGE:
       that job's commit in its workspace, as the job's user, the token from a credential helper
   ferris-runner prepare ignored-changes <GENERATION> <COMMIT>
       the files of .bazelignore'd local modules changed between them, which the watcher misses
-  ferris-runner image push --name <NAME> [--alias <NAME>] [--meta key=value]... [--scratch <DIR>] <DEVICE|IMAGE>
-      store an ext4 volume (or a sparse image file of one) as a block image
-  ferris-runner image pull --name <NAME> [--jobs <N>] [--base <IMAGE>] <IMAGE>
+  ferris-runner image push --name <NAME> [--alias <NAME>] [--meta key=value]... [--scratch <DIR>] [--chunk-bytes <N>] <DEVICE|IMAGE>
+      store an ext4 volume (or a sparse image file of one) as a block image,
+      cut in chunks of N bytes (64 MiB by default)
+  ferris-runner image pull --name <NAME> [--jobs <N>] [--base <IMAGE>] [--chunk-bytes <N>] <IMAGE>
       rebuild it as a sparse file and print its metadata as JSON; the chunks
-      it shares with an earlier pull at --base are copied from there
-  ferris-runner produce
+      it shares with an earlier pull at --base are copied from there, and
+      --chunk-bytes asserts the manifest's chunk size
+  ferris-runner produce [--chunk-bytes <N>]
       central producer: keep warm the profile FerrisRBE leases it on a thin
-      volume and push a block image of every new commit (env: POD_NAME,
-      FERRIS_API_URL, FERRIS_ORIGINS, FERRIS_POOL_SIZE, ...)
-  ferris-runner produce --once
+      volume and push a block image of every new commit, 1 MiB chunks by
+      default (env: POD_NAME, FERRIS_API_URL, FERRIS_ORIGINS, FERRIS_POOL_SIZE,
+      FERRIS_CHUNK_BYTES, ...)
+  ferris-runner produce --once [--chunk-bytes <N>]
       one stateless round of a pooled producer: lease a profile, start from
       warm/<profile>/latest on a loop device, replay it at HEAD, push the
-      image file and exit (env: as produce)
-  ferris-runner job-warm <TYPE>
+      image file (1 MiB chunks by default) and exit (env: as produce)
+  ferris-runner job-warm [--lazy] <TYPE>
       before a job in an ephemeral pod: mount the central image that serves
       JOB_NAME (CI_JOB_NAME until the next release) as the pod's cache and resume the server of TYPE from it
-      (cache: only the files)
-  ferris-runner prefetch <JOB>...
+      (cache: only the files; --lazy or FERRIS_LAZY_BLOCKS=1 uses nbd-daemon with eager fallback)
+  ferris-runner prefetch [--lazy] <JOB>...
       take onto the node the central image of each CI job, dumps decompressed,
       for its pods' job-warm; drops the node's own generation (env as job-warm)
+  ferris-runner nbd-daemon [--dir <DIR>] [--socket <PATH>] [--min-free <SIZE>] [--dead-conn-timeout <SECS>] [--hydrate-concurrency <N>] [--url-window <N>] [--metrics-listen <ADDR>]
+      serve read-only lazy NBD block devices for warm images over a sparse cache
+      and Unix-socket leases in FERRIS_CENTRAL_DIR (Linux)
+  ferris-runner nbd-ctl [--dir <DIR>] [--socket <PATH>] <status|drain|register [--wait-dump] <IMAGE>|disconnect [--remove-files] <IMAGE>>
+      inspect or control a running ferris-runner nbd-daemon over its Unix socket (Linux)
   ferris-runner volume setup --dir <DIR> --pool <NAME> --volume <NAME> --size <SIZE> [--owner <UID:GID>] <MOUNTPOINT>
       a dm-thin pool on loop files under DIR, its volume formatted and mounted
   ferris-runner volume freeze --dir <DIR> --pool <NAME> --volume <NAME> [--as <NAME>]
@@ -86,6 +96,10 @@ USAGE:
       hand the blocks no file uses back to the pool
   ferris-runner volume destroy --dir <DIR> --pool <NAME> [--device <NAME>]... [<MOUNTPOINT>]
       unmount, remove the devices and the pool, delete its files
+  ferris-runner radicle [--help]
+      unprivileged Radicle CI broker over FerrisRBE /api/sandboxes (non-root)
+  ferris-runner <gitlab|github> [--help]
+      unprivileged CI forge adapters over FerrisRBE /api/sandboxes (non-root)
 
   --scratch: CRIU works on the images in DIR (best in memory) and the output
   base keeps them compressed. --images: restore from the images `unpack` left
@@ -176,6 +190,7 @@ fn endpoint(configured: Option<String>) -> Result<String> {
     )
 }
 
+#[derive(Clone)]
 struct Remote {
     cas: Arc<GrpcCasBackend>,
     action_cache: ActionCacheClient<AuthChannel>,
@@ -347,6 +362,9 @@ fn metadata(args: &[String]) -> Result<BTreeMap<String, String>> {
 
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(invocation) = client_adapters::parse(&args) {
+        return client_adapters::run(invocation).await;
+    }
     match args.first().map(String::as_str) {
         Some("image") => image::run(&args[1..]).await,
         Some("reserve-pids") => bazel_server::reserve_pids(),
@@ -363,32 +381,37 @@ async fn run() -> Result<()> {
 /// `ferris-runner get`: Bazel's credential helper protocol, so the binary itself
 /// can be a replay's `--credential_helper`. The request on stdin is drained;
 /// every FerrisRBE host gets `FERRIS_CI_TOKEN` as a bearer token, or the
-/// content of the file `FERRIS_CI_TOKEN_FILE` names, or nothing.
+/// content of the file `FERRIS_CI_TOKEN_FILE` names, or nothing when neither is
+/// set. When `FERRIS_CI_TOKEN_FILE` is set but cannot be read or is empty, it
+/// exits non-zero rather than returning `{}`, so Bazel never caches an empty
+/// credential.
 fn credential_helper_get() -> Result<()> {
     std::io::copy(&mut std::io::stdin(), &mut std::io::sink())?;
-    println!(
-        "{}",
-        credentials(
-            ci_token(rbe_core::env::non_empty, |path| std::fs::read_to_string(
-                path
-            )
-            .ok())
-            .as_deref()
-        )
-    );
+    let token = ci_token(rbe_core::env::non_empty, |path| {
+        std::fs::read_to_string(path).with_context(|| format!("reading {path}"))
+    })?;
+    println!("{}", credentials(token.as_deref()));
     Ok(())
 }
 
 /// `FERRIS_CI_TOKEN`, else the trimmed content of `FERRIS_CI_TOKEN_FILE`.
+/// Fails when `FERRIS_CI_TOKEN_FILE` is set and unreadable or empty so Bazel
+/// does not cache `{}` from a stale or missing token file.
 fn ci_token(
     var: impl Fn(&str) -> Option<String>,
-    read: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    var("FERRIS_CI_TOKEN").or_else(|| {
-        read(&var(produce::TOKEN_FILE_VAR)?)
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty())
-    })
+    read: impl Fn(&str) -> Result<String>,
+) -> Result<Option<String>> {
+    if let Some(token) = var("FERRIS_CI_TOKEN") {
+        return Ok(Some(token));
+    }
+    let Some(path) = var(produce::TOKEN_FILE_VAR) else {
+        return Ok(None);
+    };
+    let token = read(&path)?.trim().to_string();
+    if token.is_empty() {
+        bail!("{} ({path}) is empty", produce::TOKEN_FILE_VAR);
+    }
+    Ok(Some(token))
 }
 
 fn credentials(token: Option<&str>) -> serde_json::Value {
@@ -512,6 +535,37 @@ fn in_place() -> Option<Result<()>> {
     })
 }
 
+/// Parses arguments for `ferris-runner produce [--once] [--chunk-bytes <N>]`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_produce_args(args: &[String]) -> Result<(bool, Option<u64>)> {
+    let mut once = false;
+    let mut chunk_bytes = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--once" => {
+                once = true;
+                i += 1;
+            }
+            "--chunk-bytes" => {
+                let raw = args
+                    .get(i + 1)
+                    .context("--chunk-bytes takes a byte count")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .with_context(|| format!("--chunk-bytes takes a number, not {raw:?}"))?;
+                image::validate_chunk_bytes(parsed)?;
+                chunk_bytes = Some(parsed);
+                i += 2;
+            }
+            other => {
+                bail!("ferris-runner produce does not take {other:?}; expected [--once] [--chunk-bytes <N>]");
+            }
+        }
+    }
+    Ok((once, chunk_bytes))
+}
+
 /// `ferris-runner volume` and `ferris-runner job-warm`, which manage their own
 /// runtime: a resume needs every other thread gone.
 fn linux_command() -> Option<Result<()>> {
@@ -519,31 +573,38 @@ fn linux_command() -> Option<Result<()>> {
     let command = args.first().map(String::as_str);
     if !matches!(
         command,
-        Some("volume" | "job-warm" | "prefetch" | "produce")
+        Some("volume" | "job-warm" | "prefetch" | "produce" | "nbd-daemon" | "nbd-ctl")
     ) {
         return None;
     }
     #[cfg(target_os = "linux")]
     return Some(match command {
-        Some("produce") => match args.get(1..).unwrap_or_default() {
-            [] => produce::run_central(),
-            [once] if once == "--once" => produce::run_once(),
-            _ => Err(anyhow::anyhow!(
-                "ferris-runner produce takes no arguments or --once\n\n{USAGE}"
-            )),
+        Some("produce") => match parse_produce_args(args.get(1..).unwrap_or_default()) {
+            Ok((false, chunk_bytes)) => produce::run_central(chunk_bytes),
+            Ok((true, chunk_bytes)) => produce::run_once(chunk_bytes),
+            Err(e) => Err(anyhow::anyhow!("{e}\n\n{USAGE}")),
         },
-        Some("job-warm") => match args.get(1..).unwrap_or_default() {
-            [job_type] => job_warm::run(job_type),
-            _ => Err(anyhow::anyhow!(
-                "ferris-runner job-warm takes a job type\n\n{USAGE}"
-            )),
-        },
-        Some("prefetch") => match args.get(1..).unwrap_or_default() {
-            [] => Err(anyhow::anyhow!(
-                "ferris-runner prefetch takes CI job names\n\n{USAGE}"
-            )),
-            jobs => job_warm::prefetch(jobs),
-        },
+        Some("job-warm") => {
+            let (lazy, positional) = split_lazy_flag(args.get(1..).unwrap_or_default());
+            match positional.as_slice() {
+                [job_type] => job_warm::run(job_type, lazy),
+                _ => Err(anyhow::anyhow!(
+                    "ferris-runner job-warm takes [--lazy] <TYPE>\n\n{USAGE}"
+                )),
+            }
+        }
+        Some("prefetch") => {
+            let (lazy, jobs) = split_lazy_flag(args.get(1..).unwrap_or_default());
+            if jobs.is_empty() {
+                Err(anyhow::anyhow!(
+                    "ferris-runner prefetch takes [--lazy] <JOB>...\n\n{USAGE}"
+                ))
+            } else {
+                job_warm::prefetch(&jobs, lazy)
+            }
+        }
+        Some("nbd-daemon") => nbd::run_daemon(&args[1..]),
+        Some("nbd-ctl") => nbd::run_ctl(&args[1..]),
         _ => volume_main(&args[1..]),
     });
     #[cfg(not(target_os = "linux"))]
@@ -551,6 +612,20 @@ fn linux_command() -> Option<Result<()>> {
         "ferris-runner {} needs Linux",
         args[0]
     )))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn split_lazy_flag(args: &[String]) -> (bool, Vec<String>) {
+    let mut lazy = false;
+    let mut rest = Vec::with_capacity(args.len());
+    for arg in args {
+        if arg == "--lazy" {
+            lazy = true;
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    (lazy, rest)
 }
 
 #[cfg(target_os = "linux")]
@@ -644,20 +719,28 @@ mod tests {
                     .map(|(_, value)| value.to_string())
             }
         };
-        let read = |path: &str| (path == "/run/token").then(|| "secret\n".to_string());
+        let read = |path: &str| match path {
+            "/run/token" => Ok("secret\n".to_string()),
+            "/run/empty" => Ok("   \n".to_string()),
+            other => bail!("missing {other}"),
+        };
         assert_eq!(
-            ci_token(var(&[("FERRIS_CI_TOKEN", "env")]), read).as_deref(),
+            ci_token(var(&[("FERRIS_CI_TOKEN", "env")]), read)
+                .unwrap()
+                .as_deref(),
             Some("env")
         );
         assert_eq!(
-            ci_token(var(&[("FERRIS_CI_TOKEN_FILE", "/run/token")]), read).as_deref(),
+            ci_token(var(&[("FERRIS_CI_TOKEN_FILE", "/run/token")]), read)
+                .unwrap()
+                .as_deref(),
             Some("secret")
         );
-        assert_eq!(
-            ci_token(var(&[("FERRIS_CI_TOKEN_FILE", "/missing")]), read),
-            None
-        );
-        assert_eq!(ci_token(var(&[]), read), None);
+        let missing = ci_token(var(&[("FERRIS_CI_TOKEN_FILE", "/missing")]), read).unwrap_err();
+        assert!(missing.to_string().contains("/missing"), "{missing}");
+        let empty = ci_token(var(&[("FERRIS_CI_TOKEN_FILE", "/run/empty")]), read).unwrap_err();
+        assert!(empty.to_string().contains("/run/empty"), "{empty}");
+        assert_eq!(ci_token(var(&[]), read).unwrap(), None);
     }
 
     #[test]
@@ -782,5 +865,26 @@ mod tests {
             metadata(&args).unwrap().get("k").map(String::as_str),
             Some("v")
         );
+    }
+
+    #[test]
+    fn produce_args_accept_once_and_chunk_bytes() {
+        let to_vec = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(parse_produce_args(&to_vec(&[])).unwrap(), (false, None));
+        assert_eq!(
+            parse_produce_args(&to_vec(&["--once"])).unwrap(),
+            (true, None)
+        );
+        assert_eq!(
+            parse_produce_args(&to_vec(&["--once", "--chunk-bytes", "1048576"])).unwrap(),
+            (true, Some(1 << 20))
+        );
+        assert_eq!(
+            parse_produce_args(&to_vec(&["--chunk-bytes", "67108864", "--once"])).unwrap(),
+            (true, Some(64 << 20))
+        );
+        assert!(parse_produce_args(&to_vec(&["--chunk-bytes"])).is_err());
+        assert!(parse_produce_args(&to_vec(&["--chunk-bytes", "1000"])).is_err());
+        assert!(parse_produce_args(&to_vec(&["--unknown"])).is_err());
     }
 }

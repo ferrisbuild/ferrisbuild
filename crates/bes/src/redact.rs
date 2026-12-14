@@ -13,7 +13,7 @@
 //! a credential header need not have a name that looks like one.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
 
@@ -39,7 +39,7 @@ const HEADER_FLAGS: [&str; 5] = [
 ];
 
 /// Name fragments of a secret, matched case-insensitively.
-const SECRET_FRAGMENTS: [&str; 10] = [
+const SECRET_FRAGMENTS: [&str; 13] = [
     "TOKEN",
     "SECRET",
     "PASSWORD",
@@ -50,6 +50,9 @@ const SECRET_FRAGMENTS: [&str; 10] = [
     "PRIVATE",
     "COOKIE",
     "SESSION",
+    "ID_TOKEN_REQUEST",
+    "ACTIONS_RUNTIME",
+    "ACTIONS_CACHE_URL",
 ];
 
 /// Whether an environment variable named `name` may hold a secret.
@@ -128,7 +131,8 @@ fn redact_urls(value: &mut Value) {
 
 /// Redacts, in place, a stored build event: the command-line arguments of
 /// `UnstructuredCommandLine.args`, `StructuredCommandLine.args` and
-/// `OptionsParsed`'s option lists, and the URL credentials of any string.
+/// `OptionsParsed`'s option lists, secret keys in `WorkspaceStatus.item` and
+/// `BuildMetadata.metadata`, and the URL credentials of any string.
 pub fn event(event: &mut Value) {
     let Some(payload) = event.get_mut("payload") else {
         return;
@@ -151,13 +155,49 @@ pub fn event(event: &mut Value) {
             }
         }
     }
+    if let Some(Value::Array(items)) = payload
+        .get_mut("WorkspaceStatus")
+        .and_then(|p| p.get_mut("item"))
+    {
+        for item in items.iter_mut() {
+            let secret = item
+                .get("key")
+                .and_then(Value::as_str)
+                .is_some_and(is_secret_name);
+            if secret {
+                if let Some(value) = item.get_mut("value") {
+                    *value = Value::String(REDACTED.to_string());
+                }
+            }
+        }
+    }
+    if let Some(Value::Object(metadata)) = payload
+        .get_mut("BuildMetadata")
+        .and_then(|p| p.get_mut("metadata"))
+    {
+        for (key, value) in metadata.iter_mut() {
+            if is_secret_name(key) {
+                *value = Value::String(REDACTED.to_string());
+            }
+        }
+    }
     redact_urls(payload);
 }
 
 /// Redacts, in place, the values of secret variables of an environment map
 /// and the URL credentials of the others.
 pub fn env(vars: &mut HashMap<String, String>) {
-    for (name, value) in vars.iter_mut() {
+    redact_entries(vars.iter_mut());
+}
+
+/// Redacts, in place, secret keys and URL credentials inside a build metadata
+/// map (`BuildMetadata.metadata`).
+pub fn metadata(entries: &mut BTreeMap<String, String>) {
+    redact_entries(entries.iter_mut());
+}
+
+fn redact_entries<'a>(entries: impl Iterator<Item = (&'a String, &'a mut String)>) {
+    for (name, value) in entries {
         if is_secret_name(name) {
             *value = REDACTED.to_string();
         } else if let Cow::Owned(redacted) = url_credentials(value) {
@@ -313,5 +353,89 @@ mod tests {
             stored["payload"]["WorkspaceStatus"]["item"][0]["value"],
             "https://u:<redacted>@code.example/r.git"
         );
+    }
+
+    #[test]
+    fn github_actions_runtime_and_oidc_urls_are_redacted_across_events_and_env() {
+        for var in [
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            "ACTIONS_RUNTIME_URL",
+            "ACTIONS_RUNTIME_TOKEN",
+            "ACTIONS_CACHE_URL",
+        ] {
+            assert!(is_secret_name(var), "{var} must be treated as secret");
+            assert_eq!(
+                arg(&format!(
+                    "--client_env={var}=https://pipelines.actions.githubusercontent.com/sig=abc"
+                )),
+                format!("--client_env={var}={REDACTED}")
+            );
+        }
+
+        let mut ws = serde_json::json!({
+            "kind": "WorkspaceStatus",
+            "payload": {"WorkspaceStatus": {"item": [
+                {"key": "ACTIONS_ID_TOKEN_REQUEST_URL", "value": "https://token.internal/?sig=xyz"},
+                {"key": "ACTIONS_RUNTIME_URL", "value": "https://runtime.internal/abc"},
+                {"key": "ACTIONS_CACHE_URL", "value": "https://cache.internal/def"},
+                {"key": "BUILD_USER", "value": "runner"},
+            ]}},
+        });
+        event(&mut ws);
+        let items = ws["payload"]["WorkspaceStatus"]["item"].as_array().unwrap();
+        assert_eq!(items[0]["value"], REDACTED);
+        assert_eq!(items[1]["value"], REDACTED);
+        assert_eq!(items[2]["value"], REDACTED);
+        assert_eq!(items[3]["value"], "runner");
+
+        let mut structured = serde_json::json!({
+            "kind": "StructuredCommandLine",
+            "payload": {"StructuredCommandLine": {"args": [
+                "--client_env=ACTIONS_RUNTIME_URL=https://runtime.internal/secret",
+                "--action_env=ACTIONS_CACHE_URL=https://cache.internal/secret",
+            ]}},
+        });
+        event(&mut structured);
+        assert_eq!(
+            structured["payload"]["StructuredCommandLine"]["args"],
+            serde_json::json!([
+                "--client_env=ACTIONS_RUNTIME_URL=<redacted>",
+                "--action_env=ACTIONS_CACHE_URL=<redacted>",
+            ])
+        );
+
+        let mut options = serde_json::json!({
+            "kind": "OptionsParsed",
+            "payload": {"OptionsParsed": {
+                "cmd_line": ["--client_env=ACTIONS_ID_TOKEN_REQUEST_URL=https://oidc.internal/tok"],
+            }},
+        });
+        event(&mut options);
+        assert_eq!(
+            options["payload"]["OptionsParsed"]["cmd_line"],
+            serde_json::json!(["--client_env=ACTIONS_ID_TOKEN_REQUEST_URL=<redacted>"])
+        );
+
+        let mut vars = HashMap::from([
+            (
+                "ACTIONS_ID_TOKEN_REQUEST_URL".to_string(),
+                "https://oidc.internal/tok".to_string(),
+            ),
+            (
+                "ACTIONS_RUNTIME_URL".to_string(),
+                "https://runtime.internal/tok".to_string(),
+            ),
+            (
+                "ACTIONS_CACHE_URL".to_string(),
+                "https://cache.internal/tok".to_string(),
+            ),
+            ("GITHUB_SHA".to_string(), "deadbeef".to_string()),
+        ]);
+        env(&mut vars);
+        assert_eq!(vars["ACTIONS_ID_TOKEN_REQUEST_URL"], REDACTED);
+        assert_eq!(vars["ACTIONS_RUNTIME_URL"], REDACTED);
+        assert_eq!(vars["ACTIONS_CACHE_URL"], REDACTED);
+        assert_eq!(vars["GITHUB_SHA"], "deadbeef");
     }
 }

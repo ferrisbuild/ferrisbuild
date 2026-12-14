@@ -1,57 +1,67 @@
 # FerrisRBE MCP
 
-FerrisRBE serves an MCP server at `/mcp` on its HTTP port: 19 read-only tools
-over the build data (`rbe_builds`, `rbe_build`, `rbe_build_events`,
-`rbe_build_log`, `rbe_build_profile`, `rbe_build_misses`, `rbe_build_targets`,
-`rbe_build_inputs`, `rbe_targets`, `rbe_target_history`, `rbe_tests`,
-`rbe_test_history`, `rbe_workers`, `rbe_externals`, `rbe_stats`,
-`rbe_metrics`, `rbe_blob`, `rbe_prometheus`, `rbe_warm_profiles`). The transport is streamable
-HTTP, stateless, with JSON responses.
+FerrisRBE expone un servidor MCP en `/mcp`, en su puerto HTTP: 20 herramientas
+read-only sobre los datos de builds (`rbe_builds`, `rbe_build`,
+`rbe_build_events`, `rbe_build_log`, `rbe_build_profile`, `rbe_build_misses`,
+`rbe_build_targets`, `rbe_build_inputs`, `rbe_targets`, `rbe_target_history`,
+`rbe_tests`, `rbe_test_history`, `rbe_workers`, `rbe_externals`, `rbe_stats`,
+`rbe_metrics`, `rbe_blob`, `rbe_prometheus`, `rbe_warm_profiles`,
+`rbe_report`). El transporte es streamable HTTP, sin estado, con respuestas
+JSON.
 
-`rbe_metrics` shows the counters of the running server, which restart with
-it. `rbe_prometheus` runs PromQL against the cluster's Prometheus
-(`FERRIS_PROMETHEUS_URL`), which keeps their history: the p90 queue wait over a
-week, cancelled operations per day.
+`rbe_metrics` muestra los contadores del proceso actual, que se reinician con
+él. `rbe_prometheus` ejecuta PromQL contra el Prometheus del clúster
+(`FERRIS_PROMETHEUS_URL`), que conserva su historia: espera p90 de cola durante
+una semana u operaciones canceladas por día.
 
-`rbe_warm_profiles` (also `GET /api/warm-profiles`) groups the CI builds of a
-window into the Bazel servers worth keeping warm: invocations that one
-restored server serves, because they agree on the Bazel binary, workspace,
-startup options and every option that shapes the analysis. Each profile
-carries what a producer replays to warm it and its estimated builds per job,
-told apart by the `JOB_NAME` build metadata
-(`--build_metadata=JOB_NAME=<job>`); builds without it are not jobs.
+`rbe_report` calcula el reporte de factura antes/después con la unidad
+`bazel_invocation`, las mismas fórmulas de la CLI y la visibilidad por tenant.
+Si `node_groups` está vacío y el llamante tiene visibilidad de plataforma, lee
+uso y tipos de nodos de Prometheus (y aplica `FERRIS_NODE_HOURLY_RATES` si está
+configurada); un llamante acotado a tenants no consulta la flota. La guía
+[roi.md](roi.md) documenta ventanas, tarifas, alcance y reconciliación.
 
-With `FERRIS_AUTH_ENABLED=true` every request needs `Authorization: Bearer
-<token>`: a JWT of the OIDC issuer (from a client in
-`FERRIS_AUTH_ALLOWED_CLIENTS`, when set) or one of `FERRIS_AUTH_STATIC_TOKENS`. The
-server also refuses any `Host` other than `localhost`, `127.0.0.1`, `::1` and
-`FERRIS_MCP_ALLOWED_HOSTS` (the public host, such as `ferris.example.com`), and any
-request carrying an `Origin` header, so a web page cannot call it. A
-signed-in user also needs the group in `FERRIS_AUTH_REQUIRED_GROUP`
-(the operators' group, for instance). With tenancy on ([tenancy.md](tenancy.md)),
-`rbe_workers`, `rbe_externals`, `rbe_metrics` and `rbe_prometheus` answer
-operators only, and every other tool shows the caller's tenants only.
+`rbe_warm_profiles` (también `GET /api/warm-profiles`) agrupa los builds de CI
+de una ventana en servidores Bazel que conviene mantener calientes:
+invocaciones que un mismo servidor restaurado atiende porque comparten binario,
+workspace, opciones de arranque y todas las opciones que moldean el análisis.
+Cada perfil incluye lo que un productor repite para calentarlo y su estimación
+de builds por job, distinguidos por `JOB_NAME`
+(`--build_metadata=JOB_NAME=<job>`); los builds sin esa metadata no son jobs.
 
-The REST API under `/api` has no tool for the endpoints the warm images use
-(`POST /api/cas/urls`, `POST /api/warm-leases`, `GET /api/warm-images`, see
-[snapshot.md](snapshot.md)), for `GET /api/builds/<id>/timeline` and the
-`GET /api/ws` live stream of the UI, or for `GET /api/health`.
+Con `FERRIS_AUTH_ENABLED=true`, toda petición necesita `Authorization: Bearer
+<token>`: un JWT del emisor OIDC (de un cliente de
+`FERRIS_AUTH_ALLOWED_CLIENTS`, si está configurado) o uno de
+`FERRIS_AUTH_STATIC_TOKENS`. El servidor también rechaza cualquier `Host` que
+no sea `localhost`, `127.0.0.1`, `::1` o `FERRIS_MCP_ALLOWED_HOSTS` (el host
+público, como `ferris.example.com`), y toda petición con header `Origin`, así
+una página web no puede llamarlo. Un usuario autenticado también necesita el
+grupo de `FERRIS_AUTH_REQUIRED_GROUP` (el de operadores, por ejemplo). Con
+tenancy activado ([tenancy.md](tenancy.md)), `rbe_workers`, `rbe_externals`,
+`rbe_metrics` y `rbe_prometheus` solo responden a operadores; las demás
+herramientas solo muestran los tenants del llamante.
 
-## Ways in
+La API REST bajo `/api` no tiene herramienta MCP para los endpoints de imágenes
+calientes (`POST /api/cas/urls`, `POST /api/warm-leases`,
+`GET /api/warm-images`, ver [snapshot.md](snapshot.md)), para
+`GET /api/builds/<id>/timeline`, para el stream en vivo `GET /api/ws` de la UI
+ni para `GET /api/health`.
 
-| From                         | How                                                          | Credential                                                           |
-| ---------------------------- | ------------------------------------------------------------ | -------------------------------------------------------------------- |
-| A laptop (recommended)       | `~/.ferris/bin/ferris-cli mcp`, a local stdio server         | your OIDC login, refreshed by `ferris-cli`; needs the required group |
-| A laptop with cluster access | `http://localhost:18080/mcp` while `ferris-cli connect` runs | same, injected by the proxy                                          |
-| Anything else (headless)     | `https://ferris.example.com/mcp`                             | `Authorization: Bearer` with a static token                          |
+## Formas de acceso
 
-`ferris-cli mcp` needs no cluster credentials and no process left running: the
-client starts it, and it relays each message to `https://<public host>/mcp`
-with your token. That URL is the `FERRIS_MCP_URL` that `ferris-cli install` saw,
-kept in `~/.ferris/config.json`; `FERRIS_MCP_URL` in the client's environment
-overrides it, and with neither `ferris-cli mcp` fails naming it. The token is the
-offline one of `ferris-cli login`, so it is tied to you, never lands in a client
-config, and survives idle days.
+| Desde                           | Cómo                                                          | Credencial                                                        |
+| ------------------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------- |
+| Laptop (recomendado)            | `~/.ferris/bin/ferris-cli mcp`, servidor stdio local          | tu login OIDC, renovado por `ferris-cli`; exige el grupo requerido |
+| Laptop con acceso al clúster    | `http://localhost:18080/mcp` con `ferris-cli connect` activo | la misma, inyectada por el proxy                                   |
+| Cualquier otro entorno headless | `https://ferris.example.com/mcp`                              | `Authorization: Bearer` con un token estático                      |
+
+`ferris-cli mcp` no necesita credenciales del clúster ni un proceso permanente:
+el cliente lo arranca y reenvía cada mensaje a `https://<host público>/mcp`
+con tu token. Esa URL es la `FERRIS_MCP_URL` que vio `ferris-cli install`,
+guardada en `~/.ferris/config.json`; la variable de entorno del cliente tiene
+prioridad y, si falta ambas, `ferris-cli mcp` falla nombrándola. El token es
+el offline de `ferris-cli login`: está ligado a ti, nunca queda en la config
+del cliente y sobrevive días de inactividad.
 
 ## Claude Code
 
@@ -59,14 +69,16 @@ config, and survives idle days.
 claude mcp add --scope user rbe -- ~/.ferris/bin/ferris-cli mcp
 ```
 
-`claude mcp list` shows `rbe: ... - ✔ Connected` when it works. The tools
-load when a session starts. With `ferris-cli connect` running, the HTTP form
-works too: `claude mcp add --transport http --scope user rbe http://localhost:18080/mcp`.
+`claude mcp list` muestra `rbe: ... - ✔ Connected` cuando funciona. Las
+herramientas se cargan al iniciar la sesión. Con `ferris-cli connect` activo,
+también funciona el transporte HTTP:
+`claude mcp add --transport http --scope user rbe http://localhost:18080/mcp`.
 
 ## opencode
 
+Archivo `~/.config/opencode/opencode.jsonc`:
+
 ```jsonc
-// ~/.config/opencode/opencode.jsonc
 {
   "mcp": {
     "rbe": {
@@ -78,16 +90,16 @@ works too: `claude mcp add --transport http --scope user rbe http://localhost:18
 }
 ```
 
-opencode's `remote` client has failed the handshake with this server (the
-cause is not investigated yet); the local server avoids it.
+El cliente `remote` de opencode ha fallado el handshake con este servidor (la
+causa aún no está investigada); el servidor local lo evita.
 
-## Any other client
+## Cualquier otro cliente
 
-A stdio client runs `~/.ferris/bin/ferris-cli mcp` as its command. A streamable
-HTTP client takes `https://<public host>/mcp` and an `Authorization` header
-with a static token.
+Un cliente stdio ejecuta `~/.ferris/bin/ferris-cli mcp` como comando. Un
+cliente streamable HTTP usa `https://<host público>/mcp` y un header
+`Authorization` con un token estático.
 
-## Checking the endpoint
+## Comprobar el endpoint
 
 ```bash
 curl -s -X POST http://localhost:18080/mcp \
@@ -96,10 +108,10 @@ curl -s -X POST http://localhost:18080/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
 ```
 
-| Answer                                  | Cause                                                              |
-| --------------------------------------- | ------------------------------------------------------------------ |
-| `200` with `serverInfo`                 | working                                                            |
-| `401`                                   | no or expired token: `ferris-cli login`, or check the static token |
-| `403 Host header is not allowed`        | a host outside `FERRIS_MCP_ALLOWED_HOSTS`                          |
-| `403 Origin header is not allowed`      | the client sends `Origin` (a browser); MCP clients must not        |
-| connection refused on `localhost:18080` | `ferris-cli connect` is not running                                |
+| Respuesta                             | Causa                                                              |
+| ------------------------------------- | ------------------------------------------------------------------ |
+| `200` con `serverInfo`                | funciona                                                           |
+| `401`                                 | falta token o expiró: `ferris-cli login`, o revisa el token estático |
+| `403 Host header is not allowed`      | un host fuera de `FERRIS_MCP_ALLOWED_HOSTS`                        |
+| `403 Origin header is not allowed`    | el cliente envía `Origin` (un navegador); los clientes MCP no deben |
+| conexión rechazada en `localhost:18080` | `ferris-cli connect` no está corriendo                            |

@@ -28,7 +28,7 @@
 //! leader adds a name, the labels, `nodeName`, the arguments and
 //! `REPO_URL`, also as `CI_PROJECT_URL` for a `snapshot` that predates it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -42,10 +42,17 @@ use rbe_bes::lease::WarmLeases;
 use rbe_bes::storage::BesStorage;
 use rbe_core::role::Role;
 use rbe_core::types::DigestInfo;
+use rbe_core::warm_protocol::{warm_image_key, warm_image_label_from_key, WARM_IMAGE_LABEL_PREFIX};
 use rbe_kube::Kube;
 
 /// The node annotation naming the set of images a prefetch took there.
 pub const PREFETCHED: &str = "ferrisrbe.dev/prefetched";
+/// Job annotation recording whether a prefetch Job ran `Stage::First` (`"first"`)
+/// or `Stage::All` (`"all"`).
+pub const PREFETCH_STAGE_ANNOTATION: &str = "ferrisrbe.dev/prefetch-stage";
+/// Job annotation listing the comma-separated warm image keys (`warm_image_key`)
+/// prefetched by that Job.
+pub const PREFETCH_IMAGE_KEYS_ANNOTATION: &str = "ferrisrbe.dev/prefetch-image-keys";
 const NODE_LABEL: &str = "ferrisrbe.dev/node";
 const IMAGES_LABEL: &str = "ferrisrbe.dev/images";
 const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
@@ -104,6 +111,20 @@ pub struct PrefetchConfig {
     pub taint_grace: Duration,
     pub max_jobs: usize,
     pub interval: Duration,
+    /// When enabled (`FERRIS_PREFETCH_LAZY_BLOCKS=1`), launched prefetch Jobs
+    /// receive `FERRIS_LAZY_BLOCKS=1` so `ferris-runner prefetch` registers
+    /// images with `nbd-daemon` and waits only for dump extents before the
+    /// leader lifts `ferris-generation`.
+    pub lazy_blocks: bool,
+}
+
+fn parse_bool_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 impl PrefetchConfig {
@@ -141,6 +162,7 @@ impl PrefetchConfig {
             taint_grace: Duration::from_secs(number("FERRIS_PREFETCH_TAINT_GRACE_SECS", 900)?),
             max_jobs: number("FERRIS_PREFETCH_MAX_JOBS", 4)? as usize,
             interval: Duration::from_secs(number("FERRIS_PREFETCH_INTERVAL_SECS", 30)?),
+            lazy_blocks: parse_bool_flag(var("FERRIS_PREFETCH_LAZY_BLOCKS").as_deref()),
         }))
     }
 
@@ -167,8 +189,16 @@ impl PrefetchConfig {
     }
 
     /// The Job that takes the images `images` names, those of `jobs`, onto
-    /// `node`.
-    pub fn job_for(&self, template: &Value, node: &str, images: &str, jobs: &[String]) -> Value {
+    /// `node`, recording `stage` and `image_keys` in its metadata annotations.
+    pub fn job_for(
+        &self,
+        template: &Value,
+        node: &str,
+        images: &str,
+        jobs: &[String],
+        stage: Stage,
+        image_keys: &[String],
+    ) -> Value {
         let mut job = template.clone();
         job["metadata"]["generateName"] = json!("rbe-prefetch-");
         let label = |labels: &mut Value| {
@@ -181,6 +211,18 @@ impl PrefetchConfig {
         };
         label(&mut job["metadata"]["labels"]);
         label(&mut job["spec"]["template"]["metadata"]["labels"]);
+        let mut keys: Vec<&str> = image_keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| is_valid_image_key(k))
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if !job["metadata"]["annotations"].is_object() {
+            job["metadata"]["annotations"] = json!({});
+        }
+        job["metadata"]["annotations"][PREFETCH_STAGE_ANNOTATION] = json!(stage.as_str());
+        job["metadata"]["annotations"][PREFETCH_IMAGE_KEYS_ANNOTATION] = json!(keys.join(","));
         job["spec"]["template"]["spec"]["nodeName"] = json!(node);
         let container = &mut job["spec"]["template"]["spec"]["containers"][0];
         container["args"] = json!(jobs);
@@ -191,9 +233,72 @@ impl PrefetchConfig {
             env.retain(|e| e["name"] != "REPO_URL" && e["name"] != "CI_PROJECT_URL");
             env.push(json!({"name": "REPO_URL", "value": self.repo}));
             env.push(json!({"name": "CI_PROJECT_URL", "value": self.repo}));
+            if self.lazy_blocks {
+                env.retain(|e| e["name"] != "FERRIS_LAZY_BLOCKS");
+                env.push(json!({"name": "FERRIS_LAZY_BLOCKS", "value": "1"}));
+            }
         }
         job
     }
+}
+
+/// Validates that `key` is a 16-character lowercase hexadecimal digest prefix.
+fn is_valid_image_key(key: &str) -> bool {
+    key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Sorted unique per-image keys (`warm_image_key`) for `images`.
+pub fn warm_image_keys(images: &[String]) -> Vec<String> {
+    let mut keys: Vec<String> = images.iter().map(|img| warm_image_key(img)).collect();
+    keys.sort_unstable();
+    keys.dedup();
+    keys
+}
+
+/// Computes the JSON merge-patch entries under `metadata.labels` for warm image
+/// labels on a node: sets `"1"` for any missing `desired_keys`, and when `prune`
+/// is `true` sets `null` for obsolete `ferrisrbe.dev/warm-*` labels.
+pub fn warm_labels_patch(
+    existing_labels: &HashMap<String, String>,
+    desired_keys: &[String],
+    prune: bool,
+) -> BTreeMap<String, Value> {
+    let mut patch = BTreeMap::new();
+    let mut desired_labels = HashSet::new();
+    for key in desired_keys {
+        if !is_valid_image_key(key) {
+            continue;
+        }
+        let label = warm_image_label_from_key(key);
+        if existing_labels.get(&label).map(String::as_str) != Some("1") {
+            patch.insert(label.clone(), json!("1"));
+        }
+        desired_labels.insert(label);
+    }
+    if prune {
+        for key in existing_labels.keys() {
+            if key.starts_with(WARM_IMAGE_LABEL_PREFIX) && !desired_labels.contains(key) {
+                patch.insert(key.clone(), Value::Null);
+            }
+        }
+    }
+    patch
+}
+
+/// Builds the JSON merge-patch body for a node's `ferrisrbe.dev/prefetched`
+/// annotation and/or `ferrisrbe.dev/warm-*` labels.
+pub fn node_metadata_patch(
+    prefetched: Option<&str>,
+    labels: Option<&BTreeMap<String, Value>>,
+) -> Value {
+    let mut metadata = serde_json::Map::new();
+    if let Some(key) = prefetched {
+        metadata.insert("annotations".into(), json!({PREFETCHED: key}));
+    }
+    if let Some(labels) = labels.filter(|map| !map.is_empty()) {
+        metadata.insert("labels".into(), json!(labels));
+    }
+    json!({"metadata": metadata})
 }
 
 /// Names a set of images in a label value: the first 16 hex digits of the
@@ -257,15 +362,33 @@ pub struct PrefetchJob {
     pub node: String,
     pub images: String,
     pub succeeded: bool,
+    pub stage: Option<Stage>,
+    pub image_keys: Vec<String>,
 }
 
 impl PrefetchJob {
     fn from_api(job: &Value) -> Option<Self> {
         let labels = &job["metadata"]["labels"];
+        let annotations = &job["metadata"]["annotations"];
+        let stage = annotations[PREFETCH_STAGE_ANNOTATION]
+            .as_str()
+            .and_then(Stage::parse);
+        let mut image_keys: Vec<String> = annotations[PREFETCH_IMAGE_KEYS_ANNOTATION]
+            .as_str()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|k| is_valid_image_key(k))
+            .map(String::from)
+            .collect();
+        image_keys.sort_unstable();
+        image_keys.dedup();
         Some(Self {
             node: labels[NODE_LABEL].as_str()?.to_string(),
             images: labels[IMAGES_LABEL].as_str()?.to_string(),
             succeeded: job["status"]["succeeded"].as_u64().unwrap_or(0) > 0,
+            stage,
+            image_keys,
         })
     }
 }
@@ -277,6 +400,23 @@ pub enum Stage {
     First,
     /// Every image of the node.
     All,
+}
+
+impl Stage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::First => "first",
+            Self::All => "all",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "first" => Some(Self::First),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
 }
 
 /// A pod waiting for a node to run on.
@@ -336,6 +476,9 @@ pub fn first_job<'a>(
 pub struct Plan {
     /// Nodes that took `images` with a job that succeeded.
     pub record: Vec<String>,
+    /// Per-node `metadata.labels` merge patches (`"1"` to add, `null` to prune
+    /// obsolete `ferrisrbe.dev/warm-*` labels after `Stage::All`).
+    pub labels: Vec<(String, BTreeMap<String, Value>)>,
     /// Nodes to lift the taint from, and whether only the grace ran out.
     pub lift: Vec<(String, bool)>,
     /// Nodes to launch a prefetch job on, and how much it takes.
@@ -349,18 +492,16 @@ pub fn plan(
     nodes: &[CiNode],
     jobs: &[PrefetchJob],
     images: &str,
+    image_keys: &[String],
     max_jobs: usize,
     taint_grace: Duration,
     now: DateTime<Utc>,
 ) -> Plan {
-    let succeeded: HashMap<&str, HashSet<&str>> =
+    let succeeded: HashMap<&str, Vec<&PrefetchJob>> =
         jobs.iter()
             .filter(|j| j.succeeded)
             .fold(HashMap::new(), |mut by_node, job| {
-                by_node
-                    .entry(job.node.as_str())
-                    .or_default()
-                    .insert(job.images.as_str());
+                by_node.entry(job.node.as_str()).or_default().push(job);
                 by_node
             });
     let busy: HashSet<&str> = jobs
@@ -372,10 +513,33 @@ pub fn plan(
     let mut free = max_jobs.saturating_sub(busy.len());
     for node in nodes {
         let took = succeeded.get(node.name.as_str());
-        let current = node.prefetched.as_deref() == Some(images)
-            || took.is_some_and(|sets| sets.contains(images));
-        if current && node.prefetched.as_deref() != Some(images) {
-            plan.record.push(node.name.clone());
+        let current = !images.is_empty()
+            && (node.prefetched.as_deref() == Some(images)
+                || took.is_some_and(|done| done.iter().any(|j| j.images == images)));
+        if current {
+            if node.prefetched.as_deref() != Some(images) {
+                plan.record.push(node.name.clone());
+            }
+            let patch = warm_labels_patch(&node.labels, image_keys, true);
+            if !patch.is_empty() {
+                plan.labels.push((node.name.clone(), patch));
+            }
+        } else if node.prefetched.is_none() {
+            if let Some(done) = took {
+                let mut first_keys: Vec<String> = done
+                    .iter()
+                    .filter(|j| j.stage == Some(Stage::First))
+                    .flat_map(|j| j.image_keys.iter().cloned())
+                    .collect();
+                first_keys.sort_unstable();
+                first_keys.dedup();
+                if !first_keys.is_empty() {
+                    let patch = warm_labels_patch(&node.labels, &first_keys, false);
+                    if !patch.is_empty() {
+                        plan.labels.push((node.name.clone(), patch));
+                    }
+                }
+            }
         }
         if node.tainted {
             let has_images = node.prefetched.is_some() || took.is_some();
@@ -386,7 +550,12 @@ pub fn plan(
                 plan.lift.push((node.name.clone(), !has_images));
             }
         }
-        if !current && node.schedulable && !busy.contains(node.name.as_str()) && free > 0 {
+        if !current
+            && !images.is_empty()
+            && node.schedulable
+            && !busy.contains(node.name.as_str())
+            && free > 0
+        {
             let new = node.tainted && node.prefetched.is_none() && took.is_none();
             let stage = if new { Stage::First } else { Stage::All };
             plan.launch.push((node.name.clone(), stage));
@@ -404,6 +573,8 @@ pub struct Grouping {
     /// `(key, nodes)` by image set, the key empty for nodes whose jobs have
     /// no image.
     pub groups: Vec<(String, Vec<CiNode>)>,
+    /// Sorted unique per-image keys (`warm_image_key`) for each image-set key.
+    pub group_image_keys: HashMap<String, Vec<String>>,
     /// Each node's own jobs and images, by name.
     pub wanted: HashMap<String, NodeWants>,
     /// Each node's labels, by name.
@@ -421,6 +592,7 @@ pub fn group_nodes(
     image_of: &HashMap<String, String>,
 ) -> Grouping {
     let mut groups: Vec<(String, Vec<CiNode>)> = Vec::new();
+    let mut group_image_keys: HashMap<String, Vec<String>> = HashMap::new();
     let mut wanted = HashMap::new();
     let mut labels = HashMap::new();
     for node in nodes {
@@ -434,6 +606,9 @@ pub fn group_nodes(
         } else {
             images_key(&images)
         };
+        group_image_keys
+            .entry(key.clone())
+            .or_insert_with(|| warm_image_keys(&images));
         wanted.insert(node.name.clone(), (node_jobs, images));
         labels.insert(node.name.clone(), node.labels.clone());
         match groups.iter_mut().find(|(k, _)| *k == key) {
@@ -443,6 +618,7 @@ pub fn group_nodes(
     }
     Grouping {
         groups,
+        group_image_keys,
         wanted,
         labels,
     }
@@ -454,6 +630,7 @@ pub fn group_nodes(
 /// still running.
 pub fn plan_groups(
     groups: &[(String, Vec<CiNode>)],
+    group_image_keys: &HashMap<String, Vec<String>>,
     jobs: &[PrefetchJob],
     max_jobs: usize,
     taint_grace: Duration,
@@ -469,7 +646,16 @@ pub fn plan_groups(
         .iter()
         .map(|(key, nodes)| {
             let budget = if key.is_empty() { 0 } else { free };
-            let plan = plan(nodes, jobs, key, running.len() + budget, taint_grace, now);
+            let keys = group_image_keys.get(key).map(Vec::as_slice).unwrap_or(&[]);
+            let plan = plan(
+                nodes,
+                jobs,
+                key,
+                keys,
+                running.len() + budget,
+                taint_grace,
+                now,
+            );
             free -= plan.launch.len().min(free);
             (key.clone(), plan)
         })
@@ -487,10 +673,11 @@ pub(crate) async fn run(
 ) {
     role.led().await;
     info!(
-        "prefetch jobs: the images of {} on the nodes {} (every {:?})",
+        "prefetch jobs: the images of {} on the nodes {} (every {:?}, lazy_blocks={})",
         rbe_core::env::var("FERRIS_PREFETCH_JOBS").unwrap_or_default(),
         config.node_selector,
-        config.interval
+        config.interval,
+        config.lazy_blocks
     );
     let mut interval = tokio::time::interval(config.interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -567,11 +754,13 @@ async fn round(
         .collect();
     let Grouping {
         groups,
+        group_image_keys,
         wanted,
         labels,
     } = group_nodes(config, nodes, &image_of);
     let plans = plan_groups(
         &groups,
+        &group_image_keys,
         &jobs,
         config.max_jobs,
         config.taint_grace,
@@ -588,14 +777,24 @@ async fn round(
     };
     let mut template = None;
     for (key, plan) in &plans {
+        let label_patches: HashMap<&str, &BTreeMap<String, Value>> = plan
+            .labels
+            .iter()
+            .map(|(node, patch)| (node.as_str(), patch))
+            .collect();
+        let mut patched_nodes = HashSet::new();
         for node in &plan.record {
-            patch_node(
-                kube,
-                node,
-                json!({"metadata": {"annotations": {PREFETCHED: key}}}),
-            )
-            .await?;
+            let node_labels = label_patches.get(node.as_str()).copied();
+            patch_node(kube, node, node_metadata_patch(Some(key), node_labels)).await?;
+            patched_nodes.insert(node.as_str());
             info!("prefetch jobs: {node} holds the images {key}");
+        }
+        for (node, patch) in &plan.labels {
+            if patched_nodes.contains(node.as_str()) {
+                continue;
+            }
+            patch_node(kube, node, node_metadata_patch(None, Some(patch))).await?;
+            info!("prefetch jobs: updated warm image labels on {node}");
         }
         for (node, overdue) in &plan.lift {
             lift_taint(kube, node, &config.taint).await?;
@@ -622,7 +821,7 @@ async fn round(
                 Stage::All => None,
             };
             let only;
-            let (key, node_jobs, images) = match first {
+            let (effective_stage, key, node_jobs, images) = match first {
                 Some(job) => {
                     let image = image_of[job].clone();
                     only = (
@@ -630,17 +829,18 @@ async fn round(
                         vec![job.clone()],
                         vec![image],
                     );
-                    (&only.0, &only.1, &only.2)
+                    (Stage::First, &only.0, &only.1, &only.2)
                 }
-                None => (key, node_jobs, images),
+                None => (Stage::All, key, node_jobs, images),
             };
+            let keys = warm_image_keys(images);
             let (status, body) = kube
                 .call(
                     Method::POST,
                     &jobs_path,
                     Some((
                         "application/json",
-                        config.job_for(template, node, key, node_jobs),
+                        config.job_for(template, node, key, node_jobs, effective_stage, &keys),
                     )),
                 )
                 .await?;
@@ -750,13 +950,31 @@ mod tests {
             node: node.into(),
             images: images.into(),
             succeeded,
+            stage: None,
+            image_keys: Vec::new(),
+        }
+    }
+
+    fn staged_job(
+        node: &str,
+        images: &str,
+        succeeded: bool,
+        stage: Stage,
+        image_keys: &[String],
+    ) -> PrefetchJob {
+        PrefetchJob {
+            node: node.into(),
+            images: images.into(),
+            succeeded,
+            stage: Some(stage),
+            image_keys: image_keys.to_vec(),
         }
     }
 
     #[test]
     fn a_node_without_the_current_images_gets_a_job_and_one_with_them_none() {
         let nodes = [node("a", Some("old"), false), node("b", Some("new"), false)];
-        let plan = plan(&nodes, &[], "new", 4, GRACE, now());
+        let plan = plan(&nodes, &[], "new", &[], 4, GRACE, now());
         assert_eq!(plan.launch, vec![("a".to_string(), Stage::All)]);
         assert!(plan.record.is_empty() && plan.lift.is_empty());
     }
@@ -764,7 +982,15 @@ mod tests {
     #[test]
     fn a_succeeded_job_is_recorded_and_opens_its_tainted_node() {
         let nodes = [node("a", None, true)];
-        let plan = plan(&nodes, &[job("a", "new", true)], "new", 4, GRACE, now());
+        let plan = plan(
+            &nodes,
+            &[job("a", "new", true)],
+            "new",
+            &[],
+            4,
+            GRACE,
+            now(),
+        );
         assert_eq!(plan.record, vec!["a".to_string()]);
         assert_eq!(plan.lift, vec![("a".to_string(), false)]);
         assert!(plan.launch.is_empty());
@@ -773,7 +999,15 @@ mod tests {
     #[test]
     fn a_node_with_older_images_is_opened_and_refreshed() {
         let nodes = [node("a", None, true)];
-        let plan = plan(&nodes, &[job("a", "old", true)], "new", 4, GRACE, now());
+        let plan = plan(
+            &nodes,
+            &[job("a", "old", true)],
+            "new",
+            &[],
+            4,
+            GRACE,
+            now(),
+        );
         assert!(plan.record.is_empty());
         assert_eq!(plan.lift, vec![("a".to_string(), false)]);
         assert_eq!(plan.launch, vec![("a".to_string(), Stage::All)]);
@@ -787,7 +1021,7 @@ mod tests {
             node("c", None, false),
         ];
         let jobs = [job("a", "new", false)];
-        let plan = plan(&nodes, &jobs, "new", 2, GRACE, now());
+        let plan = plan(&nodes, &jobs, "new", &[], 2, GRACE, now());
         assert_eq!(plan.launch, vec![("b".to_string(), Stage::All)]);
         assert!(plan.lift.is_empty());
     }
@@ -796,7 +1030,15 @@ mod tests {
     fn a_new_node_opens_with_one_image_and_then_takes_the_rest() {
         let new = node("a", None, true);
         let round = |jobs: &[PrefetchJob], node: &CiNode| {
-            plan(std::slice::from_ref(node), jobs, "all", 4, GRACE, now())
+            plan(
+                std::slice::from_ref(node),
+                jobs,
+                "all",
+                &[],
+                4,
+                GRACE,
+                now(),
+            )
         };
         let stage = |stage| vec![("a".to_string(), stage)];
         assert_eq!(round(&[], &new).launch, stage(Stage::First));
@@ -816,7 +1058,7 @@ mod tests {
     #[test]
     fn a_new_leader_takes_up_an_open_node_where_it_was() {
         let open = node("a", None, false);
-        let plan = plan(&[open], &[], "all", 4, GRACE, now());
+        let plan = plan(&[open], &[], "all", &[], 4, GRACE, now());
         assert_eq!(plan.launch, vec![("a".to_string(), Stage::All)]);
     }
 
@@ -902,7 +1144,15 @@ mod tests {
     fn a_node_tainted_past_the_grace_is_opened_without_images() {
         let mut late = node("a", None, true);
         late.joined = Some(now() - chrono::Duration::minutes(20));
-        let plan = plan(&[late], &[job("a", "new", false)], "new", 4, GRACE, now());
+        let plan = plan(
+            &[late],
+            &[job("a", "new", false)],
+            "new",
+            &[],
+            4,
+            GRACE,
+            now(),
+        );
         assert_eq!(plan.lift, vec![("a".to_string(), true)]);
     }
 
@@ -910,14 +1160,14 @@ mod tests {
     fn an_unschedulable_node_gets_no_job() {
         let mut cordoned = node("a", None, false);
         cordoned.schedulable = false;
-        assert!(plan(&[cordoned], &[], "new", 4, GRACE, now())
+        assert!(plan(&[cordoned], &[], "new", &[], 4, GRACE, now())
             .launch
             .is_empty());
     }
 
     #[test]
     fn no_images_launch_nothing() {
-        let plan = plan(&[node("a", None, false)], &[], "", 0, GRACE, now());
+        let plan = plan(&[node("a", None, false)], &[], "", &[], 0, GRACE, now());
         assert!(plan.launch.is_empty());
     }
 
@@ -945,23 +1195,42 @@ mod tests {
             taint_grace: GRACE,
             max_jobs: 4,
             interval: Duration::from_secs(30),
+            lazy_blocks: false,
         };
         let template = json!({
-            "metadata": {"labels": {"app": "rbe-prefetch"}},
+            "metadata": {"labels": {"app": "rbe-prefetch"}, "annotations": {"existing": "yes"}},
             "spec": {"template": {"spec": {"containers": [{
                 "name": "prefetch",
                 "env": [{"name": "CI_PROJECT_URL", "value": "stale"}]
             }]}}}
         });
+        let k1 = warm_image_key("warm/build/1");
+        let k2 = warm_image_key("warm/test/1");
+        let mut expected_keys = vec![k1.clone(), k2.clone()];
+        expected_keys.sort();
         let job = config.job_for(
             &template,
             "ip-1.ec2.internal",
             "abcd",
             &["quality:build".into(), "quality:test".into()],
+            Stage::All,
+            &[k2.clone(), k1.clone(), k1.clone()],
         );
         assert_eq!(job["metadata"]["generateName"], "rbe-prefetch-");
         assert_eq!(job["metadata"]["labels"]["app"], "rbe-prefetch");
         assert_eq!(job["metadata"]["labels"][NODE_LABEL], "ip-1.ec2.internal");
+        assert_eq!(job["metadata"]["annotations"]["existing"], "yes");
+        assert_eq!(
+            job["metadata"]["annotations"][PREFETCH_STAGE_ANNOTATION],
+            "all"
+        );
+        assert_eq!(
+            job["metadata"]["annotations"][PREFETCH_IMAGE_KEYS_ANNOTATION],
+            expected_keys.join(",")
+        );
+        let parsed = PrefetchJob::from_api(&job).expect("round-trip PrefetchJob");
+        assert_eq!(parsed.stage, Some(Stage::All));
+        assert_eq!(parsed.image_keys, expected_keys);
         let pod = &job["spec"]["template"];
         assert_eq!(pod["metadata"]["labels"][IMAGES_LABEL], "abcd");
         assert_eq!(pod["spec"]["nodeName"], "ip-1.ec2.internal");
@@ -972,6 +1241,40 @@ mod tests {
             json!([
                 {"name": "REPO_URL", "value": "https://git/acme"},
                 {"name": "CI_PROJECT_URL", "value": "https://git/acme"}
+            ])
+        );
+
+        let mut lazy_config = config;
+        lazy_config.lazy_blocks = true;
+        let lazy_template = json!({
+            "metadata": {"labels": {"app": "rbe-prefetch"}},
+            "spec": {"template": {"spec": {"containers": [{
+                "name": "prefetch",
+                "env": [{"name": "FERRIS_LAZY_BLOCKS", "value": "0"}]
+            }]}}}
+        });
+        let lazy_job = lazy_config.job_for(
+            &lazy_template,
+            "ip-1.ec2.internal",
+            "abcd",
+            &["quality:build".into()],
+            Stage::First,
+            std::slice::from_ref(&k1),
+        );
+        assert_eq!(
+            lazy_job["metadata"]["annotations"][PREFETCH_STAGE_ANNOTATION],
+            "first"
+        );
+        assert_eq!(
+            lazy_job["metadata"]["annotations"][PREFETCH_IMAGE_KEYS_ANNOTATION],
+            k1
+        );
+        assert_eq!(
+            lazy_job["spec"]["template"]["spec"]["containers"][0]["env"],
+            json!([
+                {"name": "REPO_URL", "value": "https://git/acme"},
+                {"name": "CI_PROJECT_URL", "value": "https://git/acme"},
+                {"name": "FERRIS_LAZY_BLOCKS", "value": "1"}
             ])
         );
     }
@@ -1026,6 +1329,7 @@ mod tests {
             taint_grace: GRACE,
             max_jobs: 4,
             interval: Duration::from_secs(30),
+            lazy_blocks: false,
         };
         assert_eq!(
             config.jobs_for(&labels(&[("workload", "ci-ephemeral")])),
@@ -1058,8 +1362,9 @@ mod tests {
             ),
             ("protected".to_string(), vec![node("p1", None, true)]),
         ];
+        let empty_keys = HashMap::new();
         let running = [job("e0", "mr", false)];
-        let plans = plan_groups(&groups, &running, 2, GRACE, now());
+        let plans = plan_groups(&groups, &empty_keys, &running, 2, GRACE, now());
         let launched: Vec<&str> = plans
             .iter()
             .flat_map(|(_, p)| &p.launch)
@@ -1067,7 +1372,7 @@ mod tests {
             .collect();
         assert_eq!(launched, vec!["e1"], "one slot left after the running job");
 
-        let plans = plan_groups(&groups, &[], 3, GRACE, now());
+        let plans = plan_groups(&groups, &empty_keys, &[], 3, GRACE, now());
         let first = |name: &str| (name.to_string(), Stage::First);
         assert_eq!(plans[0].1.launch, vec![first("e1"), first("e2")]);
         assert_eq!(plans[1].1.launch, vec![first("p1")]);
@@ -1077,7 +1382,14 @@ mod tests {
     fn nodes_whose_jobs_have_no_image_launch_nothing_but_open_after_the_grace() {
         let mut late = node("x", None, true);
         late.joined = Some(now() - chrono::Duration::minutes(20));
-        let plans = plan_groups(&[(String::new(), vec![late])], &[], 4, GRACE, now());
+        let plans = plan_groups(
+            &[(String::new(), vec![late])],
+            &HashMap::new(),
+            &[],
+            4,
+            GRACE,
+            now(),
+        );
         assert!(plans[0].1.launch.is_empty());
         assert_eq!(plans[0].1.lift, vec![("x".to_string(), true)]);
     }
@@ -1097,6 +1409,7 @@ mod tests {
             taint_grace: GRACE,
             max_jobs: 4,
             interval: Duration::from_secs(30),
+            lazy_blocks: false,
         };
         let mut protected = node("p1", None, true);
         protected.labels = labels(&[("workload", "ci-protected")]);
@@ -1106,11 +1419,16 @@ mod tests {
 
         let Grouping {
             groups,
+            group_image_keys,
             wanted,
             labels,
         } = group_nodes(&config, vec![protected, ephemeral], &image_of);
 
         assert_eq!(groups.len(), 1, "deploy has no image yet: one image set");
+        assert_eq!(
+            group_image_keys[&groups[0].0],
+            vec![warm_image_key("warm/b/1")]
+        );
         assert_eq!(
             wanted["p1"].0,
             vec!["quality:build".to_string(), "deploy".to_string()]
@@ -1118,5 +1436,191 @@ mod tests {
         assert_eq!(wanted["e1"].0, vec!["quality:build".to_string()]);
         assert_eq!(wanted["e1"].1, vec!["warm/b/1".to_string()]);
         assert_eq!(labels["p1"]["workload"], "ci-protected");
+    }
+
+    #[test]
+    fn stage_first_adds_warm_labels_without_pruning_and_stage_all_publishes_and_prunes() {
+        let k_old = warm_image_key("warm/build/0");
+        let k_first = warm_image_key("warm/build/1");
+        let k_second = warm_image_key("warm/test/1");
+        let k_v2 = warm_image_key("warm/build/2");
+        let l_old = warm_image_label_from_key(&k_old);
+        let l_first = warm_image_label_from_key(&k_first);
+        let l_second = warm_image_label_from_key(&k_second);
+        let l_v2 = warm_image_label_from_key(&k_v2);
+        let all_keys = warm_image_keys(&["warm/build/1".into(), "warm/test/1".into()]);
+
+        let mut fresh = node("a", None, true);
+        fresh.labels = labels(&[("workload", "ci-ephemeral"), (&l_old, "1")]);
+        let first_job = staged_job(
+            "a",
+            "first-set",
+            true,
+            Stage::First,
+            std::slice::from_ref(&k_first),
+        );
+        let after_first = plan(
+            std::slice::from_ref(&fresh),
+            std::slice::from_ref(&first_job),
+            "all-set",
+            &all_keys,
+            4,
+            GRACE,
+            now(),
+        );
+        assert!(after_first.record.is_empty());
+        assert_eq!(after_first.lift, vec![("a".to_string(), false)]);
+        assert_eq!(after_first.launch, vec![("a".to_string(), Stage::All)]);
+        assert_eq!(
+            after_first.labels,
+            vec![(
+                "a".to_string(),
+                BTreeMap::from([(l_first.clone(), json!("1"))])
+            )],
+            "Stage::First adds its warm label without pruning existing warm labels"
+        );
+
+        let mut opened = fresh.clone();
+        opened.tainted = false;
+        opened.labels.insert(l_first.clone(), "1".into());
+        let while_all_runs = plan(
+            std::slice::from_ref(&opened),
+            &[
+                first_job.clone(),
+                staged_job("a", "all-set", false, Stage::All, &all_keys),
+            ],
+            "all-set",
+            &all_keys,
+            4,
+            GRACE,
+            now(),
+        );
+        assert!(
+            while_all_runs.labels.is_empty(),
+            "already-published Stage::First label emits no redundant patch"
+        );
+
+        let after_all = plan(
+            std::slice::from_ref(&opened),
+            &[
+                first_job.clone(),
+                staged_job("a", "all-set", true, Stage::All, &all_keys),
+            ],
+            "all-set",
+            &all_keys,
+            4,
+            GRACE,
+            now(),
+        );
+        assert_eq!(after_all.record, vec!["a".to_string()]);
+        assert_eq!(
+            after_all.labels,
+            vec![(
+                "a".to_string(),
+                BTreeMap::from([(l_old.clone(), Value::Null), (l_second.clone(), json!("1"))])
+            )],
+            "Stage::All publishes missing current labels, prunes obsolete warm labels with null, and preserves non-warm labels"
+        );
+        let combined = node_metadata_patch(Some("all-set"), Some(&after_all.labels[0].1));
+        assert_eq!(
+            combined,
+            json!({
+                "metadata": {
+                    "annotations": { PREFETCHED: "all-set" },
+                    "labels": {
+                        l_old.as_str(): Value::Null,
+                        l_second.as_str(): "1"
+                    }
+                }
+            })
+        );
+
+        let mut steady = node("a", Some("all-set"), false);
+        steady.labels = labels(&[
+            ("workload", "ci-ephemeral"),
+            (&l_first, "1"),
+            (&l_second, "1"),
+        ]);
+        let no_op = plan(
+            std::slice::from_ref(&steady),
+            std::slice::from_ref(&first_job),
+            "all-set",
+            &all_keys,
+            4,
+            GRACE,
+            now(),
+        );
+        assert!(no_op.record.is_empty() && no_op.labels.is_empty() && no_op.launch.is_empty());
+
+        let mut upgraded_v2 = node("a", Some("v2-set"), false);
+        upgraded_v2.labels =
+            labels(&[("workload", "ci-ephemeral"), (&l_v2, "1"), (&l_second, "1")]);
+        let next_gen = plan(
+            std::slice::from_ref(&upgraded_v2),
+            &[first_job],
+            "v3-set",
+            &warm_image_keys(&["warm/build/3".into(), "warm/test/1".into()]),
+            4,
+            GRACE,
+            now(),
+        );
+        assert!(
+            next_gen.labels.is_empty(),
+            "stale Stage::First job still within TTL must not resurrect pruned warm labels once node.prefetched is set"
+        );
+
+        let backfill_node = node("b", Some("all-set"), false);
+        let backfill = plan(
+            std::slice::from_ref(&backfill_node),
+            &[],
+            "all-set",
+            &all_keys,
+            4,
+            GRACE,
+            now(),
+        );
+        assert!(backfill.record.is_empty());
+        assert_eq!(
+            backfill.labels,
+            vec![(
+                "b".to_string(),
+                BTreeMap::from([(l_first, json!("1")), (l_second, json!("1"))])
+            )],
+            "node already annotated by an older leader gets warm labels backfilled"
+        );
+    }
+
+    #[test]
+    fn prefetch_job_from_api_ignores_missing_or_malformed_warm_annotations() {
+        let legacy = json!({
+            "metadata": {
+                "labels": {
+                    NODE_LABEL: "ip-1",
+                    IMAGES_LABEL: "abc123"
+                }
+            },
+            "status": {"succeeded": 1}
+        });
+        let parsed = PrefetchJob::from_api(&legacy).unwrap();
+        assert_eq!(parsed.stage, None);
+        assert!(parsed.image_keys.is_empty());
+
+        let valid_key = warm_image_key("warm/x/1");
+        let malformed = json!({
+            "metadata": {
+                "labels": {
+                    NODE_LABEL: "ip-1",
+                    IMAGES_LABEL: "abc123"
+                },
+                "annotations": {
+                    PREFETCH_STAGE_ANNOTATION: "unknown",
+                    PREFETCH_IMAGE_KEYS_ANNOTATION: format!("not-hex, {valid_key}, ../bad, {valid_key}")
+                }
+            },
+            "status": {"succeeded": 1}
+        });
+        let parsed = PrefetchJob::from_api(&malformed).unwrap();
+        assert_eq!(parsed.stage, None);
+        assert_eq!(parsed.image_keys, vec![valid_key]);
     }
 }

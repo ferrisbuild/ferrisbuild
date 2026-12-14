@@ -103,6 +103,13 @@ pub(crate) const TOKEN_FILE_VAR: &str = "FERRIS_CI_TOKEN_FILE";
 /// replays use too when no other is named.
 const MOUNTED_CREDENTIAL_HELPER: &str = "/etc/rbe/rbe_credential_helper";
 
+/// Credential cache TTL passed to producer replays. Shorter than the default
+/// `idle_gc` so producer entries expire before the dump, and different from
+/// Bazel's `30m` default so `CredentialModule` invalidates the credential cache
+/// both when a replay resumes a `30m` server and when a job pod resumes this
+/// dump under the default `30m`.
+const REPLAY_CREDENTIAL_CACHE_DURATION: &str = "10s";
+
 /// The credential helper the replays hand to Bazel for FerrisRBE's hosts:
 /// `FERRIS_CREDENTIAL_HELPER`, which must exist; else, with a token to give,
 /// this binary (`ferris-runner get`), which reads it from the file
@@ -168,10 +175,29 @@ struct Settings {
     replay_env: Vec<String>,
     /// The profile the pod was launched for (`produce --once`).
     want: Option<String>,
+    /// Chunk size in bytes for pushed warm images (`--chunk-bytes` or
+    /// `FERRIS_CHUNK_BYTES`, defaulting to [`image::PRODUCER_CHUNK_BYTES`]).
+    chunk_bytes: u64,
+}
+
+/// Resolves the producer's chunk size from CLI `--chunk-bytes`, `FERRIS_CHUNK_BYTES`,
+/// or the 1 MiB default, validating it against [`image::validate_chunk_bytes`].
+fn resolve_chunk_bytes(cli: Option<u64>, env: Option<String>) -> Result<u64> {
+    let chunk = match cli {
+        Some(value) => value,
+        None => match env {
+            Some(text) => text
+                .parse::<u64>()
+                .with_context(|| format!("FERRIS_CHUNK_BYTES takes bytes, not {text:?}"))?,
+            None => image::PRODUCER_CHUNK_BYTES,
+        },
+    };
+    image::validate_chunk_bytes(chunk)?;
+    Ok(chunk)
 }
 
 impl Settings {
-    fn from_env() -> Result<Self> {
+    fn from_env(chunk_bytes: Option<u64>) -> Result<Self> {
         let var = rbe_core::env::non_empty;
         let required = |name: &str| var(name).with_context(|| format!("{name} is required"));
         let seconds = |name: &str, default: u64| -> Result<Duration> {
@@ -218,6 +244,7 @@ impl Settings {
                 std::env::current_exe,
             )?,
             replay_env: replay_env_names(var("FERRIS_REPLAY_ENV")),
+            chunk_bytes: resolve_chunk_bytes(chunk_bytes, var("FERRIS_CHUNK_BYTES"))?,
             pod,
             ordinal,
             dir,
@@ -524,6 +551,61 @@ fn generation_name(metadata: &BTreeMap<String, String>) -> Option<String> {
     Some(format!("warm/{profile}/{generation}"))
 }
 
+/// The chunks of the image each file of the output base's CRIU dump
+/// occupies, by physical offset (FIEMAP), recorded so a lazy node hydrates
+/// the dump first, at the same `chunk` size the push cuts. Only a
+/// file-backed push records it: that is the producer's normal path, and the
+/// one a lazy node pulls. `None` without a dump or when the filesystem does
+/// not map extents.
+fn dump_chunk_ranges(output_base: &Path, chunk: u64) -> Option<String> {
+    let dir = bazel_server::dump_dir(output_base);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            log(format!(
+                "not recording dump_extents: cannot read {}: {e}",
+                dir.display()
+            ));
+            return None;
+        }
+    };
+    let mut files = BTreeMap::new();
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                log(format!("not recording dump_extents: reading an entry: {e}"));
+                return None;
+            }
+        };
+        if !path.is_file() {
+            continue;
+        }
+        let ranges = match std::fs::File::open(&path) {
+            Ok(file) => image::chunk_ranges(&file, chunk),
+            Err(e) => {
+                log(format!(
+                    "not recording dump_extents: opening {}: {e}",
+                    path.display()
+                ));
+                return None;
+            }
+        };
+        let Some(ranges) = ranges else {
+            log(format!(
+                "not recording dump_extents: no chunk mapping for {}",
+                path.display()
+            ));
+            return None;
+        };
+        files.insert(path.file_name()?.to_string_lossy().into_owned(), ranges);
+    }
+    if files.is_empty() {
+        return None;
+    }
+    serde_json::to_string(&files).ok()
+}
+
 /// The commit the profile's repository has at `HEAD`.
 fn remote_head(profile: &WarmProfile) -> Result<String> {
     let line = run(
@@ -658,6 +740,52 @@ fn credential_helpers(
         .collect()
 }
 
+/// Reporting, BES and credential options a replay passes ahead of
+/// `profile.options`.
+///
+/// `--bes_header=x-ferris-round=<round>` changes `BackendConfig` on every
+/// producer round (and differs from CI jobs, which send none), forcing Bazel's
+/// `BazelBuildEventServiceModule` to clear its cached `BuildEventServiceClient`
+/// and rebuild it with the current command's client environment (and
+/// `FERRIS_CI_TOKEN_FILE`) instead of keeping a previous pod's deleted path.
+/// `--credential_helper_cache_duration` differs from Bazel's `30m` default so
+/// `CredentialModule` clears the cached credentials on replay start and on
+/// every job pod that resumes the dump.
+fn replay_reporting(
+    profile: &WarmProfile,
+    bep: &Path,
+    bes_backend: Option<&str>,
+    helper: Option<&Path>,
+    round: &str,
+) -> Vec<String> {
+    let mut reporting = vec![
+        format!("--build_metadata=FERRIS_PROFILE={}", profile.id),
+        "--keep_going".to_string(),
+        format!("--remote_download_outputs={}", download_outputs(profile)),
+        format!("--build_event_json_file={}", bep.display()),
+    ];
+    reporting.extend(
+        profile
+            .download_regex
+            .iter()
+            .map(|r| format!("--remote_download_regex={r}")),
+    );
+    if let Some(backend) = bes_backend {
+        reporting.push(format!("--bes_backend={backend}"));
+        reporting.push(format!("--bes_header=x-ferris-round={round}"));
+    }
+    if let Some(helper) = helper {
+        let helpers = credential_helpers(helper, profile, bes_backend);
+        if !helpers.is_empty() {
+            reporting.extend(helpers);
+            reporting.push(format!(
+                "--credential_helper_cache_duration={REPLAY_CREDENTIAL_CACHE_DURATION}"
+            ));
+        }
+    }
+    reporting
+}
+
 struct Producer {
     settings: Settings,
     state: State,
@@ -667,9 +795,9 @@ struct Producer {
     warm_secs: f64,
 }
 
-pub fn run_central() -> Result<()> {
+pub fn run_central(chunk_bytes: Option<u64>) -> Result<()> {
     stop_on_signals()?;
-    let settings = Settings::from_env()?;
+    let settings = Settings::from_env(chunk_bytes)?;
     std::fs::create_dir_all(&settings.dir)?;
     std::fs::create_dir_all(&settings.scratch)?;
     let state = State::load(&settings.dir)?;
@@ -717,9 +845,9 @@ pub fn run_central() -> Result<()> {
 /// servers back, replays the profile at the new commit, dumps them and
 /// pushes the file. Without an image, or when a server does not come back,
 /// it warms over what the volume holds.
-pub fn run_once() -> Result<()> {
+pub fn run_once(chunk_bytes: Option<u64>) -> Result<()> {
     stop_on_signals()?;
-    let settings = Settings::from_env()?;
+    let settings = Settings::from_env(chunk_bytes)?;
     std::fs::create_dir_all(&settings.dir)?;
     std::fs::create_dir_all(&settings.scratch)?;
     let gauges = Gauges {
@@ -1019,36 +1147,19 @@ impl Producer {
         let bep = self.settings.dir.join("warm.bep.json");
         let token_file = RemovedOnDrop(self.token_file()?);
         let token_file = &token_file.0;
+        let round = format!("{}-{}", self.settings.ordinal, unix_now());
         for replay in 0..REPLAYS {
             std::fs::File::create(&bep)?;
             std::os::unix::fs::chown(&bep, Some(job_user().uid), Some(job_user().gid))?;
             let output = std::fs::File::create(&log_file)?;
             let mut command = replay_bazel(&self.settings.replay_env, token_file.as_deref());
-            let mut reporting = vec![
-                format!("--build_metadata=FERRIS_PROFILE={}", profile.id),
-                "--keep_going".to_string(),
-                format!("--remote_download_outputs={}", download_outputs(profile)),
-                format!("--build_event_json_file={}", bep.display()),
-            ];
-            reporting.extend(
-                profile
-                    .download_regex
-                    .iter()
-                    .map(|r| format!("--remote_download_regex={r}")),
+            let reporting = replay_reporting(
+                profile,
+                &bep,
+                self.settings.bes_backend.as_deref(),
+                self.settings.credential_helper.as_deref(),
+                &round,
             );
-            reporting.extend(
-                self.settings
-                    .bes_backend
-                    .iter()
-                    .map(|b| format!("--bes_backend={b}")),
-            );
-            if let Some(helper) = &self.settings.credential_helper {
-                reporting.extend(credential_helpers(
-                    helper,
-                    profile,
-                    self.settings.bes_backend.as_deref(),
-                ));
-            }
             command
                 .current_dir(&profile.workspace)
                 .args(replay_command_line(
@@ -1112,14 +1223,19 @@ impl Producer {
         self.refuse_producer_env(&root)?;
         bazel_server::checkpoint_all(&root, Some(&self.settings.scratch), true)?;
         unsafe { libc::sync() };
+        let chunk = self.settings.chunk_bytes;
+        let dump_extents = dump_chunk_ranges(Path::new(&output_base), chunk);
         let s = &self.settings;
         let pool = volume::Pool::open(&s.dir, &s.pool(), None)?;
         let thin = pool.freeze(&s.work())?;
         bazel_server::remove_dumps(&root);
         let image_name = format!("warm/{}/{generation}", profile.id);
         let previous = self.state.published.as_ref().map(|p| p.image.clone());
-        let metadata =
+        let mut metadata =
             self.image_metadata(profile, generation, &head, &root, output_base, previous);
+        if let Some(ranges) = dump_extents {
+            metadata.insert("dump_extents".to_string(), ranges);
+        }
         let (dir, snap) = (self.settings.dir.clone(), self.settings.snap());
         self.runtime()?;
         let runtime = self.runtime.as_ref().expect("just created");
@@ -1132,6 +1248,7 @@ impl Producer {
                 metadata,
                 None,
                 &self.settings.api,
+                chunk,
             ))
         });
         let s = &self.settings;
@@ -1388,9 +1505,15 @@ impl Producer {
         if let Err(e) = volume::trim(&cache) {
             log(format!("could not trim {}: {e:#}", cache.display()));
         }
+        let chunk = self.settings.chunk_bytes;
+        let dump_extents = dump_chunk_ranges(Path::new(&output_base), chunk);
         volume::unmount_when_free(&cache, UNMOUNT_WAIT)?;
         let image_name = format!("warm/{}/{generation}", profile.id);
-        let metadata = self.image_metadata(profile, generation, &head, root, output_base, previous);
+        let mut metadata =
+            self.image_metadata(profile, generation, &head, root, output_base, previous);
+        if let Some(ranges) = dump_extents {
+            metadata.insert("dump_extents".to_string(), ranges);
+        }
         let scratch = self.settings.scratch.clone();
         let api = self.settings.api.clone();
         let pushed = self
@@ -1403,6 +1526,7 @@ impl Producer {
                 metadata,
                 base,
                 &api,
+                chunk,
             ))
             .with_context(|| format!("could not push {} generation {generation}", profile.id))?;
         let _ = std::fs::remove_file(file);
@@ -1723,6 +1847,47 @@ local_path_override(
     }
 
     #[test]
+    fn replay_reporting_rotates_bes_header_and_shortens_credential_cache() {
+        let profile: WarmProfile = serde_json::from_value(serde_json::json!({
+            "id": "p",
+            "workspace": "/w",
+            "startup_options": [],
+            "command": "build",
+            "args": [],
+            "options": [
+                "--remote_cache=grpc://ferris-data.ferris.svc.cluster.local:9094",
+            ],
+            "builds": 1,
+            "jobs": {}
+        }))
+        .unwrap();
+        let flags = replay_reporting(
+            &profile,
+            Path::new("/tmp/warm.bep.json"),
+            Some("grpc://ferris.ferris.svc.cluster.local:9094"),
+            Some(Path::new("/usr/local/bin/ferris-runner")),
+            "abc12-1797138731",
+        );
+        assert!(flags.contains(&"--bes_backend=grpc://ferris.ferris.svc.cluster.local:9094".into()));
+        assert!(flags.contains(&"--bes_header=x-ferris-round=abc12-1797138731".into()));
+        assert!(flags.contains(&format!(
+            "--credential_helper_cache_duration={REPLAY_CREDENTIAL_CACHE_DURATION}"
+        )));
+
+        let without_bes = replay_reporting(
+            &profile,
+            Path::new("/tmp/warm.bep.json"),
+            None,
+            None,
+            "abc12-1797138731",
+        );
+        assert!(!without_bes.iter().any(|f| f.starts_with("--bes_header=")));
+        assert!(!without_bes
+            .iter()
+            .any(|f| f.starts_with("--credential_helper_cache_duration=")));
+    }
+
+    #[test]
     fn the_state_falls_back_to_the_scripts_files() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("profile-id"), "abc\n").unwrap();
@@ -1763,5 +1928,21 @@ local_path_override(
             Some("/r")
         );
         assert_eq!(startup_value(&profile, "install_base"), None);
+    }
+
+    #[test]
+    fn producer_chunk_bytes_defaults_to_one_mib_and_respects_overrides() {
+        assert_eq!(resolve_chunk_bytes(None, None).unwrap(), 1 << 20);
+        assert_eq!(
+            resolve_chunk_bytes(None, Some((64 << 20).to_string())).unwrap(),
+            64 << 20
+        );
+        assert_eq!(
+            resolve_chunk_bytes(Some(4 << 20), Some((64 << 20).to_string())).unwrap(),
+            4 << 20
+        );
+        assert!(resolve_chunk_bytes(Some(3 << 20), None).is_err());
+        assert!(resolve_chunk_bytes(None, Some("not-a-number".into())).is_err());
+        assert!(resolve_chunk_bytes(Some(256 << 20), None).is_err());
     }
 }

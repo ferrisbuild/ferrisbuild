@@ -17,7 +17,7 @@ use tracing::{info, warn};
 
 use crate::server::audit;
 use crate::server::request_metadata::request_metadata;
-use rbe_core::tenant::request_tenant;
+use rbe_core::tenant::{request_tenant, Tenant};
 use rbe_core::types::DigestInfo;
 use rbe_metrics::Metrics;
 use rbe_proto::build::bazel::remote::execution::v2::{
@@ -26,7 +26,7 @@ use rbe_proto::build::bazel::remote::execution::v2::{
 };
 use rbe_storage::cache::action_cache::{ActionCacheGetResult, ActionCacheStore, CacheActionResult};
 use rbe_storage::cache::action_cache_log::ActionCacheLog;
-use rbe_storage::cas::{CasBackend, CasError, CasResult};
+use rbe_storage::cas::{CasBackend, CasError, CasResult, CasStore};
 
 /// How long a tree whose files were all found in the CAS is trusted without
 /// checking again. Trees are content-addressed, so a verified tree can only
@@ -40,17 +40,55 @@ const VERIFIED_TREE_CAPACITY: u64 = 100_000;
 /// `FERRIS_MAX_GRPC_MSG_SIZE` (bytes).
 const DEFAULT_MAX_GRPC_MSG_SIZE: usize = 100 * 1024 * 1024;
 
+/// Upper bound on a single action's reported execution duration counted toward
+/// cache savings, rejecting bogus client-supplied timestamps.
+const MAX_SAVED_EXECUTION_DURATION: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Original worker execution time recorded in `result.execution_metadata`
+/// (`execution_completed_timestamp - execution_start_timestamp`), or `None`
+/// when timestamps are missing, invalid, reversed, or exceed
+/// [`MAX_SAVED_EXECUTION_DURATION`].
+pub(crate) fn saved_execution_duration(result: &ActionResult) -> Option<Duration> {
+    let metadata = result.execution_metadata.as_ref()?;
+    let start = metadata.execution_start_timestamp.as_ref()?;
+    let completed = metadata.execution_completed_timestamp.as_ref()?;
+    if !(0..1_000_000_000).contains(&start.nanos) || !(0..1_000_000_000).contains(&completed.nanos)
+    {
+        return None;
+    }
+    if (start.seconds <= 0 && start.nanos == 0) || (completed.seconds <= 0 && completed.nanos == 0)
+    {
+        return None;
+    }
+    let start_ns = i128::from(start.seconds) * 1_000_000_000 + i128::from(start.nanos);
+    let completed_ns = i128::from(completed.seconds) * 1_000_000_000 + i128::from(completed.nanos);
+    let diff_ns = completed_ns.checked_sub(start_ns)?;
+    if diff_ns < 0 {
+        return None;
+    }
+    let secs = u64::try_from(diff_ns / 1_000_000_000).ok()?;
+    let nanos = u32::try_from(diff_ns % 1_000_000_000).ok()?;
+    let duration = Duration::new(secs, nanos);
+    (duration <= MAX_SAVED_EXECUTION_DURATION).then_some(duration)
+}
+
 /// Checks that a cached `ActionResult` can still be served: every blob it
-/// references is in the CAS, the files of its output trees included. Shared
-/// by `GetActionResult` and the cache lookup of `Execute`, so both trust the
-/// same verified trees.
+/// references is in the caller's CAS namespace, the files of its output trees
+/// included. Shared by `GetActionResult` and the cache lookup of `Execute`, so
+/// both trust the same verified trees.
 pub struct ResultVerifier {
-    cas: Arc<dyn CasBackend>,
+    cas: Arc<CasStore>,
     verified_trees: Cache<String, ()>,
 }
 
 impl ResultVerifier {
     pub fn new(cas: Arc<dyn CasBackend>) -> Self {
+        Self::with_store(Arc::new(CasStore::shared_only(cas)))
+    }
+
+    /// Verifier checking each tenant's cached outputs against that tenant's
+    /// isolated [`CasStore`] namespace.
+    pub fn with_store(cas: Arc<CasStore>) -> Self {
         Self {
             cas,
             verified_trees: Cache::builder()
@@ -60,26 +98,33 @@ impl ResultVerifier {
         }
     }
 
-    /// Count the blobs an `ActionResult` needs that the CAS no longer has,
-    /// descending into output directory trees.
+    /// Count the blobs an `ActionResult` needs that the shared CAS no longer
+    /// has, descending into output directory trees.
     pub async fn missing_blobs(&self, result: &ActionResult) -> CasResult<usize> {
-        let mut missing = self
-            .cas
-            .find_missing(&referenced_blobs(result))
-            .await?
-            .len();
+        self.missing_blobs_for(&Tenant::shared(), result).await
+    }
+
+    /// Count the blobs an `ActionResult` needs that `tenant`'s CAS namespace
+    /// no longer has, descending into output directory trees.
+    pub async fn missing_blobs_for(
+        &self,
+        tenant: &Tenant,
+        result: &ActionResult,
+    ) -> CasResult<usize> {
+        let cas = self.cas.for_tenant(tenant).await?;
+        let mut missing = cas.find_missing(&referenced_blobs(result)).await?.len();
 
         for tree_digest in tree_digests(result) {
-            let key = tree_digest.hash_to_string();
+            let key = format!("{}:{}", tenant.as_str(), tree_digest.hash_to_string());
             if self.verified_trees.get(&key).await.is_some() {
                 continue;
             }
-            let Some(bytes) = self.cas.read(&tree_digest).await? else {
+            let Some(bytes) = cas.read(&tree_digest).await? else {
                 missing += 1;
                 continue;
             };
             let files = tree_file_digests(&bytes)?;
-            let lost = self.cas.find_missing(&files).await?;
+            let lost = cas.find_missing(&files).await?;
             if lost.is_empty() {
                 self.verified_trees.insert(key, ()).await;
             } else {
@@ -91,12 +136,15 @@ impl ResultVerifier {
     }
 }
 
+use super::auth::TenantDisabledFn;
+
 /// `ActionCache` over an [`ActionCacheStore`], validating hits against the CAS.
 pub struct ActionCacheService {
     store: Arc<dyn ActionCacheStore>,
     verifier: Arc<ResultVerifier>,
     metrics: Arc<Metrics>,
     log: Option<Arc<ActionCacheLog>>,
+    tenant_disabled: Option<TenantDisabledFn>,
 }
 
 impl ActionCacheService {
@@ -119,7 +167,15 @@ impl ActionCacheService {
             verifier,
             metrics,
             log: None,
+            tenant_disabled: None,
         }
+    }
+
+    /// Rejects `UpdateActionResult` calls for any tenant disabled by the live
+    /// kill switch.
+    pub fn with_tenant_disabled(mut self, check: TenantDisabledFn) -> Self {
+        self.tenant_disabled = Some(check);
+        self
     }
 
     /// Record every lookup per invocation and target for the BES.
@@ -165,9 +221,16 @@ impl ActionCache for ActionCacheService {
         };
 
         let response = match result {
-            Some(result) => match self.verifier.missing_blobs(&result.proto).await {
+            Some(result) => match self
+                .verifier
+                .missing_blobs_for(&tenant, &result.proto)
+                .await
+            {
                 Ok(0) => {
                     info!("ActionCache HIT for digest={}", digest_info);
+                    if let Some(saved) = saved_execution_duration(&result.proto) {
+                        self.metrics.record_action_cache_saved_execution(saved);
+                    }
                     Ok(Response::new(result.proto))
                 }
                 Ok(missing) => {
@@ -232,6 +295,15 @@ impl ActionCache for ActionCacheService {
             .map(|caller| caller.tool_invocation_id)
             .unwrap_or_default();
         let tenant = request_tenant(&request, &request.get_ref().instance_name)?;
+        if self
+            .tenant_disabled
+            .as_ref()
+            .is_some_and(|disabled| disabled(&tenant))
+        {
+            return Err(Status::permission_denied(format!(
+                "tenant {tenant} is disabled by kill switch"
+            )));
+        }
         let req = request.into_inner();
         let action_result = req
             .action_result
@@ -241,7 +313,11 @@ impl ActionCache for ActionCacheService {
 
         info!("ActionCache::UpdateActionResult digest={}", digest_info);
 
-        let rejection = match self.verifier.missing_blobs(&action_result).await {
+        let rejection = match self
+            .verifier
+            .missing_blobs_for(&tenant, &action_result)
+            .await
+        {
             Ok(0) => None,
             Ok(missing) => Some((
                 "missing_blobs",
@@ -484,6 +560,9 @@ mod tests {
             name: "static:test".to_string(),
             membership: Membership::Of(tenants.iter().map(|t| Tenant::parse(t).unwrap()).collect()),
             sandboxes: false,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
         });
         request
     }
@@ -669,5 +748,147 @@ mod tests {
             .map(|d| d.hash_to_string())
             .collect();
         assert_eq!(hashes, vec![file.hash, tree.hash, stdout.hash]);
+    }
+
+    fn result_with_execution_timestamps(
+        digest: Digest,
+        start: (i64, i32),
+        completed: (i64, i32),
+    ) -> ActionResult {
+        use prost_types::Timestamp;
+        use rbe_proto::build::bazel::remote::execution::v2::ExecutedActionMetadata;
+        ActionResult {
+            output_files: vec![OutputFile {
+                path: "out".into(),
+                digest: Some(digest),
+                ..Default::default()
+            }],
+            execution_metadata: Some(ExecutedActionMetadata {
+                execution_start_timestamp: Some(Timestamp {
+                    seconds: start.0,
+                    nanos: start.1,
+                }),
+                execution_completed_timestamp: Some(Timestamp {
+                    seconds: completed.0,
+                    nanos: completed.1,
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn verified_hit_records_saved_execution_seconds_and_skips_stale_or_unmeasured() {
+        let (_temp, store, cas, service) = fixture().await;
+        let data = b"compiled output";
+        let (blob_info, blob) = digest_of(data);
+        cas.write(&blob_info, Bytes::from_static(data))
+            .await
+            .unwrap();
+
+        let (measured_info, measured_action) = digest_of(b"measured");
+        store.put(
+            measured_info,
+            CacheActionResult::new(
+                measured_info,
+                result_with_execution_timestamps(
+                    blob.clone(),
+                    (1_700_000_000, 250_000_000),
+                    (1_700_000_004, 750_000_000),
+                ),
+            ),
+        );
+        service
+            .get_action_result(lookup(&measured_action))
+            .await
+            .unwrap();
+
+        let (no_meta_info, no_meta_action) = digest_of(b"no-meta");
+        store.put(
+            no_meta_info,
+            CacheActionResult::new(no_meta_info, result_with_output(blob)),
+        );
+        service
+            .get_action_result(lookup(&no_meta_action))
+            .await
+            .unwrap();
+
+        let (_, missing_blob) = digest_of(b"evicted");
+        let (stale_info, stale_action) = digest_of(b"stale");
+        store.put(
+            stale_info,
+            CacheActionResult::new(
+                stale_info,
+                result_with_execution_timestamps(
+                    missing_blob,
+                    (1_700_000_000, 0),
+                    (1_700_000_020, 0),
+                ),
+            ),
+        );
+        assert!(service
+            .get_action_result(lookup(&stale_action))
+            .await
+            .is_err());
+
+        let metrics = service.metrics.gather();
+        assert!(
+            metrics.contains("rbe_action_cache_saved_execution_seconds_total 4.5"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("rbe_action_cache_saved_execution_hits_total 1"),
+            "{metrics}"
+        );
+    }
+
+    #[test]
+    fn saved_execution_duration_rejects_missing_reversed_zero_and_excessive_timestamps() {
+        let (_, blob) = digest_of(b"b");
+        assert_eq!(
+            saved_execution_duration(&result_with_output(blob.clone())),
+            None
+        );
+        assert_eq!(
+            saved_execution_duration(&result_with_execution_timestamps(
+                blob.clone(),
+                (0, 0),
+                (10, 0),
+            )),
+            None
+        );
+        assert_eq!(
+            saved_execution_duration(&result_with_execution_timestamps(
+                blob.clone(),
+                (1_700_000_010, 0),
+                (1_700_000_005, 0),
+            )),
+            None
+        );
+        assert_eq!(
+            saved_execution_duration(&result_with_execution_timestamps(
+                blob.clone(),
+                (1_700_000_000, -1),
+                (1_700_000_005, 0),
+            )),
+            None
+        );
+        assert_eq!(
+            saved_execution_duration(&result_with_execution_timestamps(
+                blob.clone(),
+                (1_700_000_000, 0),
+                (1_700_000_000 + 25 * 3600, 0),
+            )),
+            None
+        );
+        assert_eq!(
+            saved_execution_duration(&result_with_execution_timestamps(
+                blob,
+                (1_700_000_000, 0),
+                (1_700_000_002, 500_000_000),
+            )),
+            Some(Duration::from_millis(2_500))
+        );
     }
 }

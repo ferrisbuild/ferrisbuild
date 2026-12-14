@@ -7,6 +7,8 @@ pub mod api;
 pub mod archive;
 pub mod config;
 pub mod console;
+pub mod graph_api;
+pub mod graph_store;
 pub mod journal;
 pub mod lease;
 pub mod live;
@@ -20,7 +22,11 @@ pub mod warm;
 
 pub use api::BesApi;
 pub use config::BesConfig;
+pub use graph_store::{
+    GraphLookup, GraphMeta, GraphRemote, GraphStore, GraphStoreConfig, GraphStoreError,
+    GraphStoreStats, WorkspaceState, WorkspaceStatus,
+};
 pub use live::{LiveBus, LiveEvent};
 pub use service::BesService;
 pub use storage::BesStorage;
-pub use ui::with_embedded_ui;
+pub use ui::{with_embedded_ui, with_embedded_ui_config};

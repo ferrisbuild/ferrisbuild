@@ -17,12 +17,15 @@ use rbe_proto::google::bytestream::{
     WriteResponse,
 };
 
+use super::auth::TenantDisabledFn;
 use super::compression::{parse_resource, Compressor, Resource, StreamDecoder, StreamEncoder};
 use bytes::Bytes;
 use futures::StreamExt;
+use rbe_core::principal::Principal;
+use rbe_core::tenant::{cas_request_tenant, resolve_cas_tenant};
 use rbe_core::types::DigestInfo;
 use rbe_metrics::Metrics;
-use rbe_storage::cas::{CasBackend, CasError};
+use rbe_storage::cas::{CasBackend, CasError, CasStore};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,8 +35,9 @@ use std::time::{Duration, Instant};
 /// channel and are never buffered whole in memory, so blob size is limited by
 /// disk, not RAM. Downloads stream chunk by chunk in the same way.
 pub struct ByteStreamService {
-    backend: Arc<dyn CasBackend>,
+    cas: Arc<CasStore>,
     metrics: Arc<Metrics>,
+    tenant_disabled: Option<TenantDisabledFn>,
 }
 
 /// Upload chunks buffered between the gRPC stream and the backend writer.
@@ -59,10 +63,11 @@ const DEFAULT_MAX_GRPC_MSG_SIZE: usize = 100 * 1024 * 1024;
 /// frames a tiny or incompressible blob in a few more bytes than it holds.
 const COMPRESSED_UPLOAD_SLACK: i64 = 4096;
 
-/// The compressor and digest a resource name addresses, or
+/// The instance name, compressor and digest a resource name addresses, or
 /// `INVALID_ARGUMENT`.
-fn resource_digest(resource: &str) -> Result<(Compressor, DigestInfo), Status> {
+fn resource_digest(resource: &str) -> Result<(String, Compressor, DigestInfo), Status> {
     let Resource {
+        instance_name,
         compressor,
         hash,
         size,
@@ -70,7 +75,7 @@ fn resource_digest(resource: &str) -> Result<(Compressor, DigestInfo), Status> {
         .ok_or_else(|| Status::invalid_argument("Invalid resource name"))?;
     let digest = DigestInfo::new(&hash, size)
         .map_err(|e| Status::invalid_argument(format!("Invalid digest: {}", e)))?;
-    Ok((compressor, digest))
+    Ok((instance_name, compressor, digest))
 }
 
 /// The upload aborts once the client has sent more than this, so it cannot
@@ -89,7 +94,24 @@ fn compression_error(e: std::io::Error) -> Status {
 
 impl ByteStreamService {
     pub fn new(backend: Arc<dyn CasBackend>, metrics: Arc<Metrics>) -> Self {
-        Self { backend, metrics }
+        Self::with_store(Arc::new(CasStore::shared_only(backend)), metrics)
+    }
+
+    /// `ByteStream` routing each resource name to its isolated [`CasStore`]
+    /// namespace.
+    pub fn with_store(cas: Arc<CasStore>, metrics: Arc<Metrics>) -> Self {
+        Self {
+            cas,
+            metrics,
+            tenant_disabled: None,
+        }
+    }
+
+    /// Rejects `ByteStream/Write` calls for any tenant disabled by the live
+    /// kill switch.
+    pub fn with_tenant_disabled(mut self, check: TenantDisabledFn) -> Self {
+        self.tenant_disabled = Some(check);
+        self
     }
 
     /// The tonic server for this service, with message limits of
@@ -103,7 +125,8 @@ impl ByteStreamService {
     }
 
     /// The gRPC status for a CAS failure: missing blobs are `NOT_FOUND`,
-    /// digest problems `INVALID_ARGUMENT`, everything else `INTERNAL`.
+    /// digest problems `INVALID_ARGUMENT`, quota exhaustion
+    /// `RESOURCE_EXHAUSTED`, everything else `INTERNAL`.
     fn to_status(err: CasError) -> Status {
         match err {
             CasError::NotFound(_) | CasError::MissingBlob(_) => Status::not_found(err.to_string()),
@@ -113,6 +136,7 @@ impl ByteStreamService {
                 expected, actual
             )),
             CasError::InvalidDigest(msg) => Status::invalid_argument(msg),
+            CasError::QuotaExceeded { .. } => Status::resource_exhausted(err.to_string()),
             _ => Status::internal(err.to_string()),
         }
     }
@@ -130,13 +154,20 @@ impl ByteStream for ByteStreamService {
         let method = "Read";
 
         let result: Result<Response<Self::ReadStream>, Status> = async move {
+            let (instance_name, compressor, digest_info) =
+                resource_digest(&request.get_ref().resource_name)?;
+            let tenant = cas_request_tenant(&request, &instance_name)?;
+            let backend = self
+                .cas
+                .for_tenant(&tenant)
+                .await
+                .map_err(Self::to_status)?;
             let req = request.into_inner();
             info!(
                 "ByteStream::Read resource={} offset={} limit={}",
                 req.resource_name, req.read_offset, req.read_limit
             );
 
-            let (compressor, digest_info) = resource_digest(&req.resource_name)?;
             let (offset, limit) =
                 read_window(req.read_offset, req.read_limit, digest_info.size).map_err(|e| *e)?;
             let mut encoder = match compressor {
@@ -145,7 +176,6 @@ impl ByteStream for ByteStreamService {
                     Some(StreamEncoder::new().map_err(|e| Status::internal(format!("zstd: {e}")))?)
                 }
             };
-            let backend = self.backend.clone();
             let metrics = self.metrics.clone();
             let (tx, rx) = tokio::sync::mpsc::channel(READ_CHANNEL_DEPTH);
             let open = self.metrics.open_byte_stream(method);
@@ -261,6 +291,7 @@ impl ByteStream for ByteStreamService {
 
         let _open = self.metrics.open_byte_stream(method);
         let result: Result<Response<WriteResponse>, Status> = async move {
+            let principal = request.extensions().get::<Principal>().cloned();
             let mut stream = request.into_inner();
 
             let first_chunk = match stream.message().await {
@@ -279,12 +310,26 @@ impl ByteStream for ByteStreamService {
                 return Err(Status::invalid_argument("Missing resource_name"));
             }
 
-            let (compressor, digest_info) = resource_digest(&resource_name)?;
+            let (instance_name, compressor, digest_info) = resource_digest(&resource_name)?;
+            let tenant = resolve_cas_tenant(principal.as_ref(), &instance_name)?;
+            if self
+                .tenant_disabled
+                .as_ref()
+                .is_some_and(|disabled| disabled(&tenant))
+            {
+                return Err(Status::permission_denied(format!(
+                    "tenant {tenant} is disabled by kill switch"
+                )));
+            }
+            let backend = self
+                .cas
+                .for_tenant(&tenant)
+                .await
+                .map_err(Self::to_status)?;
             let expected_size = digest_info.size;
 
             if write_offset != 0 {
-                let stored = self
-                    .backend
+                let stored = backend
                     .contains(&digest_info)
                     .await
                     .map_err(Self::to_status)?;
@@ -311,9 +356,9 @@ impl ByteStream for ByteStreamService {
                 tokio::sync::mpsc::channel::<Result<Bytes, CasError>>(UPLOAD_CHANNEL_DEPTH);
             let data_stream = tokio_stream::wrappers::ReceiverStream::new(data_rx);
 
-            let backend = self.backend.clone();
+            let write_backend = backend.clone();
             let write_task = tokio::spawn(async move {
-                backend
+                write_backend
                     .write_stream(&digest_info, Box::pin(data_stream))
                     .await
             });
@@ -392,8 +437,8 @@ impl ByteStream for ByteStreamService {
                             elapsed.as_millis()
                         );
                     }
-                    let size = self.backend.size_bytes();
-                    let entries = self.backend.count_entries().await;
+                    let size = self.cas.shared().size_bytes();
+                    let entries = self.cas.shared().count_entries().await;
                     self.metrics.record_cas_stats(size, entries);
                     let committed_size = match compressor {
                         Compressor::Identity => expected_size,
@@ -439,11 +484,17 @@ impl ByteStream for ByteStreamService {
         let method = "QueryWriteStatus";
 
         let result: Result<Response<QueryWriteStatusResponse>, Status> = async move {
-            let req = request.into_inner();
-            let (_, digest_info) = resource_digest(&req.resource_name)?;
+            let (instance_name, _, digest_info) =
+                resource_digest(&request.get_ref().resource_name)?;
+            let tenant = cas_request_tenant(&request, &instance_name)?;
+            let backend = self
+                .cas
+                .for_tenant(&tenant)
+                .await
+                .map_err(Self::to_status)?;
             let size = digest_info.size;
 
-            let committed_size = match self.backend.contains(&digest_info).await {
+            let committed_size = match backend.contains(&digest_info).await {
                 Ok(true) => size,
                 Ok(false) => 0,
                 Err(e) => return Err(Self::to_status(e)),

@@ -159,6 +159,13 @@ impl InvocationQueues {
         self.len
     }
 
+    fn count_where(&self, pred: impl Fn(&QueueItem) -> bool) -> usize {
+        self.invocations
+            .values()
+            .map(|queue| queue.items.iter().filter(|item| pred(item)).count())
+            .sum()
+    }
+
     /// Takes out every item `remove` selects, keeping the order of the rest.
     fn drain_where(&mut self, mut remove: impl FnMut(&QueueItem) -> bool) -> Vec<QueueItem> {
         let mut removed = Vec::new();
@@ -239,6 +246,13 @@ impl FairQueue {
         self.len
     }
 
+    fn count_where(&self, pred: impl Fn(&QueueItem) -> bool) -> usize {
+        self.tenants
+            .values()
+            .map(|tenant| tenant.queues.count_where(&pred))
+            .sum()
+    }
+
     /// Takes out every item `remove` selects, keeping the order of the rest.
     fn drain_where(&mut self, mut remove: impl FnMut(&QueueItem) -> bool) -> Vec<QueueItem> {
         let mut removed = Vec::new();
@@ -314,6 +328,8 @@ pub struct ExecutableAction {
     pub limits: ResourceLimits,
     /// Workers lost while running this action; see `ExecutionEngine`.
     pub worker_losses: u32,
+    /// OOM retries already performed for this action; bounded by `FERRIS_MAX_OOM_RETRIES`.
+    pub oom_retries: u32,
     /// `ExecutionPolicy.priority`: lower runs sooner, `0` is the default.
     pub execution_priority: i32,
     /// `RequestMetadata` of the `Execute` call that enqueued the action, which
@@ -652,6 +668,18 @@ impl MultiLevelScheduler {
             .sum()
     }
 
+    /// Actions waiting in every queue that target `pool`.
+    pub fn queued_len_for_pool(&self, pool: &rbe_fleet::WorkerPool) -> usize {
+        [QueuePriority::Critical, QueuePriority::Medium]
+            .into_iter()
+            .map(|priority| {
+                self.queue(priority)
+                    .lock()
+                    .count_where(|item| item.action.requirements.pool == *pool)
+            })
+            .sum()
+    }
+
     pub fn stats(&self) -> SchedulerQueueStats {
         SchedulerQueueStats {
             critical_queued: self.critical_queue.lock().len(),
@@ -729,6 +757,7 @@ mod tests {
             network: NetworkPolicy::default(),
             limits: ResourceLimits::default(),
             worker_losses: 0,
+            oom_retries: 0,
             metadata: None,
             execution_priority: 0,
             tenant: Tenant::shared(),
@@ -1025,5 +1054,38 @@ mod tests {
             assert!(owners.iter().all(|owner| *owner == owners[0]), "{owners:?}");
             assert_eq!(scheduler.queued_len(), 1);
         }
+    }
+
+    #[test]
+    fn queued_len_for_pool_counts_each_pool_independently() {
+        let scheduler = MultiLevelScheduler::new();
+        let mut def_action = action(digest(&"1".repeat(64), 10), "def");
+        def_action.requirements.pool = rbe_fleet::WorkerPool::default_pool();
+        let def_sm = Arc::new(ExecutionStateMachine::new(
+            def_action.operation_id,
+            def_action.key(),
+        ));
+        scheduler.enqueue(def_action, def_sm).unwrap();
+
+        let mut pub_action = action(digest(&"2".repeat(64), 10), "pub");
+        pub_action.tenant = Tenant::parse("gh-rules-vite").unwrap();
+        pub_action.requirements.tenant = pub_action.tenant.clone();
+        pub_action.requirements.pool = rbe_fleet::WorkerPool::public();
+        pub_action.priority = QueuePriority::Critical;
+        let pub_sm = Arc::new(ExecutionStateMachine::new(
+            pub_action.operation_id,
+            pub_action.key(),
+        ));
+        scheduler.enqueue(pub_action, pub_sm).unwrap();
+
+        assert_eq!(scheduler.queued_len(), 2);
+        assert_eq!(
+            scheduler.queued_len_for_pool(&rbe_fleet::WorkerPool::default_pool()),
+            1
+        );
+        assert_eq!(
+            scheduler.queued_len_for_pool(&rbe_fleet::WorkerPool::public()),
+            1
+        );
     }
 }

@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request_target" ]]; then
+  echo "::error::ferrisrbe/github/setup refuses pull_request_target workflows"
+  exit 1
+fi
+
+bes="${FERRIS_SETUP_BES-true}"
+remote_cache="${FERRIS_SETUP_REMOTE_CACHE-false}"
+remote_exec="${FERRIS_SETUP_REMOTE_EXEC-false}"
+write_summary="${FERRIS_SETUP_WRITE_SUMMARY-true}"
+
+validate_bool() {
+  local name="$1"
+  local val="$2"
+  if [[ "$val" != "true" && "$val" != "false" ]]; then
+    echo "::error::invalid value for ${name}: '${val}' (expected 'true' or 'false')"
+    exit 1
+  fi
+}
+
+validate_bool "bes" "$bes"
+validate_bool "remote-cache" "$remote_cache"
+validate_bool "remote-execution" "$remote_exec"
+validate_bool "write-summary" "$write_summary"
+
+if [[ "$remote_exec" == "true" && "$remote_cache" != "true" ]]; then
+  echo "::error::remote-execution requires remote-cache to be enabled (set remote-cache: true)"
+  exit 1
+fi
+
+if [[ ! "${FERRIS_SETUP_TENANT:-}" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]]; then
+  echo "::error::invalid tenant name: ${FERRIS_SETUP_TENANT:-}"
+  exit 1
+fi
+
+for value in \
+  "${FERRIS_SETUP_GRPC_ENDPOINT:-}" \
+  "${FERRIS_SETUP_BES_URL:-}" \
+  "${FERRIS_SETUP_AUDIENCE:-}" \
+  "${FERRIS_SETUP_CACHE_DURATION:-}" \
+  "${FERRIS_SETUP_BAZELRC:-}"; do
+  if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
+    echo "::error::configuration input must not contain newlines"
+    exit 1
+  fi
+done
+
+grpc_endpoint="${FERRIS_SETUP_GRPC_ENDPOINT:-grpcs://app.ferris.build}"
+grpc_no_scheme="${grpc_endpoint#*://}"
+grpc_host_port="${grpc_no_scheme%%/*}"
+grpc_host="${grpc_host_port%%:*}"
+
+bes_url="${FERRIS_SETUP_BES_URL:-}"
+if [[ "$bes" == "true" && -z "$bes_url" ]]; then
+  if [[ "$grpc_endpoint" == grpcs://* && -n "$grpc_host" ]]; then
+    bes_url="https://${grpc_host}"
+  else
+    echo "::error::bes-url is required when bes is true and grpc-endpoint is not grpcs://"
+    exit 1
+  fi
+fi
+
+bazelrc="${FERRIS_SETUP_BAZELRC:-.bazelrc.ferris}"
+mkdir -p "$(dirname "$bazelrc")"
+
+if [[ "$bes" == "false" && "$remote_cache" == "false" && "$remote_exec" == "false" ]]; then
+  : > "$bazelrc"
+  echo "enabled=false" >> "$GITHUB_OUTPUT"
+  echo "bazelrc=$bazelrc" >> "$GITHUB_OUTPUT"
+  echo "builds-url=" >> "$GITHUB_OUTPUT"
+  echo "::notice::FerrisRBE disabled (bes, remote-cache, and remote-execution are all false)"
+  exit 0
+fi
+
+if [[ -z "$grpc_endpoint" ]]; then
+  echo "::error::grpc-endpoint is required when FerrisRBE is enabled"
+  exit 1
+fi
+
+if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+  : > "$bazelrc"
+  echo "enabled=false" >> "$GITHUB_OUTPUT"
+  echo "bazelrc=$bazelrc" >> "$GITHUB_OUTPUT"
+  echo "builds-url=" >> "$GITHUB_OUTPUT"
+  echo "::notice::GitHub OIDC token is unavailable (for example on a fork PR); running locally without FerrisRBE"
+  exit 0
+fi
+
+temp_root="${RUNNER_TEMP:-/tmp}"
+bin_dir="${temp_root}/ferris-bin"
+mkdir -p "$bin_dir"
+
+if [[ -n "${FERRIS_SETUP_CLI:-}" ]]; then
+  if [[ ! -x "$FERRIS_SETUP_CLI" ]]; then
+    echo "::error::ferris-cli at $FERRIS_SETUP_CLI is not executable"
+    exit 1
+  fi
+  cli_path="$FERRIS_SETUP_CLI"
+elif [[ -z "${FERRIS_SETUP_VERSION:-}" ]] && command -v ferris-cli >/dev/null 2>&1; then
+  cli_path="$(command -v ferris-cli)"
+else
+  if [[ -z "${FERRIS_SETUP_VERSION:-}" ]]; then
+    echo "::error::set inputs.version (release tag) or inputs.ferris-cli when ferris-cli is not pre-installed"
+    exit 1
+  fi
+  case "$(uname -m)" in
+    aarch64 | arm64) arch="arm64" ;;
+    x86_64 | amd64) arch="amd64" ;;
+    *)
+      echo "::error::unsupported architecture: $(uname -m)"
+      exit 1
+      ;;
+  esac
+  ver="${FERRIS_SETUP_VERSION#v}"
+  archive="ferrisrbe-${ver}-linux-${arch}.tar.gz"
+  base_url="${FERRIS_SETUP_RELEASE_BASE_URL:-https://github.com/${FERRIS_SETUP_RELEASE_REPO:-ferrisbuild/ferrisrbe}/releases/download/${FERRIS_SETUP_VERSION}}"
+  dl_dir="${temp_root}/ferris-download"
+  mkdir -p "$dl_dir"
+  curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${archive}" -o "${dl_dir}/${archive}"
+  if [[ -n "${FERRIS_SETUP_SHA256:-}" ]]; then
+    expected_sha="$FERRIS_SETUP_SHA256"
+  else
+    curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS" -o "${dl_dir}/SHA256SUMS"
+    expected_sha="$(awk -v file="$archive" '$2 == file || $2 == ("./" file) { print $1; exit }' "${dl_dir}/SHA256SUMS")"
+    if [[ -z "$expected_sha" ]]; then
+      echo "::error::SHA256SUMS did not contain an entry for ${archive}"
+      exit 1
+    fi
+  fi
+  expected_sha="$(printf '%s' "$expected_sha" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_sha="$(sha256sum "${dl_dir}/${archive}" | awk '{ print $1 }')"
+  else
+    actual_sha="$(shasum -a 256 "${dl_dir}/${archive}" | awk '{ print $1 }')"
+  fi
+  if [[ "$actual_sha" != "$expected_sha" ]]; then
+    echo "::error::SHA-256 mismatch for ${archive}: expected ${expected_sha}, got ${actual_sha}"
+    exit 1
+  fi
+  tar -C "$bin_dir" -xzf "${dl_dir}/${archive}" ./ferris-cli 2>/dev/null || tar -C "$bin_dir" -xzf "${dl_dir}/${archive}" ferris-cli
+  chmod 0755 "${bin_dir}/ferris-cli"
+  cli_path="${bin_dir}/ferris-cli"
+fi
+
+audience="${FERRIS_SETUP_AUDIENCE:-https://${grpc_host}}"
+cache_duration="${FERRIS_SETUP_CACHE_DURATION:-180s}"
+
+helper_path="${bin_dir}/ferris-credential-helper"
+printf '#!/usr/bin/env bash\nset -euo pipefail\nexec %q credential-helper "$@" --github-oidc --audience %q\n' \
+  "$cli_path" "$audience" > "$helper_path"
+chmod 0755 "$helper_path"
+
+{
+  printf 'common --credential_helper=%s=%s\n' "$grpc_host" "$helper_path"
+  printf 'common --credential_helper_cache_duration=%s\n' "$cache_duration"
+  if [[ "$remote_cache" == "true" ]]; then
+    printf 'common --remote_cache=%s\n' "$grpc_endpoint"
+    printf 'common --remote_instance_name=%s\n' "$FERRIS_SETUP_TENANT"
+  fi
+  if [[ "$remote_exec" == "true" ]]; then
+    printf 'common --remote_executor=%s\n' "$grpc_endpoint"
+  fi
+  if [[ "$bes" == "true" ]]; then
+    bes_base="${bes_url%/}"
+    branch_name="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}"
+    branch_name="${branch_name//$'\r'/}"
+    branch_name="${branch_name//$'\n'/}"
+    repo_url="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY:-}"
+    pr_number=""
+    if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && "${GITHUB_REF:-}" =~ ^refs/pull/([0-9]+)/ ]]; then
+      pr_number="${BASH_REMATCH[1]}"
+    fi
+    printf 'common --bes_backend=%s\n' "$grpc_endpoint"
+    printf 'common --bes_instance_name=%s\n' "$FERRIS_SETUP_TENANT"
+    printf 'common --bes_results_url=%s/builds/\n' "$bes_base"
+    printf 'common --build_metadata=REPO_URL=%s\n' "$repo_url"
+    if [[ -n "$branch_name" ]]; then
+      printf 'common --build_metadata=BRANCH_NAME=%s\n' "$branch_name"
+    fi
+    if [[ -n "${GITHUB_SHA:-}" ]]; then
+      printf 'common --build_metadata=COMMIT_SHA=%s\n' "$GITHUB_SHA"
+    fi
+    if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
+      printf 'common --build_metadata=GITHUB_RUN_ID=%s\n' "$GITHUB_RUN_ID"
+    fi
+    if [[ -n "${GITHUB_JOB:-}" ]]; then
+      printf 'common --build_metadata=JOB_NAME=%s\n' "$GITHUB_JOB"
+    fi
+    if [[ -n "$pr_number" ]]; then
+      printf 'common --build_metadata=PR_NUMBER=%s\n' "$pr_number"
+    fi
+  fi
+} > "$bazelrc"
+
+builds_url=""
+if [[ "$bes" == "true" ]]; then
+  bes_base="${bes_url%/}"
+  builds_url="${bes_base}/builds?tenant=${FERRIS_SETUP_TENANT}"
+  if [[ -n "${GITHUB_SHA:-}" ]]; then
+    builds_url="${builds_url}&commit=${GITHUB_SHA}"
+  fi
+  if [[ "$write_summary" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    printf '### FerrisRBE builds\n\n- [View builds for `%s` on `%s`](%s)\n' \
+      "$FERRIS_SETUP_TENANT" "${GITHUB_SHA:-HEAD}" "$builds_url" >> "$GITHUB_STEP_SUMMARY"
+  fi
+fi
+
+echo "enabled=true" >> "$GITHUB_OUTPUT"
+echo "bazelrc=$bazelrc" >> "$GITHUB_OUTPUT"
+echo "builds-url=$builds_url" >> "$GITHUB_OUTPUT"

@@ -44,7 +44,7 @@ and that depends on the cluster's controller.
 | Value                                                                                                | Default                                         | Meaning                                                                                                            |
 | ---------------------------------------------------------------------------------------------------- | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | `edition`                                                                                            | `pro`                                           | `community` leaves warm images (`snapshots`, `prefetch`) off even when enabled, and the leader says so in its log  |
-| `server.image.repository` / `tag`                                                                    | `docker.io/xangcastle/ferris-server` / `latest` |                                                                                                                    |
+| `server.image.repository` / `tag`                                                                    | `ghcr.io/ferrisbuild/ferris-server` / `latest` |                                                                                                                    |
 | `server.replicas`                                                                                    | `2`                                             | One leads; the rest serve the CAS and take over                                                                    |
 | `server.cacheMaxSizeGB`                                                                              | `40`                                            | Disk cache per replica; keep it under `persistence.size`                                                           |
 | `server.persistence.size` / `storageClass`                                                           | `50Gi` / the cluster's default                  |                                                                                                                    |
@@ -66,6 +66,8 @@ and that depends on the cluster's controller.
 | `auth.enabled`                                                                                       | `true`                                          | Bearer tokens on gRPC and the API                                                                                  |
 | `auth.existingSecret`                                                                                | none                                            | A Secret with keys `client`, `worker` and optionally `readonly`, each a comma-separated token list                 |
 | `auth.oidc.issuer` / `uiClient`                                                                      | none                                            | Sign-in with an OpenID Connect issuer: [oidc.md](../docs/oidc.md)                                                  |
+| `graph.maxMemoryMb`                                                                                  | `256`                                           | Soft RAM cap (`FERRIS_GRAPH_MAX_MEMORY_MB`, in MiB) for resident dependency graph CSR indexes: [graph.md](../docs/graph.md) |
+| `graph.maxWorkspacesPerTenant`                                                                       | `32`                                            | Maximum stored dependency graph workspaces per tenant (`FERRIS_GRAPH_MAX_WORKSPACES_PER_TENANT`)                   |
 
 ## Scaling
 
@@ -142,7 +144,15 @@ the jobs) drops to the job user without capabilities; the prefetch runs none.
 | `prefetch.nodeSelector`               | none                             | The CI nodes, as `key=value` |
 | `prefetch.taint`                      | `ferris-generation`              | A node joining with it gets it lifted once its prefetch succeeds; empty, the prefetch tolerates no taint of its own |
 | `prefetch.centralDir`                 | `/var/lib/ferris-central`        | On the node; job pods mount it read-only |
+| `prefetch.lazyBlocks`                 | `false`                          | Opt-in: enables lazy mode (`FERRIS_PREFETCH_LAZY_BLOCKS=1` on the server and `FERRIS_LAZY_BLOCKS=1` on sandboxes) so prefetch Jobs register images in `nbd-daemon` and wait only for CRIU dump extents before lifting `prefetch.taint`. Deploying `nbd.enabled: true` alone leaves lazy mode off until this flag is enabled |
 | `prefetch.env`, `resources`, `tolerations` | empty                       | |
+| `nbd.enabled`                         | `false`                          | Opt-in privileged DaemonSet running `ferris-runner nbd-daemon` on CI nodes (its `load-nbd` initContainer loads `nbd.ko` on the host kernel via `nsenter --target 1 --mount -- modprobe nbd`) |
+| `nbd.centralDir`                      | `prefetch.centralDir`            | Host path shared with job pods and prefetch Jobs for sparse caches and `nbd.sock` |
+| `nbd.minFree`                         | `80G`                            | Minimum free bytes maintained on `centralDir` before pausing hydration or evicting unleased images |
+| `nbd.deadConnTimeoutSecs`             | `60`                             | Kernel NBD `dead_conn_timeout` bounding I/O hangs to `EIO` |
+| `nbd.hydrateConcurrency` / `urlWindow` | `4` / `64`                      | Background chunk hydration concurrency and signed-URL window size |
+| `nbd.metricsPort`                     | `9102`                           | Prometheus `/metrics` and `/healthz` HTTP port |
+| `nbd.env`, `resources`, `nodeSelector`, `tolerations` | see `values.yaml` | DaemonSet automatically tolerates `prefetch.taint` when set |
 
 With prefetch the chart also binds a ClusterRole on `nodes` (get, list,
 patch: the taint and the annotation of what each node holds), and either adds
@@ -179,9 +189,12 @@ take from it. With `auth.existingSecret`, that Secret needs `readonly`.
 | Value                                    | Default                    | Meaning |
 | ---------------------------------------- | -------------------------- | ------- |
 | `sandboxes.enabled`                      | `false`                    | Needs `runner.image` |
-| `sandboxes.max`                          | `4`                        | At once |
+| `sandboxes.max`                          | `4`                        | Global concurrent sandbox ceiling (`FERRIS_SANDBOX_MAX`) |
 | `sandboxes.role`                         | none                       | Without it, with auth on, nobody may call the API |
 | `sandboxes.defaultTtlSecs` / `maxTtlSecs`| the server's               | The pod's `activeDeadlineSeconds` |
+| `sandboxes.runCpu`                       | none                       | Default CPU request for the legacy `"default"` run pool (`FERRIS_SANDBOX_RUN_CPU`) |
+| `sandboxes.pools`                        | `{}`                       | Named run pools serialized to `FERRIS_SANDBOX_POOLS` (`node_selector`, `tolerations`, `labels`, `cpu_request`, `cpu_limit`, `memory_request`, `memory_limit`, `allowed_owners`) |
+| `sandboxes.quotas`                       | none                       | Per-scope ceilings under `sandboxes.max` (`FERRIS_SANDBOX_QUOTAS`), either as a map (`{"mode:agent": 4, "mode:run": 12, "owner:*": 4, "pool:large": 2}`) or comma-separated string |
 | `sandboxes.jobUser` / `jobHome`          | `podman` / `/home/podman`  | The user of your CI jobs in `runner.image` |
 | `sandboxes.tokenSecret.name` / `key`     | the tokens Secret / `readonly` | The token the sandboxes build with; keep it read-only |
 | `sandboxes.command`                      | the chart's entrypoint     | |
@@ -189,7 +202,7 @@ take from it. With `auth.existingSecret`, that Secret needs `readonly`.
 | `sandboxes.gitSecret`                    | none                       | A Secret with `user` and `token` for a private `REPO_URL`; unset before the command runs |
 | `sandboxes.env`, `resources`, `nodeSelector`, `tolerations` | empty   | |
 
-The sandboxes add `pods` (create, delete) and `pods/log` (get) to the Role.
+The sandboxes add `pods` (`create`, `delete`), `pods/log` (`get`) and `secrets` (`create`, `patch`, `delete` — never `get` or `list`) to the Role so ephemeral run secrets stay scoped to their pod via `ownerReferences`. See [runner-contract.md](../docs/runner-contract.md) for the exact contract consumed by unprivileged CI forge adapters (`//oci:runner-client.{arm64,amd64}.image`).
 
 The bucket has to exist before the server starts.
 

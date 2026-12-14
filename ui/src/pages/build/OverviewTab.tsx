@@ -18,15 +18,23 @@ function formatTime(iso?: string | null) {
 
 function Field({
   label,
+  breakAll = false,
   children,
 }: {
   label: string;
+  breakAll?: boolean;
   children: React.ReactNode;
 }) {
   return (
     <div className="min-w-0">
       <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="mt-1 text-sm break-all">{children}</dd>
+      <dd
+        className={
+          breakAll ? "mt-1 text-sm break-all" : "mt-1 text-sm break-words"
+        }
+      >
+        {children}
+      </dd>
     </div>
   );
 }
@@ -101,13 +109,13 @@ export default function OverviewTab({
           </CardHeader>
           <CardContent>
             <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Field label="Invocation ID">
+              <Field label="Invocation ID" breakAll>
                 <span className="font-mono text-xs">{build.invocation_id}</span>
               </Field>
               <Field label="Command">{build.command || "–"}</Field>
               <Field label="Started">{formatTime(build.start_time)}</Field>
               <Field label="Finished">{formatTime(build.end_time)}</Field>
-              <Field label="Workspace">
+              <Field label="Workspace" breakAll>
                 <span className="font-mono text-xs">
                   {build.workspace || "–"}
                 </span>
@@ -141,7 +149,7 @@ export default function OverviewTab({
           <CardContent>
             <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
               {status.map(([key, value]) => (
-                <Field key={key} label={key}>
+                <Field key={key} label={key} breakAll>
                   <span className="font-mono text-xs">{value || "–"}</span>
                 </Field>
               ))}

@@ -36,6 +36,10 @@ pub struct ExecutionResult {
     pub timestamps: PhaseTimestamps,
     /// What the worker materialized as the action's inputs.
     pub input_stats: Option<InputStats>,
+    /// OOM kills observed in the action's cgroup; `0` when none or unavailable.
+    pub oom_kills: u64,
+    /// Peak memory usage in bytes from the action's cgroup; `None` when not reported.
+    pub memory_peak_bytes: Option<u64>,
 }
 
 /// Input files and bytes of one execution, with its heaviest groups.

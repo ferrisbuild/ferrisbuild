@@ -19,6 +19,15 @@ use tokio::sync::watch;
 
 use crate::store::BlobMeta;
 
+/// Failure published by a leader to every coalesced follower.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchFailure {
+    /// Mapped HTTP status code of the leader's error.
+    pub status: u16,
+    /// Rendered error message from the leader.
+    pub message: Arc<str>,
+}
+
 /// Resolution of an in-flight fetch.
 #[derive(Clone, Debug)]
 pub enum FetchState {
@@ -26,8 +35,9 @@ pub enum FetchState {
     Pending,
     /// The artifact is committed to disk and readable.
     Done(Arc<BlobMeta>),
-    /// The fetch failed. Carries a rendered message; `ProxyError` is not `Clone`.
-    Failed(Arc<str>),
+    /// The fetch failed. Carries the mapped HTTP status and rendered message;
+    /// `ProxyError` is not `Clone`.
+    Failed(FetchFailure),
 }
 
 /// The role this caller was assigned for a given key.
@@ -104,10 +114,13 @@ impl FlightGuard {
         let _ = self.tx.send(FetchState::Done(meta));
     }
 
-    /// Publish a failure to every follower.
-    pub fn fail(mut self, message: impl Into<Arc<str>>) {
+    /// Publish a failure with its mapped HTTP status to every follower.
+    pub fn fail(mut self, status: u16, message: impl Into<Arc<str>>) {
         self.resolved = true;
-        let _ = self.tx.send(FetchState::Failed(message.into()));
+        let _ = self.tx.send(FetchState::Failed(FetchFailure {
+            status,
+            message: message.into(),
+        }));
     }
 }
 
@@ -115,9 +128,10 @@ impl Drop for FlightGuard {
     fn drop(&mut self) {
         self.map.remove(&self.key);
         if !self.resolved {
-            let _ = self
-                .tx
-                .send(FetchState::Failed(Arc::from("fetch abandoned by leader")));
+            let _ = self.tx.send(FetchState::Failed(FetchFailure {
+                status: 500,
+                message: Arc::from("fetch abandoned by leader"),
+            }));
         }
     }
 }
@@ -129,20 +143,24 @@ impl Drop for FlightGuard {
 /// the retained value is authoritative: the guard publishes a failure before
 /// dropping, so only a sender that vanished while still `Pending` yields the
 /// "fetch leader vanished" error.
-pub async fn wait(mut rx: watch::Receiver<FetchState>) -> Result<Arc<BlobMeta>, Arc<str>> {
+pub async fn wait(mut rx: watch::Receiver<FetchState>) -> Result<Arc<BlobMeta>, FetchFailure> {
     loop {
         if let Some(outcome) = settled(&rx.borrow_and_update()) {
             return outcome;
         }
         if rx.changed().await.is_err() {
-            return settled(&rx.borrow())
-                .unwrap_or_else(|| Err(Arc::from("fetch leader vanished")));
+            return settled(&rx.borrow()).unwrap_or_else(|| {
+                Err(FetchFailure {
+                    status: 500,
+                    message: Arc::from("fetch leader vanished"),
+                })
+            });
         }
     }
 }
 
 /// The outcome of a resolved fetch, or `None` while it is still pending.
-fn settled(state: &FetchState) -> Option<Result<Arc<BlobMeta>, Arc<str>>> {
+fn settled(state: &FetchState) -> Option<Result<Arc<BlobMeta>, FetchFailure>> {
     match state {
         FetchState::Done(meta) => Some(Ok(meta.clone())),
         FetchState::Failed(err) => Some(Err(err.clone())),
@@ -213,9 +231,11 @@ mod tests {
         };
 
         let waiter = tokio::spawn(wait(rx));
-        guard.fail("upstream 503");
+        guard.fail(502, "upstream 503");
 
-        assert_eq!(&*waiter.await.unwrap().unwrap_err(), "upstream 503");
+        let err = waiter.await.unwrap().unwrap_err();
+        assert_eq!(err.status, 502);
+        assert_eq!(&*err.message, "upstream 503");
     }
 
     #[tokio::test]
@@ -233,7 +253,7 @@ mod tests {
         let waiter = tokio::spawn(wait(rx));
         drop(guard);
 
-        assert!(waiter.await.unwrap().is_err());
+        assert_eq!(waiter.await.unwrap().unwrap_err().status, 500);
         assert!(sf.is_empty());
         assert!(
             matches!(sf.begin("k"), Flight::Leader(_)),

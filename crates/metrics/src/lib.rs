@@ -41,8 +41,28 @@ const BUILD_DURATION_BUCKETS: &[f64] = &[
     1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 900.0, 1200.0, 1800.0, 2700.0, 3600.0, 7200.0,
 ];
 
+/// Buckets from a fast node launch to one that takes half an hour.
+const NODE_COLD_START_BUCKETS: &[f64] = &[
+    30.0, 60.0, 120.0, 180.0, 300.0, 600.0, 900.0, 1200.0, 1800.0,
+];
+
 const INPUT_BYTES_BUCKETS: &[f64] = &[
     1e3, 1e4, 1e5, 1e6, 1e7, 5e7, 1e8, 2.5e8, 5e8, 1e9, 2.5e9, 5e9, 1e10,
+];
+
+/// Buckets of an action's peak resident memory from 16 MiB to 32 GiB.
+const MEMORY_PEAK_BYTES_BUCKETS: &[f64] = &[
+    16.0 * 1024.0 * 1024.0,
+    64.0 * 1024.0 * 1024.0,
+    128.0 * 1024.0 * 1024.0,
+    256.0 * 1024.0 * 1024.0,
+    512.0 * 1024.0 * 1024.0,
+    1024.0 * 1024.0 * 1024.0,
+    2.0 * 1024.0 * 1024.0 * 1024.0,
+    4.0 * 1024.0 * 1024.0 * 1024.0,
+    8.0 * 1024.0 * 1024.0 * 1024.0,
+    16.0 * 1024.0 * 1024.0 * 1024.0,
+    32.0 * 1024.0 * 1024.0 * 1024.0,
 ];
 
 const INPUT_FILES_BUCKETS: &[f64] = &[
@@ -144,6 +164,8 @@ pub struct Metrics {
     action_cache_hits_total: CounterVec,
     action_cache_misses_total: CounterVec,
     action_cache_stale_hits_total: CounterVec,
+    action_cache_saved_execution_seconds_total: CounterVec,
+    action_cache_saved_execution_hits_total: CounterVec,
     execution_abandoned_total: CounterVec,
     execution_unserved_total: CounterVec,
     execution_worker_losses_total: CounterVec,
@@ -183,6 +205,7 @@ pub struct Metrics {
     proxy_singleflight_coalesced_total: CounterVec,
     proxy_request_duration_seconds: HistogramVec,
     proxy_upstream_bytes_total: CounterVec,
+    proxy_cache_hit_bytes_total: CounterVec,
     proxy_disk_size_bytes: Gauge,
     bes_disk_size_bytes: Gauge,
     proxy_entries: Gauge,
@@ -193,6 +216,7 @@ pub struct Metrics {
     execution_running_actions: Gauge,
     tenant_executions_total: CounterVec,
     tenant_execution_seconds_total: CounterVec,
+    tenant_cpu_seconds_total: CounterVec,
     tenant_action_cache_lookups_total: CounterVec,
     tenant_actions: GaugeVec,
     workers: Gauge,
@@ -200,6 +224,10 @@ pub struct Metrics {
     worker_free_slots: Gauge,
     autoscale_target_workers: Gauge,
     node_group_nodes: GaugeVec,
+    node_group_node_seconds_total: CounterVec,
+    node_group_cold_starts_total: CounterVec,
+    node_group_cold_start_duration_seconds: HistogramVec,
+    node_group_instance_info: GaugeVec,
     warm_image_published: GaugeVec,
     warm_job_image_published: GaugeVec,
     warm_rounds_total: CounterVec,
@@ -224,7 +252,14 @@ pub struct Metrics {
     /// cache) or `download` (the CAS).
     execution_input_files_total: CounterVec,
     execution_input_bytes_total: CounterVec,
-    /// Labelled by Bazel `command` and final `status`.
+    /// OOM kills reported by worker action cgroups, labelled by `mnemonic`.
+    execution_oom_kills_total: CounterVec,
+    /// Peak memory usage in bytes reported by worker action cgroups, labelled by `mnemonic`.
+    execution_memory_peak_bytes: HistogramVec,
+    /// Bounded OOM retry outcomes (`requeued`, `exhausted`, `no_larger_worker`).
+    execution_oom_retries_total: CounterVec,
+    /// Labelled by Bazel `command`, final `status` and `image`: `warm` after a
+    /// real resume, `cold` when the runner declares no resume, or `none`.
     bes_builds_total: CounterVec,
     bes_build_duration_seconds: HistogramVec,
     /// Labelled by `phase`: `lock_wait` (waiting for the BES write lock),
@@ -232,6 +267,19 @@ pub struct Metrics {
     /// compacting the histories while holding the lock).
     bes_store_seconds: HistogramVec,
     bes_critical_path_seconds: HistogramVec,
+    /// Active sandboxes by `mode` (`agent`/`run`), `pool` (`none` or pool name) and `state`.
+    sandboxes_active: GaugeVec,
+    /// Sandboxes created by `mode` and `pool`.
+    sandbox_creations_total: CounterVec,
+    /// Sandbox creation rejections by `reason` (`quota_global`, `quota_owner`,
+    /// `quota_mode`, `quota_pool`, `forbidden`, `invalid`).
+    sandbox_rejections_total: CounterVec,
+    /// Number of Bazel dependency graph workspaces registered in the catalog.
+    graph_workspaces: Gauge,
+    /// Estimated total heap memory bytes of resident CSR graph indexes.
+    graph_memory_bytes: Gauge,
+    /// Total graph snapshot publish attempts, labelled by `outcome` (`ok` or `error`).
+    graph_publishes_total: CounterVec,
 }
 
 impl Metrics {
@@ -269,6 +317,12 @@ impl Metrics {
                 "Worker time spent running each tenant's actions",
                 &["tenant"],
             ),
+            tenant_cpu_seconds_total: counter_vec(
+                r,
+                "rbe_tenant_cpu_seconds_total",
+                "Worker CPU-seconds (duration * CPU slots) consumed per tenant",
+                &["tenant"],
+            ),
             tenant_action_cache_lookups_total: counter_vec(
                 r,
                 "rbe_tenant_action_cache_lookups_total",
@@ -302,6 +356,31 @@ impl Metrics {
                 "rbe_node_group_nodes",
                 "Nodes of each node group this server sizes (workers, producers), as the leader last saw them",
                 &["nodegroup"],
+            ),
+            node_group_node_seconds_total: counter_vec(
+                r,
+                "rbe_node_group_node_seconds_total",
+                "Node-seconds observed by this leader's node-group scaling ticks",
+                &["nodegroup"],
+            ),
+            node_group_cold_starts_total: counter_vec(
+                r,
+                "rbe_node_group_cold_starts_total",
+                "Accepted zero-to-N transitions; a spot reclaim with desired nodes above zero is not a cold start",
+                &["nodegroup"],
+            ),
+            node_group_cold_start_duration_seconds: histogram_vec(
+                r,
+                "rbe_node_group_cold_start_duration_seconds",
+                "Time from an accepted zero-to-N scaling transition until its first node is Ready",
+                NODE_COLD_START_BUCKETS,
+                &["nodegroup"],
+            ),
+            node_group_instance_info: gauge_vec(
+                r,
+                "rbe_node_group_instance_info",
+                "Instance types configured for each autoscaled node group",
+                &["nodegroup", "instance_type"],
             ),
             warm_image_published: gauge_vec(
                 r,
@@ -415,11 +494,30 @@ impl Metrics {
                 "Input bytes the workers placed, by source: cache (execroot or local blob cache) or download (CAS), and by the age of the worker's blob cache",
                 &["source", "cache_age"],
             ),
+            execution_oom_kills_total: counter_vec(
+                r,
+                "rbe_execution_oom_kills_total",
+                "Total cgroup OOM kills observed across executed actions, by mnemonic",
+                &["mnemonic"],
+            ),
+            execution_memory_peak_bytes: histogram_vec(
+                r,
+                "rbe_execution_memory_peak_bytes",
+                "Peak cgroup memory usage in bytes of executed actions, by mnemonic",
+                MEMORY_PEAK_BYTES_BUCKETS,
+                &["mnemonic"],
+            ),
+            execution_oom_retries_total: counter_vec(
+                r,
+                "rbe_execution_oom_retries_total",
+                "Bounded OOM retry decisions by outcome (requeued, exhausted, no_larger_worker)",
+                &["outcome"],
+            ),
             bes_builds_total: counter_vec(
                 r,
                 "rbe_bes_builds_total",
-                "Builds that finished streaming to the BES, by command and status",
-                &["command", "status"],
+                "Bazel invocations that finished streaming to the BES: warm resume, declared cold runner, or none when undeclared",
+                &["command", "status", "image"],
             ),
             bes_store_seconds: histogram_vec(
                 r,
@@ -431,9 +529,9 @@ impl Metrics {
             bes_build_duration_seconds: histogram_vec(
                 r,
                 "rbe_bes_build_duration_seconds",
-                "Wall time of the builds that finished streaming to the BES",
+                "Wall time of Bazel invocations that finished streaming to the BES: warm resume, declared cold runner, or none when undeclared",
                 BUILD_DURATION_BUCKETS,
-                &["command", "status"],
+                &["command", "status", "image"],
             ),
             bes_critical_path_seconds: histogram_vec(
                 r,
@@ -464,6 +562,18 @@ impl Metrics {
                 r,
                 "rbe_action_cache_stale_hits_total",
                 "Action Cache hits dropped because a referenced blob was gone from the CAS",
+                &[],
+            ),
+            action_cache_saved_execution_seconds_total: counter_vec(
+                r,
+                "rbe_action_cache_saved_execution_seconds_total",
+                "Action execution seconds avoided by serving verified Action Cache hits, from execution_metadata timestamps",
+                &[],
+            ),
+            action_cache_saved_execution_hits_total: counter_vec(
+                r,
+                "rbe_action_cache_saved_execution_hits_total",
+                "Verified Action Cache hits that carried valid execution_metadata execution timestamps",
                 &[],
             ),
             execution_abandoned_total: counter_vec(
@@ -651,6 +761,12 @@ impl Metrics {
                 "Bytes downloaded from origins, i.e. traffic the cache did not save",
                 &[],
             ),
+            proxy_cache_hit_bytes_total: counter_vec(
+                r,
+                "rbe_proxy_cache_hit_bytes_total",
+                "Bytes served from the pull-through cache or coalesced singleflight fetches without hitting upstream",
+                &[],
+            ),
             proxy_disk_size_bytes: gauge(
                 r,
                 "rbe_proxy_disk_size_bytes",
@@ -682,6 +798,40 @@ impl Metrics {
                 "process_cpu_usage_ratio",
                 "Current CPU usage ratio of the process (0-1)",
             ),
+            sandboxes_active: gauge_vec(
+                r,
+                "rbe_sandboxes_active",
+                "Active sandboxes by mode (agent or run), pool (none or pool name) and state",
+                &["mode", "pool", "state"],
+            ),
+            sandbox_creations_total: counter_vec(
+                r,
+                "rbe_sandbox_creations_total",
+                "Total sandboxes created, by mode (agent or run) and pool (none or pool name)",
+                &["mode", "pool"],
+            ),
+            sandbox_rejections_total: counter_vec(
+                r,
+                "rbe_sandbox_rejections_total",
+                "Total sandbox creation rejections, by reason (quota_global, quota_owner, quota_mode, quota_pool, forbidden or invalid)",
+                &["reason"],
+            ),
+            graph_workspaces: gauge(
+                r,
+                "rbe_graph_workspaces",
+                "Number of Bazel dependency graph workspaces present in the catalog",
+            ),
+            graph_memory_bytes: gauge(
+                r,
+                "rbe_graph_memory_bytes",
+                "Estimated heap memory in bytes held by resident CSR dependency graph indexes",
+            ),
+            graph_publishes_total: counter_vec(
+                r,
+                "rbe_graph_publishes_total",
+                "Total graph snapshot publish attempts, by outcome (ok or error)",
+                &["outcome"],
+            ),
             registry,
         };
 
@@ -691,6 +841,12 @@ impl Metrics {
                 .byte_stream_open_streams
                 .with_label_values(&[method])
                 .set(0.0);
+        }
+        for outcome in ["ok", "error"] {
+            metrics
+                .graph_publishes_total
+                .with_label_values(&[outcome])
+                .inc_by(0.0);
         }
         metrics
     }
@@ -703,10 +859,19 @@ impl Metrics {
     /// zero, and `rate()` alerts on these counters would evaluate to nothing
     /// until the first event.
     fn initialize_proxy_series(&self) {
+        self.action_cache_saved_execution_seconds_total
+            .with_label_values(&[])
+            .inc_by(0.0);
+        self.action_cache_saved_execution_hits_total
+            .with_label_values(&[])
+            .inc_by(0.0);
         self.proxy_singleflight_coalesced_total
             .with_label_values(&[])
             .inc_by(0.0);
         self.proxy_upstream_bytes_total
+            .with_label_values(&[])
+            .inc_by(0.0);
+        self.proxy_cache_hit_bytes_total
             .with_label_values(&[])
             .inc_by(0.0);
         for class in ["immutable", "mutable"] {
@@ -753,6 +918,13 @@ impl Metrics {
     /// Record bytes pulled from an origin.
     pub fn record_proxy_upstream_bytes(&self, bytes: u64) {
         self.proxy_upstream_bytes_total
+            .with_label_values(&[])
+            .inc_by(bytes as f64);
+    }
+
+    /// Record bytes served from cache or coalesced without hitting an origin.
+    pub fn record_proxy_cache_hit_bytes(&self, bytes: u64) {
+        self.proxy_cache_hit_bytes_total
             .with_label_values(&[])
             .inc_by(bytes as f64);
     }
@@ -885,6 +1057,7 @@ impl Metrics {
         self.spot_instances.reset();
         self.spot_price.reset();
         self.ondemand_price.reset();
+        self.node_group_instance_info.reset();
     }
 
     /// Record the digests one FindMissingBlobs asked `tier` about and how
@@ -956,6 +1129,17 @@ impl Metrics {
             .inc();
     }
 
+    /// Record original worker execution time avoided by a verified Action Cache
+    /// hit that carried valid execution timestamps.
+    pub fn record_action_cache_saved_execution(&self, duration: Duration) {
+        self.action_cache_saved_execution_seconds_total
+            .with_label_values(&[])
+            .inc_by(duration.as_secs_f64());
+        self.action_cache_saved_execution_hits_total
+            .with_label_values(&[])
+            .inc();
+    }
+
     /// Record an Action Cache update request and, if it was not stored, the
     /// reason it was skipped.
     pub fn record_action_cache_update(&self, skipped: Option<&str>) {
@@ -1017,6 +1201,39 @@ impl Metrics {
         self.node_group_nodes
             .with_label_values(&[nodegroup])
             .set(nodes as f64);
+    }
+
+    /// Publish one instance type configured for `nodegroup`.
+    pub fn set_node_group_instance_type(&self, nodegroup: &str, instance_type: &str) {
+        self.node_group_instance_info
+            .with_label_values(&[nodegroup, instance_type])
+            .set(1.0);
+    }
+
+    /// Drop stale nodegroup-to-instance-type associations.
+    pub fn clear_node_group_instance_info(&self) {
+        self.node_group_instance_info.reset();
+    }
+
+    /// Add the node-seconds one scaling observation covers.
+    pub fn record_node_group_node_seconds(&self, nodegroup: &str, nodes: usize, elapsed: Duration) {
+        self.node_group_node_seconds_total
+            .with_label_values(&[nodegroup])
+            .inc_by(nodes as f64 * elapsed.as_secs_f64());
+    }
+
+    /// Count an accepted zero-to-N scaling transition.
+    pub fn record_node_group_cold_start(&self, nodegroup: &str) {
+        self.node_group_cold_starts_total
+            .with_label_values(&[nodegroup])
+            .inc();
+    }
+
+    /// Observe a cold start whose first node just became Ready.
+    pub fn record_node_group_first_ready(&self, nodegroup: &str, elapsed: Duration) {
+        self.node_group_cold_start_duration_seconds
+            .with_label_values(&[nodegroup])
+            .observe(elapsed.as_secs_f64());
     }
 
     /// Replace the planner state of every warm profile with `states`, so a
@@ -1108,6 +1325,44 @@ impl Metrics {
             .inc_by(count as f64);
     }
 
+    /// Replaces the active sandbox gauge snapshot by `(mode, pool, state)`.
+    pub fn record_sandboxes_active(&self, counts: &[(&str, &str, &str, usize)]) {
+        self.sandboxes_active.reset();
+        for &(mode, pool, state, count) in counts {
+            self.sandboxes_active
+                .with_label_values(&[mode, pool, state])
+                .set(count as f64);
+        }
+    }
+
+    /// Counts a sandbox successfully created in `mode` (`agent` or `run`) and `pool`.
+    pub fn record_sandbox_creation(&self, mode: &str, pool: &str) {
+        self.sandbox_creations_total
+            .with_label_values(&[mode, pool])
+            .inc();
+    }
+
+    /// Counts a sandbox creation rejected for `reason`.
+    pub fn record_sandbox_rejection(&self, reason: &str) {
+        self.sandbox_rejections_total
+            .with_label_values(&[reason])
+            .inc();
+    }
+
+    /// Updates the dependency graph workspace count and resident CSR memory gauges.
+    pub fn record_graph_stats(&self, workspaces: usize, memory_bytes: usize) {
+        self.graph_workspaces.set(workspaces as f64);
+        self.graph_memory_bytes.set(memory_bytes as f64);
+    }
+
+    /// Records one graph snapshot publish attempt (`ok` or `error`).
+    pub fn record_graph_publish(&self, ok: bool) {
+        let outcome = if ok { "ok" } else { "error" };
+        self.graph_publishes_total
+            .with_label_values(&[outcome])
+            .inc();
+    }
+
     pub fn record_execution_load(&self, queued: usize, load: FleetLoad) {
         self.execution_queued_actions.set(queued as f64);
         self.execution_running_actions.set(load.running as f64);
@@ -1125,6 +1380,16 @@ impl Metrics {
         self.tenant_execution_seconds_total
             .with_label_values(&[tenant])
             .inc_by(ran.as_secs_f64());
+    }
+
+    /// Record worker CPU-seconds (`execution_duration * cpu_slots`) consumed
+    /// by `tenant`.
+    pub fn record_tenant_cpu_seconds(&self, tenant: &Tenant, cpu_seconds: f64) {
+        if cpu_seconds > 0.0 {
+            self.tenant_cpu_seconds_total
+                .with_label_values(&[tenant_label(tenant)])
+                .inc_by(cpu_seconds);
+        }
     }
 
     /// Record one Action Cache lookup of `tenant`.
@@ -1202,6 +1467,32 @@ impl Metrics {
         }
     }
 
+    /// Record cgroup OOM kills and peak memory usage for one executed action.
+    pub fn record_execution_memory(&self, mnemonic: &str, oom_kills: u64, peak_bytes: Option<u64>) {
+        let mnemonic = if mnemonic.is_empty() {
+            "unknown"
+        } else {
+            mnemonic
+        };
+        if oom_kills > 0 {
+            self.execution_oom_kills_total
+                .with_label_values(&[mnemonic])
+                .inc_by(oom_kills as f64);
+        }
+        if let Some(bytes) = peak_bytes.filter(|&b| b > 0) {
+            self.execution_memory_peak_bytes
+                .with_label_values(&[mnemonic])
+                .observe(bytes as f64);
+        }
+    }
+
+    /// Record one bounded OOM retry decision (`requeued`, `exhausted`, or `no_larger_worker`).
+    pub fn record_execution_oom_retry(&self, outcome: &str) {
+        self.execution_oom_retries_total
+            .with_label_values(&[outcome])
+            .inc();
+    }
+
     /// Record one `phase` of BES storage work.
     pub fn record_bes_store(&self, phase: &str, duration: Duration) {
         self.bes_store_seconds
@@ -1209,13 +1500,13 @@ impl Metrics {
             .observe(duration.as_secs_f64());
     }
 
-    /// Record a build whose stream reached its final status.
-    pub fn record_bes_build(&self, command: &str, status: &str, duration: Duration) {
+    /// Record a Bazel invocation whose stream reached its final status.
+    pub fn record_bes_build(&self, command: &str, status: &str, image: &str, duration: Duration) {
         self.bes_builds_total
-            .with_label_values(&[command, status])
+            .with_label_values(&[command, status, image])
             .inc();
         self.bes_build_duration_seconds
-            .with_label_values(&[command, status])
+            .with_label_values(&[command, status, image])
             .observe(duration.as_secs_f64());
     }
 
@@ -1330,6 +1621,7 @@ mod tests {
         let acme = Tenant::parse("acme").unwrap();
         metrics.record_tenant_execution(&acme, "success", Duration::from_millis(1500));
         metrics.record_tenant_execution(&Tenant::shared(), "nonzero", Duration::from_secs(2));
+        metrics.record_tenant_cpu_seconds(&acme, 3.0);
         metrics.record_tenant_cache_lookup(&acme, true);
         metrics.record_tenant_actions(&[(acme.clone(), 3, 1)]);
         metrics.record_tenant_actions(&[(Tenant::shared(), 0, 2)]);
@@ -1339,6 +1631,7 @@ mod tests {
             r#"rbe_tenant_executions_total{outcome="success",tenant="acme"} 1"#,
             r#"rbe_tenant_executions_total{outcome="nonzero",tenant="shared"} 1"#,
             r#"rbe_tenant_execution_seconds_total{tenant="acme"} 1.5"#,
+            r#"rbe_tenant_cpu_seconds_total{tenant="acme"} 3"#,
             r#"rbe_tenant_action_cache_lookups_total{result="hit",tenant="acme"} 1"#,
             r#"rbe_tenant_actions{state="running",tenant="shared"} 2"#,
         ] {
@@ -1430,19 +1723,44 @@ mod tests {
     #[test]
     fn build_and_input_metrics_are_exported_by_their_labels() {
         let metrics = Metrics::new();
-        metrics.record_bes_build("build", "success", Duration::from_secs(42));
+        metrics.record_bes_build("build", "success", "warm", Duration::from_secs(42));
+        metrics.record_bes_build("test", "failure", "cold", Duration::from_secs(3));
         metrics.record_bes_critical_path("build", Duration::from_secs(9));
         metrics.record_execution_inputs("ViteBuild", 35_492, 300_000_000);
         metrics.record_execution_inputs("", 2, 10);
 
         let output = metrics.gather();
-        assert!(output.contains("rbe_bes_builds_total{command=\"build\",status=\"success\"} 1"));
         assert!(output.contains(
-            "rbe_bes_build_duration_seconds_sum{command=\"build\",status=\"success\"} 42"
+            "rbe_bes_builds_total{command=\"build\",image=\"warm\",status=\"success\"} 1"
+        ));
+        assert!(output.contains(
+            "rbe_bes_builds_total{command=\"test\",image=\"cold\",status=\"failure\"} 1"
+        ));
+        assert!(output.contains(
+            "rbe_bes_build_duration_seconds_sum{command=\"build\",image=\"warm\",status=\"success\"} 42"
         ));
         assert!(output.contains("rbe_bes_critical_path_seconds_sum{command=\"build\"} 9"));
         assert!(output.contains("rbe_execution_input_files_sum{mnemonic=\"ViteBuild\"} 35492"));
         assert!(output.contains("rbe_execution_input_bytes_count{mnemonic=\"unknown\"} 1"));
+    }
+
+    #[test]
+    fn node_group_metrics_accumulate_usage_and_cold_start_durations() {
+        let metrics = Metrics::new();
+        metrics.record_node_group_node_seconds("workers", 2, Duration::from_secs(5));
+        metrics.record_node_group_node_seconds("workers", 3, Duration::from_secs(5));
+        metrics.record_node_group_cold_start("workers");
+        metrics.record_node_group_first_ready("workers", Duration::from_secs(25));
+
+        assert_exported(
+            &metrics.gather(),
+            &[
+                r#"rbe_node_group_node_seconds_total{nodegroup="workers"} 25"#,
+                r#"rbe_node_group_cold_starts_total{nodegroup="workers"} 1"#,
+                r#"rbe_node_group_cold_start_duration_seconds_sum{nodegroup="workers"} 25"#,
+                r#"rbe_node_group_cold_start_duration_seconds_count{nodegroup="workers"} 1"#,
+            ],
+        );
     }
 
     #[test]
@@ -1646,5 +1964,82 @@ mod tests {
         assert!(output.contains("rbe_proxy_cache_hits_total{class=\"immutable\"} 0"));
         assert!(output.contains("rbe_proxy_cache_misses_total{class=\"mutable\"} 0"));
         assert!(output.contains("rbe_proxy_upstream_bytes_total 0"));
+        assert!(output.contains("rbe_proxy_cache_hit_bytes_total 0"));
+        assert!(output.contains("rbe_action_cache_saved_execution_seconds_total 0"));
+        assert!(output.contains("rbe_action_cache_saved_execution_hits_total 0"));
+    }
+
+    #[test]
+    fn action_cache_saved_execution_and_proxy_hit_bytes_accumulate() {
+        let metrics = Metrics::new();
+        metrics.record_action_cache_saved_execution(Duration::from_millis(1_500));
+        metrics.record_action_cache_saved_execution(Duration::from_millis(2_500));
+        metrics.record_proxy_cache_hit_bytes(1024);
+        metrics.record_proxy_cache_hit_bytes(2048);
+
+        assert_exported(
+            &metrics.gather(),
+            &[
+                "rbe_action_cache_saved_execution_seconds_total 4",
+                "rbe_action_cache_saved_execution_hits_total 2",
+                "rbe_proxy_cache_hit_bytes_total 3072",
+            ],
+        );
+    }
+
+    #[test]
+    fn execution_memory_records_oom_kills_and_peak_bytes_by_mnemonic() {
+        let metrics = Metrics::new();
+        metrics.record_execution_memory("Rustc", 2, Some(512 * 1024 * 1024));
+        metrics.record_execution_memory("", 0, Some(64 * 1024 * 1024));
+        metrics.record_execution_oom_retry("requeued");
+        metrics.record_execution_oom_retry("no_larger_worker");
+
+        let output = metrics.gather();
+        assert_exported(
+            &output,
+            &[
+                r#"rbe_execution_oom_kills_total{mnemonic="Rustc"} 2"#,
+                r#"rbe_execution_memory_peak_bytes_count{mnemonic="Rustc"} 1"#,
+                r#"rbe_execution_memory_peak_bytes_count{mnemonic="unknown"} 1"#,
+                r#"rbe_execution_oom_retries_total{outcome="requeued"} 1"#,
+                r#"rbe_execution_oom_retries_total{outcome="no_larger_worker"} 1"#,
+            ],
+        );
+        assert!(!output.contains(r#"rbe_execution_oom_kills_total{mnemonic="unknown"}"#));
+    }
+
+    #[test]
+    fn sandbox_metrics_track_active_snapshot_creations_and_rejections() {
+        let metrics = Metrics::new();
+        metrics.record_sandbox_creation("run", "default");
+        metrics.record_sandbox_creation("run", "default");
+        metrics.record_sandbox_creation("agent", "none");
+        metrics.record_sandbox_rejection("quota_owner");
+        metrics.record_sandbox_rejection("quota_mode");
+        metrics.record_sandboxes_active(&[
+            ("run", "default", "ready", 2),
+            ("agent", "none", "warming", 1),
+        ]);
+        assert_exported(
+            &metrics.gather(),
+            &[
+                r#"rbe_sandbox_creations_total{mode="run",pool="default"} 2"#,
+                r#"rbe_sandbox_creations_total{mode="agent",pool="none"} 1"#,
+                r#"rbe_sandbox_rejections_total{reason="quota_owner"} 1"#,
+                r#"rbe_sandbox_rejections_total{reason="quota_mode"} 1"#,
+                r#"rbe_sandboxes_active{mode="run",pool="default",state="ready"} 2"#,
+                r#"rbe_sandboxes_active{mode="agent",pool="none",state="warming"} 1"#,
+            ],
+        );
+
+        metrics.record_sandboxes_active(&[("run", "default", "ready", 1)]);
+        let text = metrics.gather();
+        assert_eq!(
+            text.lines()
+                .filter(|l| l.starts_with("rbe_sandboxes_active{"))
+                .collect::<Vec<_>>(),
+            [r#"rbe_sandboxes_active{mode="run",pool="default",state="ready"} 1"#],
+        );
     }
 }

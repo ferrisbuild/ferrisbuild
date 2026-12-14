@@ -4,3 +4,4 @@
 /local/ephemeral/cross export-ignore
 /local/ephemeral/cross-amd64 export-ignore
 /local/ephemeral/scale export-ignore
+/local/lazy export-ignore

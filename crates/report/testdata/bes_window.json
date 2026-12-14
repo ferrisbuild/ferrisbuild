@@ -1,0 +1,18 @@
+{
+  "unit": "bazel_invocation",
+  "source": "bes_export",
+  "start": "2026-11-01T00:00:00Z",
+  "end": "2026-11-15T00:00:00Z",
+  "records": [
+    {"id": "a", "started_at": "2026-11-01T01:00:00Z", "duration_ms": 60000, "status": "success"},
+    {"id": "b", "started_at": "2026-11-02T01:00:00Z", "duration_ms": 120000, "status": "success"}
+  ],
+  "node_groups": [
+    {
+      "nodegroup": "rbe-workers",
+      "node_seconds": 3600.0,
+      "cold_starts": 2,
+      "hourly_rate": 0.5
+    }
+  ]
+}

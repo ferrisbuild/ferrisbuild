@@ -16,7 +16,9 @@
 //!
 //! The Action Cache and the operations in flight are keyed by
 //! [`Tenant::scope`] of the action digest, so one tenant never reads, joins
-//! or overwrites another's; the CAS, addressed by content, is shared.
+//! or overwrites another's. Non-shared tenants also get isolated CAS
+//! namespaces via `rbe_storage::cas::CasStore`, while [`Tenant::shared`]
+//! keeps the default shared CAS.
 
 use std::fmt;
 use std::sync::Arc;
@@ -166,6 +168,36 @@ impl TenancyConfig {
         Membership::Of(tenants)
     }
 
+    /// A worker token entry split into its token, tenant membership, and
+    /// execution pool.
+    ///
+    /// - `@<pool>:<token>` binds the worker to the isolated pool `<pool>`
+    ///   (e.g. `@public:<token>`) regardless of whether tenancy is enabled.
+    ///   Malformed `@...` entries return `None` so a typo never falls back to
+    ///   the default pool.
+    /// - `<tenant>:<token>` with tenancy on binds the worker to `<tenant>` in
+    ///   the default pool.
+    /// - Any other non-empty entry is a worker of the default pool.
+    pub fn worker_entry_with_pool<'a>(
+        &self,
+        entry: &'a str,
+    ) -> Option<(&'a str, Membership, crate::principal::WorkerPool)> {
+        if let Some(rest) = entry.strip_prefix('@') {
+            let (pool_name, token) = rest.split_once(':')?;
+            if pool_name.is_empty() || token.is_empty() {
+                return None;
+            }
+            let pool = crate::principal::WorkerPool::parse(pool_name)?;
+            return Some((token, Membership::Unscoped, pool));
+        }
+        let (token, membership) = self.worker_entry(entry);
+        Some((
+            token,
+            membership,
+            crate::principal::WorkerPool::default_pool(),
+        ))
+    }
+
     /// A worker token entry split into its token and the tenant its worker
     /// serves: `tenant:token` with tenancy on binds the worker to that tenant,
     /// so it only receives that tenant's actions; any other entry is a
@@ -255,6 +287,93 @@ impl TenantCaps {
 
     /// The most actions `tenant` may run at once; `None` without a cap.
     pub fn cap(&self, tenant: &Tenant) -> Option<usize> {
+        if tenant.is_shared() {
+            return None;
+        }
+        self.per_tenant.get(tenant).copied().or(self.default)
+    }
+}
+
+/// Daily UTC CPU-minute quotas per tenant, from
+/// `FERRIS_TENANT_MAX_CPU_MINUTES_PER_DAY`: comma-separated `tenant=n`
+/// entries, `*=n` for every tenant without its own. The shared namespace has
+/// no quota.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantCpuLimits {
+    default: Option<u64>,
+    per_tenant: std::collections::HashMap<Tenant, u64>,
+}
+
+impl TenantCpuLimits {
+    /// The limits in `spec`; an entry that does not parse (or is `0`) is
+    /// skipped and returned, for the caller to log.
+    pub fn parse(spec: &str) -> (Self, Vec<String>) {
+        let mut limits = Self::default();
+        let mut invalid = Vec::new();
+        for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let parsed = entry.split_once('=').and_then(|(name, n)| {
+                let n = n.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+                match name.trim() {
+                    "*" => Some((None, n)),
+                    name => Some((Some(Tenant::parse(name)?), n)),
+                }
+            });
+            match parsed {
+                Some((None, n)) => limits.default = Some(n),
+                Some((Some(tenant), n)) => {
+                    limits.per_tenant.insert(tenant, n);
+                }
+                None => invalid.push(entry.to_string()),
+            }
+        }
+        (limits, invalid)
+    }
+
+    /// The daily UTC CPU-minute limit for `tenant`; `None` without a quota.
+    pub fn limit_minutes(&self, tenant: &Tenant) -> Option<u64> {
+        if tenant.is_shared() {
+            return None;
+        }
+        self.per_tenant.get(tenant).copied().or(self.default)
+    }
+}
+
+/// Per-tenant CAS byte quotas, from `FERRIS_TENANT_CAS_MAX_BYTES`:
+/// comma-separated `tenant=n` entries (in bytes), `*=n` for every tenant
+/// without its own. The shared namespace has no quota.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantCasLimits {
+    default: Option<u64>,
+    per_tenant: std::collections::HashMap<Tenant, u64>,
+}
+
+impl TenantCasLimits {
+    /// The limits in `spec`; an entry that does not parse (or is `0`) is
+    /// skipped and returned, for the caller to log.
+    pub fn parse(spec: &str) -> (Self, Vec<String>) {
+        let mut limits = Self::default();
+        let mut invalid = Vec::new();
+        for entry in spec.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+            let parsed = entry.split_once('=').and_then(|(name, n)| {
+                let n = n.trim().parse::<u64>().ok().filter(|&n| n > 0)?;
+                match name.trim() {
+                    "*" => Some((None, n)),
+                    name => Some((Some(Tenant::parse(name)?), n)),
+                }
+            });
+            match parsed {
+                Some((None, n)) => limits.default = Some(n),
+                Some((Some(tenant), n)) => {
+                    limits.per_tenant.insert(tenant, n);
+                }
+                None => invalid.push(entry.to_string()),
+            }
+        }
+        (limits, invalid)
+    }
+
+    /// The CAS byte limit for `tenant`; `None` without a quota.
+    pub fn limit_bytes(&self, tenant: &Tenant) -> Option<u64> {
         if tenant.is_shared() {
             return None;
         }
@@ -371,6 +490,63 @@ pub fn request_tenant<T>(
         Some(principal) => principal.membership.resolve(instance_name),
         None => Ok(Tenant::shared()),
     }
+}
+
+/// Resolves the CAS namespace tenant for a caller with optional `principal`
+/// and REAPI `instance_name`.
+///
+/// Unscoped workers (`Role::Worker` with [`Membership::Unscoped`]) may target
+/// the tenant named in their current assignment (`instance_name`), except that
+/// a worker bound to a non-default [`WorkerPool`](crate::principal::WorkerPool)
+/// (such as `@public:<token>`) is denied access to the shared namespace
+/// (`instance_name == ""`). Every other credential follows
+/// [`Membership::resolve`] strictly so non-worker callers cannot escape their
+/// assigned tenant.
+///
+/// # Errors
+///
+/// `PERMISSION_DENIED` when a non-default pool worker requests the shared CAS
+/// namespace; `INVALID_ARGUMENT` when an unscoped worker supplies an invalid
+/// tenant name; otherwise as [`Membership::resolve`].
+pub fn resolve_cas_tenant(
+    principal: Option<&crate::principal::Principal>,
+    instance_name: &str,
+) -> Result<Tenant, Status> {
+    match principal {
+        None => Ok(Tenant::shared()),
+        Some(p)
+            if p.role == crate::principal::Role::Worker && p.membership == Membership::Unscoped =>
+        {
+            if instance_name.is_empty() {
+                if !p.worker_pool.is_default() {
+                    return Err(Status::permission_denied(format!(
+                        "worker in pool {} may not access the shared CAS namespace",
+                        p.worker_pool
+                    )));
+                }
+                Ok(Tenant::shared())
+            } else {
+                Tenant::parse(instance_name).ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "instance_name {instance_name:?} is not a tenant name"
+                    ))
+                })
+            }
+        }
+        Some(p) => p.membership.resolve(instance_name),
+    }
+}
+
+/// [`resolve_cas_tenant`] for a gRPC request carrying an optional
+/// [`Principal`](crate::principal::Principal) in its extensions.
+pub fn cas_request_tenant<T>(
+    request: &tonic::Request<T>,
+    instance_name: &str,
+) -> Result<Tenant, Status> {
+    resolve_cas_tenant(
+        request.extensions().get::<crate::principal::Principal>(),
+        instance_name,
+    )
 }
 
 #[cfg(test)]
@@ -551,6 +727,28 @@ mod tests {
     }
 
     #[test]
+    fn cpu_limits_apply_per_tenant_reject_zero_and_skip_shared() {
+        let (limits, invalid) =
+            TenantCpuLimits::parse("*=300, gh-rules-vite=120, zero=0, Bad=5, globex=x, malformed");
+        assert_eq!(invalid, vec!["zero=0", "Bad=5", "globex=x", "malformed"]);
+        assert_eq!(
+            limits.limit_minutes(&Tenant::parse("gh-rules-vite").unwrap()),
+            Some(120)
+        );
+        assert_eq!(
+            limits.limit_minutes(&Tenant::parse("gh-other").unwrap()),
+            Some(300)
+        );
+        assert_eq!(limits.limit_minutes(&Tenant::shared()), None);
+        assert_eq!(
+            TenantCpuLimits::parse("")
+                .0
+                .limit_minutes(&Tenant::parse("gh-rules-vite").unwrap()),
+            None
+        );
+    }
+
+    #[test]
     fn a_call_acts_for_the_named_tenant_or_the_only_one() {
         let one = Membership::Of(tenants(&["acme"]));
         assert_eq!(one.resolve("").unwrap().as_str(), "acme");
@@ -587,5 +785,156 @@ mod tests {
             .resolve("anything")
             .unwrap()
             .is_shared());
+    }
+
+    #[test]
+    fn cas_limits_apply_per_tenant_reject_zero_and_skip_shared() {
+        let (limits, invalid) =
+            TenantCasLimits::parse("*=1073741824, gh-rules-vite=524288, zero=0, Bad=5, x=y");
+        assert_eq!(invalid, vec!["zero=0", "Bad=5", "x=y"]);
+        assert_eq!(
+            limits.limit_bytes(&Tenant::parse("gh-rules-vite").unwrap()),
+            Some(524_288)
+        );
+        assert_eq!(
+            limits.limit_bytes(&Tenant::parse("gh-other").unwrap()),
+            Some(1_073_741_824)
+        );
+        assert_eq!(limits.limit_bytes(&Tenant::shared()), None);
+    }
+
+    #[test]
+    fn cas_tenant_resolution_allows_unscoped_worker_assignments_only() {
+        use crate::principal::{IssuerKind, Principal, Role, WorkerPool};
+
+        let unscoped_worker = Principal {
+            role: Role::Worker,
+            name: "worker:1".to_string(),
+            membership: Membership::Unscoped,
+            sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::Primary,
+            worker_pool: WorkerPool::default_pool(),
+        };
+        assert!(resolve_cas_tenant(Some(&unscoped_worker), "")
+            .unwrap()
+            .is_shared());
+        assert_eq!(
+            resolve_cas_tenant(Some(&unscoped_worker), "gh-rules-vite")
+                .unwrap()
+                .as_str(),
+            "gh-rules-vite"
+        );
+        assert_eq!(
+            resolve_cas_tenant(Some(&unscoped_worker), "Bad/Tenant")
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let public_worker = Principal {
+            role: Role::Worker,
+            name: "worker:pub".to_string(),
+            membership: Membership::Unscoped,
+            sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::Primary,
+            worker_pool: WorkerPool::public(),
+        };
+        assert_eq!(
+            resolve_cas_tenant(Some(&public_worker), "")
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+        assert_eq!(
+            resolve_cas_tenant(Some(&public_worker), "gh-rules-vite")
+                .unwrap()
+                .as_str(),
+            "gh-rules-vite"
+        );
+
+        let scoped_worker = Principal {
+            role: Role::Worker,
+            name: "worker:2".to_string(),
+            membership: Membership::Of(tenants(&["gh-rules-vite"])),
+            sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::Primary,
+            worker_pool: WorkerPool::default_pool(),
+        };
+        assert_eq!(
+            resolve_cas_tenant(Some(&scoped_worker), "gh-rules-vite")
+                .unwrap()
+                .as_str(),
+            "gh-rules-vite"
+        );
+        assert_eq!(
+            resolve_cas_tenant(Some(&scoped_worker), "gh-other")
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let unscoped_client = Principal {
+            role: Role::Client,
+            name: "token:1".to_string(),
+            membership: Membership::Unscoped,
+            sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::Primary,
+            worker_pool: WorkerPool::default_pool(),
+        };
+        assert!(resolve_cas_tenant(Some(&unscoped_client), "gh-rules-vite")
+            .unwrap()
+            .is_shared());
+        assert!(resolve_cas_tenant(None, "gh-rules-vite")
+            .unwrap()
+            .is_shared());
+    }
+
+    #[test]
+    fn worker_entry_with_pool_parses_pool_prefix_without_tenancy() {
+        use crate::principal::WorkerPool;
+
+        let off = TenancyConfig::default();
+        assert_eq!(
+            off.worker_entry_with_pool("@public:secret-pub"),
+            Some(("secret-pub", Membership::Unscoped, WorkerPool::public()))
+        );
+        assert_eq!(
+            off.worker_entry_with_pool("@default:secret-def"),
+            Some((
+                "secret-def",
+                Membership::Unscoped,
+                WorkerPool::default_pool()
+            ))
+        );
+        assert_eq!(
+            off.worker_entry_with_pool("plain-token"),
+            Some((
+                "plain-token",
+                Membership::Unscoped,
+                WorkerPool::default_pool()
+            ))
+        );
+        assert_eq!(off.worker_entry_with_pool("@public:"), None);
+        assert_eq!(off.worker_entry_with_pool("@:secret"), None);
+        assert_eq!(off.worker_entry_with_pool("@BAD:secret"), None);
+        assert_eq!(off.worker_entry_with_pool("@no-colon"), None);
+
+        let on = enabled();
+        assert_eq!(
+            on.worker_entry_with_pool("@public:secret-pub"),
+            Some(("secret-pub", Membership::Unscoped, WorkerPool::public()))
+        );
+        assert_eq!(
+            on.worker_entry_with_pool("acme:secret-acme"),
+            Some((
+                "secret-acme",
+                Membership::Of(tenants(&["acme"])),
+                WorkerPool::default_pool()
+            ))
+        );
     }
 }

@@ -25,7 +25,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, warn};
 
-use crate::server::action_cache_service::ResultVerifier;
+use crate::server::action_cache_service::{saved_execution_duration, ResultVerifier};
 use crate::server::capabilities_service::PRIORITY_RANGE;
 use crate::server::critical_actions::CriticalActions;
 use crate::server::request_metadata::request_metadata;
@@ -35,6 +35,7 @@ use rbe_core::tenant::{request_membership, request_tenant, Tenant};
 use rbe_core::types::DigestInfo;
 use rbe_execution::engine::ResultRecorder;
 use rbe_execution::output_handler::{OutputHandler, OutputResult};
+use rbe_execution::quota::TenantCpuQuota;
 use rbe_execution::results::ResultsStore;
 use rbe_execution::scheduler::{ExecutableAction, MultiLevelScheduler, QueuePriority};
 use rbe_execution::state_machine::{
@@ -55,7 +56,7 @@ use rbe_proto::google::longrunning::{operation::Result as OpResult, Operation};
 use rbe_proto::google::rpc::Status as RpcStatus;
 use rbe_storage::cache::action_cache::{ActionCacheStore, CacheActionResult};
 use rbe_storage::cache::action_cache_log::{ActionCacheLog, ActionInputs};
-use rbe_storage::cas::{CasError, CasResult, SharedCasBackend};
+use rbe_storage::cas::{CasError, CasResult, CasStore, SharedCasBackend};
 
 use prost::Message as ProstMessage;
 use prost_types::Any;
@@ -497,7 +498,7 @@ async fn cache_success(
     result: &ExecutionResult,
     response: &ExecuteResponse,
 ) {
-    if result.exit_code != 0 || result.error.is_some() || result.timed_out {
+    if result.exit_code != 0 || result.error.is_some() || result.timed_out || result.oom_kills > 0 {
         return;
     }
     if let Some(action_result) = &response.result {
@@ -517,7 +518,7 @@ async fn cache_success(
 /// `do_not_cache`, and records the execution's phases and inputs.
 pub struct ActionRecorder {
     action_cache: Arc<dyn ActionCacheStore>,
-    output_handler: OutputHandler,
+    cas: Arc<CasStore>,
     metrics: Option<Arc<Metrics>>,
     /// Where the inputs of each execution are recorded per target.
     action_cache_log: Option<Arc<ActionCacheLog>>,
@@ -525,9 +526,15 @@ pub struct ActionRecorder {
 
 impl ActionRecorder {
     pub fn new(action_cache: Arc<dyn ActionCacheStore>, cas_backend: SharedCasBackend) -> Self {
+        Self::with_store(action_cache, Arc::new(CasStore::shared_only(cas_backend)))
+    }
+
+    /// Recorder storing large stdout/stderr blobs in each execution's own
+    /// [`CasStore`] tenant namespace.
+    pub fn with_store(action_cache: Arc<dyn ActionCacheStore>, cas: Arc<CasStore>) -> Self {
         Self {
             action_cache,
-            output_handler: OutputHandler::new(cas_backend),
+            cas,
             metrics: None,
             action_cache_log: None,
         }
@@ -545,19 +552,31 @@ impl ActionRecorder {
         self
     }
 
-    /// The `ExecuteResponse` for a finished worker execution. Large stdout
-    /// and stderr are stored in the CAS and referenced by digest, small ones
-    /// are inlined; if storing fails the output is inlined instead.
+    #[cfg(test)]
     async fn response(
         &self,
         result: &ExecutionResult,
         queued_at: Option<SystemTime>,
     ) -> ExecuteResponse {
+        self.response_for(&Tenant::shared(), result, queued_at)
+            .await
+    }
+
+    /// The `ExecuteResponse` for a finished worker execution. Large stdout
+    /// and stderr are stored in `tenant`'s CAS namespace and referenced by
+    /// digest, small ones are inlined; if storing fails the output is inlined
+    /// instead.
+    async fn response_for(
+        &self,
+        tenant: &Tenant,
+        result: &ExecutionResult,
+        queued_at: Option<SystemTime>,
+    ) -> ExecuteResponse {
         let stdout_result = self
-            .output("stdout", &result.stdout, result.stdout_digest)
+            .output(tenant, "stdout", &result.stdout, result.stdout_digest)
             .await;
         let stderr_result = self
-            .output("stderr", &result.stderr, result.stderr_digest)
+            .output(tenant, "stderr", &result.stderr, result.stderr_digest)
             .await;
 
         debug!(
@@ -580,12 +599,28 @@ impl ActionRecorder {
     }
 
     /// One stream of the response: the CAS digest the worker stored it
-    /// under, or its inline bytes through the [`OutputHandler`].
-    async fn output(&self, name: &str, bytes: &[u8], stored: Option<DigestInfo>) -> OutputResult {
+    /// under, or its inline bytes through the [`OutputHandler`] of `tenant`.
+    async fn output(
+        &self,
+        tenant: &Tenant,
+        name: &str,
+        bytes: &[u8],
+        stored: Option<DigestInfo>,
+    ) -> OutputResult {
         if let Some(digest) = stored {
             return OutputResult::stored(digest);
         }
-        self.output_handler
+        let cas = match self.cas.for_tenant(tenant).await {
+            Ok(cas) => cas,
+            Err(e) => {
+                warn!(
+                    "Failed to open CAS namespace for {}: {}, using inline {}",
+                    tenant, e, name
+                );
+                return OutputResult::inline(bytes.to_vec());
+            }
+        };
+        OutputHandler::new(cas)
             .process_output(name, bytes.to_vec())
             .await
             .unwrap_or_else(|e| {
@@ -604,7 +639,9 @@ impl ResultRecorder for ActionRecorder {
         result: &ExecutionResult,
     ) -> ExecuteResponse {
         let queued_at = queued_at(state_machine);
-        let response = self.response(result, queued_at).await;
+        let response = self
+            .response_for(&state_machine.tenant, result, queued_at)
+            .await;
         if let Some(metrics) = &self.metrics {
             let outcome = match (&result.error, result.exit_code) {
                 (Some(_), _) => "failed",
@@ -630,6 +667,7 @@ impl ResultRecorder for ActionRecorder {
                 metrics.record_execution_inputs(mnemonic, stats.files, stats.bytes);
                 metrics.record_input_sources(stats);
             }
+            metrics.record_execution_memory(mnemonic, result.oom_kills, result.memory_peak_bytes);
         }
         if let (Some(log), Some(caller), Some(stats)) =
             (&self.action_cache_log, caller, &result.input_stats)
@@ -675,7 +713,7 @@ pub struct ExecutionService {
     state_manager: Arc<StateMachineManager>,
     l1_cache: Arc<dyn ActionCacheStore>,
     results_store: Arc<ResultsStore>,
-    cas_backend: SharedCasBackend,
+    cas: Arc<CasStore>,
     critical_actions: CriticalActions,
     default_action_timeout: Duration,
     metrics: Option<Arc<Metrics>>,
@@ -690,6 +728,13 @@ pub struct ExecutionService {
     /// Executions are taken only while this replica leads and is not
     /// draining; operation streams end when it closes.
     role: Role,
+    /// Optional per-tenant daily UTC CPU-minute quota enforced before queuing.
+    cpu_quota: Option<Arc<TenantCpuQuota>>,
+    /// Optional live kill switch rejecting disabled tenants.
+    tenant_disabled: Option<super::auth::TenantDisabledFn>,
+    /// Optional predicate identifying public (GitHub OIDC) tenants that must
+    /// execute in the isolated public worker pool without network access.
+    public_tenant: Option<super::auth::PublicTenantFn>,
 }
 
 impl ExecutionService {
@@ -700,13 +745,30 @@ impl ExecutionService {
         results_store: Arc<ResultsStore>,
         cas_backend: SharedCasBackend,
     ) -> Self {
+        Self::with_store(
+            scheduler,
+            state_manager,
+            l1_cache,
+            results_store,
+            Arc::new(CasStore::shared_only(cas_backend)),
+        )
+    }
+
+    /// `Execution` backed by a tenant-partitioned [`CasStore`].
+    pub fn with_store(
+        scheduler: Arc<MultiLevelScheduler>,
+        state_manager: Arc<StateMachineManager>,
+        l1_cache: Arc<dyn ActionCacheStore>,
+        results_store: Arc<ResultsStore>,
+        cas: Arc<CasStore>,
+    ) -> Self {
         Self {
             scheduler,
             state_manager,
             l1_cache,
             results_store,
-            verifier: Arc::new(ResultVerifier::new(cas_backend.clone())),
-            cas_backend,
+            verifier: Arc::new(ResultVerifier::with_store(cas.clone())),
+            cas,
             critical_actions: CriticalActions::default(),
             default_action_timeout: rbe_core::env::parsed("FERRIS_DEFAULT_ACTION_TIMEOUT_SECS")
                 .filter(|&secs| secs > 0)
@@ -718,7 +780,29 @@ impl ExecutionService {
                 .map(|names| parse_property_names(&names))
                 .unwrap_or_default(),
             role: Role::standalone(),
+            cpu_quota: None,
+            tenant_disabled: None,
+            public_tenant: None,
         }
+    }
+
+    /// Enforces daily UTC CPU-minute limits per tenant before enqueuing.
+    pub fn with_cpu_quota(mut self, quota: Arc<TenantCpuQuota>) -> Self {
+        self.cpu_quota = Some(quota);
+        self
+    }
+
+    /// Rejects `Execute` calls for any tenant disabled by the live kill switch.
+    pub fn with_tenant_disabled(mut self, check: super::auth::TenantDisabledFn) -> Self {
+        self.tenant_disabled = Some(check);
+        self
+    }
+
+    /// Forces matching public tenants onto `WorkerPool::public()` and denies
+    /// `Network=on` regardless of client platform properties.
+    pub fn with_public_tenant(mut self, check: super::auth::PublicTenantFn) -> Self {
+        self.public_tenant = Some(check);
+        self
     }
 
     /// Serves executions only while `role` leads and is not draining.
@@ -786,6 +870,7 @@ impl ExecutionService {
         metadata: Option<&RequestMetadata>,
         operation_id: OperationId,
         tenant: Tenant,
+        is_public: bool,
     ) -> Result<ExecutableAction, Status> {
         let action_digest = action_digest_of(req.action_digest.clone())?;
         let execution_priority = req.execution_policy.as_ref().map_or(0, |policy| {
@@ -793,8 +878,13 @@ impl ExecutionService {
                 .priority
                 .clamp(PRIORITY_RANGE.min_priority, PRIORITY_RANGE.max_priority)
         });
+        let cas = self
+            .cas
+            .for_tenant(&tenant)
+            .await
+            .map_err(|e| Status::internal(format!("Failed to open tenant CAS: {e}")))?;
 
-        let action = match self.fetch_action(&action_digest).await {
+        let action = match Self::fetch_action(&cas, &action_digest).await {
             Ok(Some(action)) => action,
             Ok(None) => {
                 warn!(
@@ -818,7 +908,7 @@ impl ExecutionService {
         let command_digest_info = DigestInfo::new(&command_digest.hash, command_digest.size_bytes)
             .map_err(|e| Status::invalid_argument(format!("Invalid command_digest: {}", e)))?;
 
-        let command = match self.fetch_command(&command_digest_info).await {
+        let command = match Self::fetch_command(&cas, &command_digest_info).await {
             Ok(Some(cmd)) => cmd,
             Ok(None) => {
                 warn!(
@@ -870,19 +960,44 @@ impl ExecutionService {
             .filter(|p| !p.properties.is_empty())
             .or(command.platform.as_ref());
         let mut properties = platform_properties(platform);
-        let critical = self.critical_actions.properties_for(metadata, &properties);
-        if !critical.is_empty() {
-            debug!("Critical action {}: adding {:?}", action_digest, critical);
-            properties.extend(critical);
+        if is_public {
+            if let Some((_, requested_pool)) = properties
+                .iter()
+                .find(|(name, value)| name == "Pool" && value != rbe_fleet::WorkerPool::PUBLIC)
+            {
+                return Err(Status::permission_denied(format!(
+                    "public tenants may only execute in pool {:?}, not {:?}",
+                    rbe_fleet::WorkerPool::PUBLIC,
+                    requested_pool
+                )));
+            }
+            properties.retain(|(name, _)| name != "Pool");
+        } else {
+            let critical = self.critical_actions.properties_for(metadata, &properties);
+            if !critical.is_empty() {
+                debug!("Critical action {}: adding {:?}", action_digest, critical);
+                properties.extend(critical);
+            }
         }
         let mut requirements =
             WorkerRequirements::from_platform_with(&properties, &self.extra_platform_properties)
                 .map_err(|e| Status::invalid_argument(format!("Unsupported platform: {e}")))?;
         requirements.tenant = tenant.clone();
+        if is_public {
+            requirements.pool = rbe_fleet::WorkerPool::public();
+        }
         let priority = QueuePriority::from_platform(&properties)
             .map_err(|e| Status::invalid_argument(format!("Unsupported platform: {e}")))?;
-        let network = NetworkPolicy::from_platform(&properties)
+        let mut network = NetworkPolicy::from_platform(&properties)
             .map_err(|e| Status::invalid_argument(format!("Unsupported platform: {e}")))?;
+        if is_public {
+            if network == NetworkPolicy::On {
+                return Err(Status::permission_denied(
+                    "Network=on is not permitted for public tenants",
+                ));
+            }
+            network = NetworkPolicy::Off;
+        }
         let limits = ResourceLimits::from_platform(&properties)
             .map_err(|e| Status::invalid_argument(format!("Unsupported platform: {e}")))?;
 
@@ -912,14 +1027,18 @@ impl ExecutionService {
             network,
             limits,
             worker_losses: 0,
+            oom_retries: 0,
             metadata: metadata.cloned(),
             execution_priority,
             tenant,
         })
     }
 
-    async fn fetch_action(&self, digest: &DigestInfo) -> CasResult<Option<Action>> {
-        let Some(bytes) = self.cas_backend.read(digest).await? else {
+    async fn fetch_action(
+        cas: &SharedCasBackend,
+        digest: &DigestInfo,
+    ) -> CasResult<Option<Action>> {
+        let Some(bytes) = cas.read(digest).await? else {
             return Ok(None);
         };
         Action::decode(bytes)
@@ -927,8 +1046,11 @@ impl ExecutionService {
             .map_err(|e| CasError::InvalidData(format!("Failed to decode Action: {}", e)))
     }
 
-    async fn fetch_command(&self, digest: &DigestInfo) -> CasResult<Option<Command>> {
-        let Some(bytes) = self.cas_backend.read(digest).await? else {
+    async fn fetch_command(
+        cas: &SharedCasBackend,
+        digest: &DigestInfo,
+    ) -> CasResult<Option<Command>> {
+        let Some(bytes) = cas.read(digest).await? else {
             return Ok(None);
         };
         Command::decode(bytes)
@@ -962,6 +1084,14 @@ impl Execution for ExecutionService {
     ) -> Result<Response<ReceiverStream<Result<Operation, Status>>>, Status> {
         let metadata = request_metadata(&request);
         let tenant = request_tenant(&request, &request.get_ref().instance_name)?;
+        let is_public = request
+            .extensions()
+            .get::<rbe_core::principal::Principal>()
+            .is_some_and(|p| p.issuer == rbe_core::principal::IssuerKind::GitHub)
+            || self
+                .public_tenant
+                .as_ref()
+                .is_some_and(|check| check(&tenant));
         let req = request.into_inner();
         let digest_info = action_digest_of(req.action_digest.clone())?;
         let key = tenant.scope(&digest_info);
@@ -971,14 +1101,33 @@ impl Execution for ExecutionService {
             digest_info, tenant
         );
         self.role.require_executions()?;
+        if self
+            .tenant_disabled
+            .as_ref()
+            .is_some_and(|disabled| disabled(&tenant))
+        {
+            return Err(Status::permission_denied(format!(
+                "tenant {tenant} is disabled by kill switch"
+            )));
+        }
 
         let (tx, rx) = tokio::sync::mpsc::channel(OPERATION_CHANNEL_DEPTH);
 
         if !req.skip_cache_lookup {
             if let Some(cached_result) = self.l1_cache.get(&key).await {
-                match self.verifier.missing_blobs(&cached_result.proto).await {
+                match self
+                    .verifier
+                    .missing_blobs_for(&tenant, &cached_result.proto)
+                    .await
+                {
                     Ok(0) => {
                         info!("Cache hit for action {}", digest_info);
+                        if let (Some(metrics), Some(saved)) = (
+                            &self.metrics,
+                            saved_execution_duration(&cached_result.proto),
+                        ) {
+                            metrics.record_action_cache_saved_execution(saved);
+                        }
                         if let (Some(log), Some(caller)) = (&self.action_cache_log, &metadata) {
                             record_cache_hit(log, caller).await;
                         }
@@ -1004,12 +1153,19 @@ impl Execution for ExecutionService {
             }
         }
 
+        if let Some(quota) = &self.cpu_quota {
+            if let Err(exceeded) = quota.check(&tenant) {
+                warn!("Execution::Execute refused: {exceeded}");
+                return Err(Status::resource_exhausted(exceeded.to_string()));
+            }
+        }
+
         let operation_id = OperationId::generate();
         let sm = self
             .state_manager
             .create_machine_for(operation_id, key, tenant.clone());
         let action = match self
-            .create_executable_action(req, metadata.as_ref(), operation_id, tenant)
+            .create_executable_action(req, metadata.as_ref(), operation_id, tenant, is_public)
             .await
         {
             Ok(action) => action,
@@ -1214,6 +1370,9 @@ mod tests {
                 name: "static:test".to_string(),
                 membership: Membership::Of(vec![Tenant::parse(tenant).unwrap()]),
                 sandboxes: false,
+                readonly: false,
+                issuer: rbe_core::principal::IssuerKind::Primary,
+                worker_pool: rbe_fleet::WorkerPool::default_pool(),
             });
             request
         };
@@ -1298,6 +1457,8 @@ mod tests {
             worker_id: String::new(),
             timestamps: PhaseTimestamps::default(),
             input_stats: None,
+            oom_kills: 0,
+            memory_peak_bytes: None,
         }
     }
 
@@ -1337,6 +1498,7 @@ mod tests {
                     None,
                     OperationId::generate(),
                     Tenant::shared(),
+                    false,
                 )
                 .await
                 .unwrap_err();
@@ -1371,6 +1533,7 @@ mod tests {
                 None,
                 OperationId::generate(),
                 Tenant::shared(),
+                false,
             )
             .await
             .unwrap();
@@ -1397,6 +1560,7 @@ mod tests {
                 None,
                 OperationId::generate(),
                 Tenant::shared(),
+                false,
             )
             .await
             .unwrap();
@@ -1414,6 +1578,7 @@ mod tests {
                 None,
                 OperationId::generate(),
                 Tenant::shared(),
+                false,
             )
             .await
             .unwrap();
@@ -1451,6 +1616,7 @@ mod tests {
                 None,
                 OperationId::generate(),
                 Tenant::shared(),
+                false,
             )
             .await
             .map(|action| action.requirements)
@@ -1495,6 +1661,7 @@ mod tests {
                 None,
                 OperationId::generate(),
                 Tenant::shared(),
+                false,
             )
             .await
             .unwrap();
@@ -1527,6 +1694,7 @@ mod tests {
                 Some(&metadata),
                 OperationId::generate(),
                 Tenant::shared(),
+                false,
             )
             .await
             .unwrap();
@@ -1565,7 +1733,13 @@ mod tests {
             };
             let action = f
                 .service
-                .create_executable_action(request, None, OperationId::generate(), Tenant::shared())
+                .create_executable_action(
+                    request,
+                    None,
+                    OperationId::generate(),
+                    Tenant::shared(),
+                    false,
+                )
                 .await
                 .unwrap();
             assert_eq!(action.execution_priority, kept, "{sent:?}");
@@ -1753,6 +1927,7 @@ mod tests {
                     None,
                     OperationId::generate(),
                     Tenant::shared(),
+                    false,
                 )
                 .await
                 .unwrap();
@@ -1864,12 +2039,121 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn execute_cache_hit_records_saved_execution_time_only_when_verified() {
+        use prost_types::Timestamp;
+        use rbe_proto::build::bazel::remote::execution::v2::OutputFile;
+        use rbe_storage::cache::action_cache::CacheActionResult;
+
+        let f = fixture().await;
+        let metrics = Arc::new(Metrics::new());
+        let service = f.service.with_metrics(metrics.clone());
+
+        let action = store_action(&f.cas, Command::default(), false).await;
+        let (output_info, output_digest) = digest_of(b"present");
+        f.cas
+            .write(&output_info, Bytes::from_static(b"present"))
+            .await
+            .unwrap();
+        let action_info = DigestInfo::new(&action.hash, action.size_bytes).unwrap();
+        f.action_cache.put(
+            action_info,
+            CacheActionResult::new(
+                action_info,
+                ActionResult {
+                    output_files: vec![OutputFile {
+                        path: "out.txt".to_string(),
+                        digest: Some(output_digest),
+                        ..Default::default()
+                    }],
+                    execution_metadata: Some(ExecutedActionMetadata {
+                        execution_start_timestamp: Some(Timestamp {
+                            seconds: 1_700_000_000,
+                            nanos: 0,
+                        }),
+                        execution_completed_timestamp: Some(Timestamp {
+                            seconds: 1_700_000_003,
+                            nanos: 0,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+
+        let mut stream = service
+            .execute(Request::new(execute_request(action)))
+            .await
+            .unwrap()
+            .into_inner();
+        let op = stream.next().await.unwrap().unwrap();
+        assert!(op.done);
+
+        let stale_action = store_action(
+            &f.cas,
+            Command {
+                arguments: vec!["stale".to_string()],
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let (_, missing_digest) = digest_of(b"missing");
+        let stale_info = DigestInfo::new(&stale_action.hash, stale_action.size_bytes).unwrap();
+        f.action_cache.put(
+            stale_info,
+            CacheActionResult::new(
+                stale_info,
+                ActionResult {
+                    output_files: vec![OutputFile {
+                        path: "out.txt".to_string(),
+                        digest: Some(missing_digest),
+                        ..Default::default()
+                    }],
+                    execution_metadata: Some(ExecutedActionMetadata {
+                        execution_start_timestamp: Some(Timestamp {
+                            seconds: 1_700_000_000,
+                            nanos: 0,
+                        }),
+                        execution_completed_timestamp: Some(Timestamp {
+                            seconds: 1_700_000_050,
+                            nanos: 0,
+                        }),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        );
+        let mut stale_stream = service
+            .execute(Request::new(execute_request(stale_action)))
+            .await
+            .unwrap()
+            .into_inner();
+        let stale_op = stale_stream.next().await.unwrap().unwrap();
+        assert!(!stale_op.done);
+
+        let exported = metrics.gather();
+        assert!(
+            exported.contains("rbe_action_cache_saved_execution_seconds_total 3"),
+            "{exported}"
+        );
+        assert!(
+            exported.contains("rbe_action_cache_saved_execution_hits_total 1"),
+            "{exported}"
+        );
+    }
+
+    #[tokio::test]
     async fn only_a_clean_success_is_written_to_the_action_cache() {
         let f = fixture().await;
+        let mut oom = worker_result(0, None);
+        oom.oom_kills = 1;
         let cases = [
             ("success", worker_result(0, None), true),
             ("nonzero", worker_result(1, None), false),
             ("error", worker_result(-1, Some("spawn failed")), false),
+            ("oom", oom, false),
         ];
         for (name, result, cached) in cases {
             let (digest, _) = digest_of(name.as_bytes());
@@ -1915,5 +2199,196 @@ mod tests {
             f.service.scheduler.dequeue().is_none(),
             "and queued only once"
         );
+    }
+
+    fn tenant_execute_request(tenant: &str, action: Digest) -> Request<ExecuteRequest> {
+        use rbe_core::principal::{IssuerKind, Principal, Role};
+        use rbe_core::tenant::Membership;
+
+        let mut req = execute_request(action);
+        req.instance_name = tenant.to_string();
+        let mut request = Request::new(req);
+        request.extensions_mut().insert(Principal {
+            role: Role::Client,
+            name: format!("github:{tenant}"),
+            membership: Membership::Of(vec![Tenant::parse(tenant).unwrap()]),
+            sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::GitHub,
+            worker_pool: rbe_fleet::WorkerPool::default_pool(),
+        });
+        request
+    }
+
+    #[tokio::test]
+    async fn execute_returns_resource_exhausted_when_tenant_cpu_quota_is_exceeded() {
+        use rbe_core::tenant::TenantCpuLimits;
+        use rbe_storage::cache::action_cache::CacheActionResult;
+
+        let f = fixture().await;
+        let (limits, invalid) = TenantCpuLimits::parse("gh-rules-vite=1");
+        assert!(invalid.is_empty());
+        let quota = Arc::new(TenantCpuQuota::new(limits));
+        let tenant = Tenant::parse("gh-rules-vite").unwrap();
+        quota.record(&tenant, Duration::from_secs(60), 1000);
+
+        let service = f.service.with_cpu_quota(quota);
+
+        let miss_digest = store_action(
+            &f.cas,
+            Command {
+                arguments: vec!["miss".to_string()],
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let err = service
+            .execute(tenant_execute_request("gh-rules-vite", miss_digest.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+
+        let mut shared_stream = service
+            .execute(Request::new(execute_request(miss_digest.clone())))
+            .await
+            .expect("shared namespace must not be affected by tenant CPU quota")
+            .into_inner();
+        assert!(!shared_stream.next().await.unwrap().unwrap().done);
+
+        let mut other_stream = service
+            .execute(tenant_execute_request("gh-other", miss_digest))
+            .await
+            .expect("another tenant must not be affected by gh-rules-vite quota")
+            .into_inner();
+        assert!(!other_stream.next().await.unwrap().unwrap().done);
+
+        let hit_digest = store_action(
+            &f.cas,
+            Command {
+                arguments: vec!["hit".to_string()],
+                ..Default::default()
+            },
+            false,
+        )
+        .await;
+        let hit_info = DigestInfo::new(&hit_digest.hash, hit_digest.size_bytes).unwrap();
+        let scoped = tenant.scope(&hit_info);
+        f.action_cache.put(
+            scoped,
+            CacheActionResult::new(scoped, ActionResult::default()),
+        );
+        let mut hit_stream = service
+            .execute(tenant_execute_request("gh-rules-vite", hit_digest))
+            .await
+            .expect("action cache hits must still be served after CPU quota is exhausted")
+            .into_inner();
+        let op = hit_stream.next().await.unwrap().unwrap();
+        assert!(op.done);
+    }
+
+    #[tokio::test]
+    async fn execute_returns_permission_denied_when_tenant_is_disabled() {
+        let f = fixture().await;
+        let disabled = Tenant::parse("gh-rules-vite").unwrap();
+        let service = f
+            .service
+            .with_tenant_disabled(Arc::new(move |tenant| tenant == &disabled));
+
+        let digest = store_action(&f.cas, Command::default(), false).await;
+        let err = service
+            .execute(tenant_execute_request("gh-rules-vite", digest.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let mut other_stream = service
+            .execute(tenant_execute_request("gh-other", digest))
+            .await
+            .expect("enabled tenant must still execute")
+            .into_inner();
+        assert!(!other_stream.next().await.unwrap().unwrap().done);
+    }
+
+    #[tokio::test]
+    async fn public_tenants_are_forced_onto_public_pool_and_cannot_enable_network_or_override_pool()
+    {
+        let f = fixture().await;
+        let scheduler = f.service.scheduler.clone();
+        let service = f.service;
+        let cas = f.cas;
+
+        let default_cmd = Command {
+            arguments: vec!["/bin/true".to_string()],
+            ..Default::default()
+        };
+        let default_digest = store_action(&cas, default_cmd, false).await;
+        let mut stream = service
+            .execute(tenant_execute_request("gh-rules-vite", default_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!stream.next().await.unwrap().unwrap().done);
+        let (queued, _) = scheduler.dequeue().unwrap();
+        assert_eq!(queued.requirements.pool, rbe_fleet::WorkerPool::public());
+        assert_eq!(queued.network, NetworkPolicy::Off);
+        assert!(queued.requirements.labels.is_empty());
+
+        let pub_pool_digest = store_action_on(
+            &cas,
+            Command {
+                arguments: vec!["/bin/true".to_string(), "explicit-public".to_string()],
+                ..Default::default()
+            },
+            false,
+            Some(platform(&[("Pool", "public"), ("OSFamily", "linux")])),
+        )
+        .await;
+        let mut stream = service
+            .execute(tenant_execute_request("gh-rules-vite", pub_pool_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!stream.next().await.unwrap().unwrap().done);
+        let (queued, _) = scheduler.dequeue().unwrap();
+        assert_eq!(queued.requirements.pool, rbe_fleet::WorkerPool::public());
+        assert_eq!(queued.requirements.labels, vec!["os=linux"]);
+        assert_eq!(queued.network, NetworkPolicy::Off);
+
+        let bad_pool_digest = store_action_on(
+            &cas,
+            Command {
+                arguments: vec!["/bin/true".to_string(), "bad-pool".to_string()],
+                ..Default::default()
+            },
+            false,
+            Some(platform(&[("Pool", "fast")])),
+        )
+        .await;
+        let mut stream = service
+            .execute(tenant_execute_request("gh-rules-vite", bad_pool_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
+
+        let net_on_digest = store_action_on(
+            &cas,
+            Command {
+                arguments: vec!["/bin/true".to_string(), "net-on".to_string()],
+                ..Default::default()
+            },
+            false,
+            Some(platform(&[("Network", "on")])),
+        )
+        .await;
+        let mut stream = service
+            .execute(tenant_execute_request("gh-rules-vite", net_on_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        let err = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::PermissionDenied);
     }
 }

@@ -2,6 +2,7 @@
 
 pub mod env;
 pub mod exec_path;
+pub mod github_oidc;
 pub mod grpc_credentials;
 pub mod hit_tier;
 pub mod oidc;

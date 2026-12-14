@@ -18,6 +18,7 @@ rust_library(
         "@rbe_crates//:bytes",
         "@rbe_crates//:dashmap",
         "@rbe_crates//:fastrand",
+        "@rbe_crates//:moka",
         "@rbe_crates//:parking_lot",
         "@rbe_crates//:tokio",
         "@rbe_crates//:tracing",

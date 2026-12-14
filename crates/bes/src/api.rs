@@ -13,6 +13,7 @@
 //! externals cache) is `403` to tenant members, and open to operators and
 //! to everyone without tenancy.
 
+use std::collections::BTreeMap;
 use std::fmt::Display;
 use std::sync::Arc;
 
@@ -24,30 +25,47 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::config::{is_invocation_id, BesConfig};
+use crate::graph_store::GraphStore;
 use crate::lease::{fits, LeaseRequest, WarmLeases};
 use crate::models::{BuildListItem, BuildStatus, HealthResponse, TargetExecutionStatus};
 use crate::profile::ProfileLookup;
 use crate::storage::{BesStorage, DEFAULT_PAGE_SIZE};
 use crate::warm::{warm_profiles, WarmQuery};
 use rbe_core::principal::Principal;
-use rbe_core::tenant::Membership;
+use rbe_core::tenant::{Membership, Tenant};
 use rbe_core::types::DigestInfo;
+use rbe_core::warm_protocol::warm_image_label;
 use rbe_fleet::WorkerRegistry;
+use rbe_metrics::Metrics;
 use rbe_proxy::PullThroughCache;
-use rbe_sandbox::sandbox::{Reach, SandboxError, SandboxRequest, Sandboxes};
+use rbe_report::prometheus::{node_groups_at, savings_at, NodeGroupsError, PrometheusClient};
+use rbe_report::{
+    apply_node_hourly_rates, apply_node_ondemand_hourly_rates, Report, ReportRequest, WindowInput,
+    WorkRecord, WorkUnit,
+};
+use rbe_sandbox::sandbox::{LogFollow, Reach, SandboxError, SandboxRequest, Sandboxes};
 use rbe_storage::cas::backends::ObjectStoreBackend;
-use rbe_storage::cas::{CasBackend, SharedCasBackend};
+use rbe_storage::cas::{CasBackend, CasStore, SharedCasBackend};
 
 /// Shared state of the BES API handlers.
 #[derive(Clone)]
 pub struct BesApiState {
     pub storage: BesStorage,
     pub config: BesConfig,
-    /// Serves the stdout/stderr blobs Bazel uploaded for failed actions.
-    pub cas: Option<SharedCasBackend>,
+    /// Supplies current price gauges when a report has no explicit rate.
+    pub metrics: Option<Arc<Metrics>>,
+    /// Reads historical node-group usage when the caller supplies none.
+    pub prometheus: Option<PrometheusClient>,
+    /// Configured hourly rates per node group (`FERRIS_NODE_HOURLY_RATES`).
+    pub node_hourly_rates: BTreeMap<String, f64>,
+    /// Configured reference on-demand hourly rates per node group
+    /// (`FERRIS_NODE_ONDEMAND_HOURLY_RATES`).
+    pub node_ondemand_hourly_rates: BTreeMap<String, f64>,
+    /// Serves CAS blobs (profiles, stdout/stderr) resolved by tenant namespace.
+    pub cas: Option<Arc<CasStore>>,
     /// Backs GET /api/workers with a REST snapshot of the registry.
     pub workers: Option<Arc<WorkerRegistry>>,
     /// Backs GET /api/proxy/externals with the pull-through cache listing.
@@ -61,6 +79,8 @@ pub struct BesApiState {
     pub leases: Arc<WarmLeases>,
     /// Backs /api/sandboxes.
     pub sandboxes: Option<Arc<Sandboxes>>,
+    /// Backs /api/graphs/*.
+    pub graph_store: Option<Arc<GraphStore>>,
 }
 
 /// BES REST API server.
@@ -76,6 +96,10 @@ impl BesApi {
             state: Arc::new(BesApiState {
                 storage,
                 config,
+                metrics: None,
+                prometheus: None,
+                node_hourly_rates: BTreeMap::new(),
+                node_ondemand_hourly_rates: BTreeMap::new(),
                 cas: None,
                 workers: None,
                 proxy: None,
@@ -83,8 +107,38 @@ impl BesApi {
                 blob_uploads: Arc::new(tokio::sync::Semaphore::new(PARALLEL_BLOB_UPLOADS)),
                 leases: Arc::default(),
                 sandboxes: None,
+                graph_store: None,
             }),
         }
+    }
+
+    /// Supplies the current spot and on-demand price gauges to reports.
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        let state = Arc::make_mut(&mut self.state);
+        state.metrics = Some(metrics);
+        self
+    }
+
+    /// Uses `prometheus` for historical node-group usage in reports.
+    pub fn with_prometheus(mut self, client: Option<PrometheusClient>) -> Self {
+        let state = Arc::make_mut(&mut self.state);
+        state.prometheus = client;
+        self
+    }
+
+    /// Applies `rates` to node groups in reports without an explicit rate or cost.
+    pub fn with_node_hourly_rates(mut self, rates: BTreeMap<String, f64>) -> Self {
+        let state = Arc::make_mut(&mut self.state);
+        state.node_hourly_rates = rates;
+        self
+    }
+
+    /// Applies reference on-demand `rates` to node groups in reports without an
+    /// explicit `ondemand_hourly_rate`.
+    pub fn with_node_ondemand_hourly_rates(mut self, rates: BTreeMap<String, f64>) -> Self {
+        let state = Arc::make_mut(&mut self.state);
+        state.node_ondemand_hourly_rates = rates;
+        self
     }
 
     /// Shares the leases with the leader's producer jobs.
@@ -94,8 +148,15 @@ impl BesApi {
         self
     }
 
-    /// Enables `GET /api/blobs/{hash}/{size}`.
-    pub fn with_cas(mut self, cas: SharedCasBackend) -> Self {
+    /// Enables `GET /api/blobs/{hash}/{size}` and build profiles over a single
+    /// shared CAS backend.
+    pub fn with_cas(self, cas: SharedCasBackend) -> Self {
+        self.with_cas_store(Arc::new(CasStore::shared_only(cas)))
+    }
+
+    /// Enables `GET /api/blobs/{hash}/{size}` and build profiles over a
+    /// tenant-partitioned [`CasStore`].
+    pub fn with_cas_store(mut self, cas: Arc<CasStore>) -> Self {
         let state = Arc::make_mut(&mut self.state);
         state.cas = Some(cas);
         self
@@ -122,6 +183,13 @@ impl BesApi {
         self
     }
 
+    /// Enables `/api/graphs/*`.
+    pub fn with_graph_store(mut self, graph_store: Arc<GraphStore>) -> Self {
+        let state = Arc::make_mut(&mut self.state);
+        state.graph_store = Some(graph_store);
+        self
+    }
+
     /// Enables `GET /api/proxy/externals`.
     pub fn with_proxy(mut self, proxy: Arc<PullThroughCache>) -> Self {
         let state = Arc::make_mut(&mut self.state);
@@ -129,12 +197,19 @@ impl BesApi {
         self
     }
 
-    /// The router serving every `/api/` endpoint.
+    /// The router serving every `/api/` endpoint, streaming routes included.
     pub fn router(&self) -> Router {
+        self.unary_router().merge(self.streaming_router())
+    }
+
+    /// The router serving bounded `/api/` endpoints that belong under the
+    /// server's HTTP timeout layer.
+    pub fn unary_router(&self) -> Router {
         let state = self.state.clone();
         Router::new()
             .route("/api/health", get(health_handler))
             .route("/api/stats", get(stats_handler))
+            .route("/api/report", post(report_handler))
             .route("/api/workers", get(list_workers_handler))
             .route("/api/builds", get(list_builds_handler))
             .route("/api/builds/{id}", get(get_build_handler))
@@ -146,6 +221,10 @@ impl BesApi {
             .route("/api/builds/{id}/log", get(get_log_handler))
             .route("/api/builds/{id}/inputs", get(get_build_inputs_handler))
             .route("/api/builds/{id}/profile", get(get_profile_handler))
+            .route(
+                "/api/builds/{id}/blobs/{hash}/{size}",
+                get(get_build_blob_handler),
+            )
             .route("/api/blobs/{hash}/{size}", get(get_blob_handler))
             .route("/api/cas/urls", post(blob_urls_handler))
             .route("/api/cas/blobs/{hash}/{size}", put(put_blob_handler))
@@ -167,8 +246,16 @@ impl BesApi {
                 "/api/sandboxes/{id}",
                 get(get_sandbox_handler).delete(delete_sandbox_handler),
             )
+            .with_state(state.clone())
+            .merge(crate::graph_api::router(state))
+    }
+
+    /// Long-lived streaming `/api/` routes mounted outside the unary HTTP
+    /// timeout layer while keeping authentication and panic protection.
+    pub fn streaming_router(&self) -> Router {
+        Router::new()
             .route("/api/sandboxes/{id}/log", get(sandbox_log_handler))
-            .with_state(state)
+            .with_state(self.state.clone())
     }
 }
 
@@ -218,6 +305,155 @@ async fn stats_handler(
         state.storage.stats_where(|b| caller.sees(&b.tenant)).await,
         || "Failed to compute stats".to_string(),
     )
+}
+
+fn report_record(build: BuildListItem) -> WorkRecord {
+    let status = match build.status {
+        BuildStatus::InProgress => "in_progress",
+        BuildStatus::Success => "success",
+        BuildStatus::Failure => "failure",
+        BuildStatus::Interrupted => "interrupted",
+    };
+    let warm_image = build
+        .metadata
+        .get(rbe_core::warm_protocol::WARM_IMAGE_METADATA)
+        .map(|image| {
+            if image.trim().is_empty() {
+                "cold".to_string()
+            } else {
+                "warm".to_string()
+            }
+        });
+    let job_name = build
+        .metadata
+        .get(crate::warm::JOB_NAME_KEY)
+        .map(|job| job.trim())
+        .filter(|job| !job.is_empty())
+        .map(str::to_string);
+    WorkRecord {
+        id: build.invocation_id,
+        started_at: build.start_time.unwrap_or_default(),
+        duration_ms: build.duration_ms,
+        status: status.to_string(),
+        tenant: (!build.tenant.is_empty()).then_some(build.tenant),
+        command: (!build.command.is_empty()).then_some(build.command),
+        job_name,
+        warm_image,
+    }
+}
+
+fn report_work_scope(caller: &Membership) -> String {
+    match caller {
+        Membership::Unscoped => "all_visible_tenants".to_string(),
+        Membership::Operator => "platform_all_tenants".to_string(),
+        Membership::Of(tenants) => format!(
+            "tenants:{}",
+            tenants
+                .iter()
+                .map(|tenant| tenant.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
+async fn report_handler(
+    State(state): State<Arc<BesApiState>>,
+    Caller(caller): Caller,
+    Json(request): Json<ReportRequest>,
+) -> Response {
+    let ReportRequest {
+        start,
+        end,
+        node_groups,
+        baseline,
+    } = request;
+    let builds = match state.storage.list_builds().await {
+        Ok(builds) => builds,
+        Err(error) => {
+            error!("Failed to read builds for report: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let records = builds
+        .into_iter()
+        .filter(|build| caller.sees(&build.tenant))
+        .map(report_record)
+        .collect();
+    let mut node_groups = node_groups;
+    let mut node_scope = "caller_provided_node_groups_not_tenant_allocated".to_string();
+    let mut allow_unpriced_node_groups = false;
+    if node_groups.is_empty() {
+        if let Some(client) = &state.prometheus {
+            if caller.sees_platform() {
+                match node_groups_at(client, &start, &end).await {
+                    Ok(groups) => {
+                        node_groups = groups;
+                        node_scope = "prometheus_node_groups_not_tenant_allocated".to_string();
+                        allow_unpriced_node_groups = true;
+                    }
+                    Err(NodeGroupsError::InvalidWindow(error)) => {
+                        return (StatusCode::BAD_REQUEST, error).into_response();
+                    }
+                    Err(NodeGroupsError::Upstream(error)) => {
+                        error!("Failed to query Prometheus for report: {error}");
+                        return (StatusCode::BAD_GATEWAY, error).into_response();
+                    }
+                }
+            } else {
+                node_scope = "fleet_prometheus_requires_operator".to_string();
+            }
+        }
+    }
+    let mut platform_savings = None;
+    if caller.sees_platform() {
+        apply_node_hourly_rates(&mut node_groups, &state.node_hourly_rates);
+        apply_node_ondemand_hourly_rates(&mut node_groups, &state.node_ondemand_hourly_rates);
+        if let Some(client) = &state.prometheus {
+            match savings_at(client, &start, &end).await {
+                Ok(savings) => platform_savings = Some(savings),
+                Err(NodeGroupsError::InvalidWindow(error)) => {
+                    return (StatusCode::BAD_REQUEST, error).into_response();
+                }
+                Err(NodeGroupsError::Upstream(error)) => {
+                    warn!("Failed to query Prometheus for report savings: {error}");
+                }
+            }
+        }
+    }
+    let actual = WindowInput {
+        unit: WorkUnit::BazelInvocation,
+        source: "bes".to_string(),
+        start,
+        end,
+        records,
+        node_groups,
+        work_scope: report_work_scope(&caller),
+        node_scope,
+        coverage_start: None,
+        coverage_end: None,
+        strict_timestamps: false,
+        allow_unpriced_node_groups,
+        platform_savings,
+        include_savings: true,
+    };
+    let needs_gauges = actual
+        .node_groups
+        .iter()
+        .any(|group| group.cost_dollars.is_none() && group.hourly_rate.is_none());
+    let metrics = if needs_gauges {
+        state
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.gather())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    match Report::new(actual, baseline, &metrics) {
+        Ok(report) => Json(report).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
 }
 
 async fn list_workers_handler(
@@ -282,6 +518,10 @@ async fn list_proxy_externals_handler(
 /// Query of `GET /api/builds`.
 #[derive(Debug, Default, Deserialize)]
 struct BuildsQuery {
+    /// Exact match against the build's tenant name.
+    tenant: Option<String>,
+    /// Exact match against the COMMIT_SHA build metadata.
+    commit: Option<String>,
     /// Exact match against the BRANCH_NAME build metadata.
     branch: Option<String>,
     /// Exact match against the PR_NUMBER build metadata.
@@ -294,14 +534,20 @@ struct BuildsQuery {
     status: Option<BuildStatus>,
 }
 
-/// Whether `build` carries the requested branch and pull request in its
-/// build metadata. An absent filter matches every build.
-fn matches_build_filters(build: &BuildListItem, branch: Option<&str>, pr: Option<&str>) -> bool {
+/// Whether `build` matches the requested tenant, commit, branch, and pull
+/// request filters. An absent filter matches every build.
+fn matches_build_filters(build: &BuildListItem, query: &BuildsQuery) -> bool {
     let metadata_matches = |key: &str, want: Option<&str>| match want {
         None => true,
         Some(want) => build.metadata.get(key).map(|v| v == want).unwrap_or(false),
     };
-    metadata_matches("BRANCH_NAME", branch) && metadata_matches("PR_NUMBER", pr)
+    query
+        .tenant
+        .as_deref()
+        .is_none_or(|want| build.tenant == want)
+        && metadata_matches("COMMIT_SHA", query.commit.as_deref())
+        && metadata_matches("BRANCH_NAME", query.branch.as_deref())
+        && metadata_matches("PR_NUMBER", query.pr.as_deref())
 }
 
 async fn list_builds_handler(
@@ -311,14 +557,11 @@ async fn list_builds_handler(
 ) -> impl IntoResponse {
     let page = state
         .storage
-        .list_builds_page(
+        .list_builds_page_for_status(
             query.limit.unwrap_or(DEFAULT_PAGE_SIZE),
             query.cursor.as_deref(),
-            |b| {
-                caller.sees(&b.tenant)
-                    && query.status.is_none_or(|status| b.status == status)
-                    && matches_build_filters(b, query.branch.as_deref(), query.pr.as_deref())
-            },
+            query.status,
+            |b| caller.sees(&b.tenant) && matches_build_filters(b, &query),
         )
         .await;
     json_or_500(page, || "Failed to list builds".to_string())
@@ -406,10 +649,25 @@ impl FromRequestParts<Arc<BesApiState>> for SandboxCaller {
 fn sandbox_error_response(error: SandboxError) -> Response {
     match error {
         SandboxError::Invalid(why) => (StatusCode::BAD_REQUEST, why).into_response(),
+        SandboxError::Forbidden(why) => (StatusCode::FORBIDDEN, why).into_response(),
         SandboxError::NotFound => StatusCode::NOT_FOUND.into_response(),
-        SandboxError::Full(max) => (
+        SandboxError::NotStarted(state) => (
+            StatusCode::CONFLICT,
+            [(header::RETRY_AFTER, "2")],
+            Json(serde_json::json!({
+                "error": "container has not started yet",
+                "state": state,
+            })),
+        )
+            .into_response(),
+        SandboxError::Full(exceeded) => (
             StatusCode::TOO_MANY_REQUESTS,
-            format!("{max} sandboxes are running already"),
+            [(header::RETRY_AFTER, "5")],
+            Json(serde_json::json!({
+                "error": exceeded.message,
+                "scope": exceeded.scope,
+                "limit": exceeded.limit,
+            })),
         )
             .into_response(),
         SandboxError::Kubernetes(e) => {
@@ -424,6 +682,18 @@ fn sandbox_error_response(error: SandboxError) -> Response {
 struct SandboxListQuery {
     #[serde(default)]
     run_id: Option<String>,
+    #[serde(default)]
+    pool: Option<String>,
+}
+
+fn valid_label_query(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && value.ends_with(|c: char| c.is_ascii_alphanumeric())
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
 async fn list_sandboxes_handler(
@@ -432,28 +702,62 @@ async fn list_sandboxes_handler(
 ) -> Response {
     let run = match query.run_id.as_deref() {
         None => None,
-        Some(run)
-            if !run.is_empty()
-                && run
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) =>
-        {
-            Some(run)
-        }
+        Some(run) if valid_label_query(run) => Some(run),
         Some(_) => return (StatusCode::BAD_REQUEST, "invalid run_id").into_response(),
     };
-    match caller.0.list(run, caller.reach()).await {
+    let pool = match query.pool.as_deref() {
+        None => None,
+        Some(pool) if valid_label_query(pool) => Some(pool),
+        Some(_) => return (StatusCode::BAD_REQUEST, "invalid pool").into_response(),
+    };
+    match caller.0.list(run, pool, caller.reach()).await {
         Ok(list) => Json(list).into_response(),
         Err(e) => sandbox_error_response(e),
     }
 }
 
+/// Best-effort lookup of the warm-image node label for `request`, restricted
+/// to warm profiles `caller` may see.
+async fn resolve_warm_image_label(
+    state: &BesApiState,
+    caller: &Membership,
+    request: &SandboxRequest,
+) -> Option<String> {
+    if request.invalid().is_some() {
+        return None;
+    }
+    let profiles = match state.leases.profiles(&state.storage).await {
+        Ok(profiles) => profiles,
+        Err(e) => {
+            warn!("sandboxes: failed to resolve warm profiles for affinity: {e:#}");
+            return None;
+        }
+    };
+    let served = state
+        .leases
+        .image_for(&profiles, &request.job, Some(&request.repo), |tenant| {
+            caller.sees(tenant)
+        })
+        .or_else(|| {
+            state
+                .leases
+                .any_image_for(&profiles, &request.repo, |tenant| caller.sees(tenant))
+        });
+    served.map(|image| warm_image_label(&image.published.image))
+}
+
 /// Starts a sandbox ([`rbe_sandbox::sandbox`]); `201` with its state.
 async fn create_sandbox_handler(
-    SandboxCaller(sandboxes, owner, _): SandboxCaller,
+    State(state): State<Arc<BesApiState>>,
+    Caller(caller): Caller,
+    SandboxCaller(sandboxes, owner, is_operator): SandboxCaller,
     Json(request): Json<SandboxRequest>,
 ) -> Response {
-    match sandboxes.create(&request, &owner).await {
+    let warm_label = resolve_warm_image_label(&state, &caller, &request).await;
+    match sandboxes
+        .create(&request, &owner, is_operator, warm_label.as_deref())
+        .await
+    {
         Ok(sandbox) => (StatusCode::CREATED, Json(sandbox)).into_response(),
         Err(e) => sandbox_error_response(e),
     }
@@ -466,15 +770,85 @@ async fn get_sandbox_handler(caller: SandboxCaller, Path(id): Path<String>) -> R
     }
 }
 
-/// The output of a sandbox's container as plain text, while its pod exists.
-async fn sandbox_log_handler(caller: SandboxCaller, Path(id): Path<String>) -> Response {
-    match caller.0.log(&id, caller.reach()).await {
-        Ok(log) => (
-            [(
-                axum::http::header::CONTENT_TYPE,
-                "text/plain; charset=utf-8",
-            )],
-            log,
+/// Query of `GET /api/sandboxes/{id}/log`.
+#[derive(Debug, Default, Deserialize)]
+struct SandboxLogQuery {
+    #[serde(default)]
+    follow: bool,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    since_time: Option<String>,
+    #[serde(default)]
+    timestamps: bool,
+}
+
+/// The output of a sandbox's container as plain text: a snapshot/incremental
+/// slice (`follow=false`, default) or a live chunked stream (`follow=true`).
+async fn sandbox_log_handler(
+    caller: SandboxCaller,
+    Path(id): Path<String>,
+    Query(query): Query<SandboxLogQuery>,
+) -> Response {
+    if query.follow && query.offset.is_some() {
+        return (
+            StatusCode::BAD_REQUEST,
+            "offset cannot be combined with follow=true",
+        )
+            .into_response();
+    }
+    if !query.follow && query.since_time.is_some() {
+        return (StatusCode::BAD_REQUEST, "since_time requires follow=true").into_response();
+    }
+    if query.follow {
+        let options = LogFollow {
+            since_time: query.since_time,
+            timestamps: query.timestamps,
+        };
+        return match caller.0.follow_log(&id, &options, caller.reach()).await {
+            Ok(stream) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
+                axum::body::Body::from_stream(stream),
+            )
+                .into_response(),
+            Err(e) => sandbox_error_response(e),
+        };
+    }
+    match caller
+        .0
+        .log_chunk(
+            &id,
+            query.offset.unwrap_or(0),
+            query.timestamps,
+            caller.reach(),
+        )
+        .await
+    {
+        Ok(chunk) => (
+            StatusCode::OK,
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8".to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-log-offset"),
+                    chunk.next_offset.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-log-truncated"),
+                    if chunk.truncated { "true" } else { "false" }.to_string(),
+                ),
+                (
+                    header::HeaderName::from_static("x-sandbox-state"),
+                    chunk.state.as_str().to_string(),
+                ),
+            ],
+            chunk.content,
         )
             .into_response(),
         Err(e) => sandbox_error_response(e),
@@ -596,10 +970,22 @@ async fn get_profile_handler(
     State(state): State<Arc<BesApiState>>,
     InvocationPath(id): InvocationPath,
 ) -> impl IntoResponse {
-    let Some(cas) = &state.cas else {
+    let Some(cas_store) = &state.cas else {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     };
-    match crate::profile::load(&state.storage, cas, &id).await {
+    let tenant = state
+        .storage
+        .tenant_of(&id)
+        .and_then(|tenant| Tenant::parse(&tenant))
+        .unwrap_or_else(Tenant::shared);
+    let cas = match cas_store.for_tenant(&tenant).await {
+        Ok(cas) => cas,
+        Err(e) => {
+            error!("Failed to open CAS namespace for {}: {}", tenant, e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    match crate::profile::load(&state.storage, &cas, &id).await {
         Ok(ProfileLookup::Found(profile)) => Json(profile).into_response(),
         Ok(ProfileLookup::NotAnnounced) => StatusCode::NOT_FOUND.into_response(),
         Ok(ProfileLookup::Evicted) => StatusCode::GONE.into_response(),
@@ -654,16 +1040,92 @@ async fn get_log_handler(
     }
 }
 
-/// A CAS blob as text; used for the stdout and stderr of failed actions.
-async fn get_blob_handler(
+/// A CAS blob referenced by build `{id}` as text; verifies that `{id}` is
+/// visible to `caller`, that `{hash}/{size}` is referenced by an event of
+/// `{id}`, and reads from `{id}`'s tenant CAS namespace.
+async fn get_build_blob_handler(
     State(state): State<Arc<BesApiState>>,
-    Path((hash, size)): Path<(String, i64)>,
+    Caller(caller): Caller,
+    Path((id, hash, size)): Path<(String, String, i64)>,
 ) -> impl IntoResponse {
-    let Some(cas) = &state.cas else {
+    if !is_invocation_id(&id) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(tenant_name) = state.storage.tenant_of(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !caller.sees(&tenant_name) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(cas_store) = &state.cas else {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     };
     let Ok(digest) = DigestInfo::new(&hash, size) else {
         return StatusCode::BAD_REQUEST.into_response();
+    };
+    match state
+        .storage
+        .build_references_blob(&id, &digest.hash_to_string(), digest.size)
+        .await
+    {
+        Ok(true) => {}
+        Ok(false) => return StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            error!("Failed to check blob reference for {}: {}", id, e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    }
+    let tenant = Tenant::parse(&tenant_name).unwrap_or_else(Tenant::shared);
+    let cas = match cas_store.for_tenant(&tenant).await {
+        Ok(cas) => cas,
+        Err(e) => {
+            error!("Failed to open CAS namespace for {}: {}", tenant, e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    match cas.read_stream(&digest, 0, None).await {
+        Ok(Some(stream)) => (
+            [
+                (
+                    header::CONTENT_TYPE,
+                    "text/plain; charset=utf-8".to_string(),
+                ),
+                (header::CONTENT_LENGTH, digest.size.to_string()),
+            ],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(e) => {
+            error!("Failed to read blob {}/{} for {}: {}", hash, size, id, e);
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// A CAS blob as text; used for the stdout and stderr of failed actions.
+async fn get_blob_handler(
+    State(state): State<Arc<BesApiState>>,
+    Caller(caller): Caller,
+    Path((hash, size)): Path<(String, i64)>,
+) -> impl IntoResponse {
+    let Some(cas_store) = &state.cas else {
+        return StatusCode::NOT_IMPLEMENTED.into_response();
+    };
+    let Ok(digest) = DigestInfo::new(&hash, size) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let tenant = match &caller {
+        Membership::Of(tenants) if tenants.len() == 1 => tenants[0].clone(),
+        Membership::Of(_) => return StatusCode::FORBIDDEN.into_response(),
+        Membership::Unscoped | Membership::Operator => Tenant::shared(),
+    };
+    let cas = match cas_store.for_tenant(&tenant).await {
+        Ok(cas) => cas,
+        Err(e) => {
+            error!("Failed to open CAS namespace for {}: {}", tenant, e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
     };
     match cas.read_stream(&digest, 0, None).await {
         Ok(Some(stream)) => (
@@ -723,14 +1185,18 @@ struct BlobUrls {
     urls: Vec<BlobUrl>,
 }
 
-/// URLs that read CAS blobs straight from S3, so a client downloading
-/// gigabytes, such as a warm image, does not pull them through this server.
-/// The CAS is shared by content ([`rbe_core::tenant`]): any caller may
-/// read a blob whose digest it knows, here as over ByteStream.
+/// URLs that read shared-namespace CAS blobs straight from S3, so a platform
+/// client downloading gigabytes, such as a warm image, does not pull them
+/// through this server. Restricted to platform callers (`sees_platform`):
+/// tenant-scoped credentials receive `403`.
 async fn blob_urls_handler(
     State(state): State<Arc<BesApiState>>,
+    Caller(caller): Caller,
     Json(request): Json<BlobUrlsRequest>,
 ) -> impl IntoResponse {
+    if !caller.sees_platform() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(store) = &state.blob_store else {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     };
@@ -781,19 +1247,23 @@ async fn blob_urls_handler(
     .into_response()
 }
 
-/// Stores a blob straight in the CAS tier on S3, without this server's
-/// disk, once its bytes match its digest: the chunks of the warm images a
-/// producer pushes, which jobs read from S3 and builds never ask this server
-/// for, and which only took the disk's room from the blobs builds do read.
-/// S3 then holds the blob whatever the disk held before, so a producer that
-/// found a chunk missing there can put it back. Answers `204` when stored,
-/// `400` when the bytes do not match the digest or exceed
-/// [`MAX_BLOB_UPLOAD_BYTES`], `501` without an S3 tier.
+/// Stores a blob straight in the shared-namespace CAS tier on S3, without this
+/// server's disk, once its bytes match its digest: the chunks of the warm
+/// images a producer pushes, which jobs read from S3 and builds never ask this
+/// server for, and which only took the disk's room from the blobs builds do
+/// read. Restricted to platform callers (`sees_platform`): tenant-scoped
+/// credentials receive `403`. Answers `204` when stored, `400` when the bytes
+/// do not match the digest or exceed [`MAX_BLOB_UPLOAD_BYTES`], `501` without
+/// an S3 tier.
 async fn put_blob_handler(
     State(state): State<Arc<BesApiState>>,
+    Caller(caller): Caller,
     Path((hash, size)): Path<(String, i64)>,
     body: axum::body::Body,
 ) -> impl IntoResponse {
+    if !caller.sees_platform() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let Some(store) = &state.blob_store else {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     };
@@ -1074,6 +1544,8 @@ mod tests {
             last_heartbeat: Instant::now(),
             assignment_tx,
             tenant: None,
+            pool: rbe_fleet::WorkerPool::default_pool(),
+            memory_bytes: None,
         });
         registry
     }
@@ -1463,6 +1935,11 @@ mod tests {
                 .unwrap();
             let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(page["total"], expected, "{status}");
+            assert_eq!(page["status_counts"]["all"], 1, "{status}");
+            assert_eq!(page["status_counts"]["in_progress"], 1, "{status}");
+            assert_eq!(page["status_counts"]["success"], 0, "{status}");
+            assert_eq!(page["status_counts"]["failure"], 0, "{status}");
+            assert_eq!(page["status_counts"]["interrupted"], 0, "{status}");
         }
     }
 
@@ -1516,6 +1993,9 @@ mod tests {
                                 name: "static:test".to_string(),
                                 membership,
                                 sandboxes: false,
+                                readonly: false,
+                                issuer: rbe_core::principal::IssuerKind::Primary,
+                                worker_pool: rbe_core::principal::WorkerPool::default_pool(),
                             })
                             .body(Body::empty())
                             .unwrap(),
@@ -1805,28 +2285,61 @@ mod tests {
         let build = build_with_metadata(&[
             ("BRANCH_NAME", "xangcastle/ci-webpack-strategy"),
             ("PR_NUMBER", "1705"),
+            ("COMMIT_SHA", "abc123"),
         ]);
 
         assert!(matches_build_filters(
             &build,
-            Some("xangcastle/ci-webpack-strategy"),
-            Some("1705")
+            &BuildsQuery {
+                branch: Some("xangcastle/ci-webpack-strategy".into()),
+                pr: Some("1705".into()),
+                commit: Some("abc123".into()),
+                ..Default::default()
+            }
         ));
-        assert!(!matches_build_filters(&build, Some("main"), None));
         assert!(!matches_build_filters(
             &build,
-            Some("xangcastle/ci-webpack-strategy"),
-            Some("1")
+            &BuildsQuery {
+                branch: Some("main".into()),
+                ..Default::default()
+            }
         ));
-        assert!(matches_build_filters(&build, None, None));
+        assert!(!matches_build_filters(
+            &build,
+            &BuildsQuery {
+                branch: Some("xangcastle/ci-webpack-strategy".into()),
+                pr: Some("1".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches_build_filters(&build, &BuildsQuery::default()));
     }
 
     #[test]
     fn build_filters_reject_summaries_without_metadata() {
         let build = build_with_metadata(&[]);
-        assert!(!matches_build_filters(&build, Some("main"), None));
-        assert!(!matches_build_filters(&build, None, Some("1705")));
-        assert!(matches_build_filters(&build, None, None));
+        assert!(!matches_build_filters(
+            &build,
+            &BuildsQuery {
+                branch: Some("main".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_build_filters(
+            &build,
+            &BuildsQuery {
+                pr: Some("1705".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_build_filters(
+            &build,
+            &BuildsQuery {
+                commit: Some("abc123".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches_build_filters(&build, &BuildsQuery::default()));
     }
 
     #[tokio::test]
@@ -1877,13 +2390,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (router, sandboxes) = api_with_sandboxes(dir.path(), false).await;
         let request = rbe_sandbox_fake::request("run-a");
-        sandboxes.create(&request, "keycloak:alice").await.unwrap();
-        sandboxes.create(&request, "keycloak:bob").await.unwrap();
+        sandboxes
+            .create(&request, "keycloak:alice", false, None)
+            .await
+            .unwrap();
+        sandboxes
+            .create(&request, "keycloak:bob", false, None)
+            .await
+            .unwrap();
         let caller = |name: &str, membership: Membership| Principal {
             role: rbe_core::principal::Role::Developer,
             name: name.to_string(),
             membership,
             sandboxes: true,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
         };
 
         let alice = sandbox_ids_seen_by(
@@ -1910,5 +2432,2077 @@ mod tests {
             get(router, "/api/sandboxes?run_id=run-a").await.status(),
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn report_reads_retained_invocations_and_uses_price_gauges() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for (id, started_at, duration_ms, status) in [
+            (
+                "11111111-1111-1111-1111-111111111111",
+                "2026-11-01T01:00:00Z",
+                60_000,
+                BuildStatus::Success,
+            ),
+            (
+                "22222222-2222-2222-2222-222222222222",
+                "2026-11-01T02:00:00Z",
+                120_000,
+                BuildStatus::Failure,
+            ),
+        ] {
+            let summary = crate::models::BuildSummary {
+                invocation_id: id.to_string(),
+                start_time: Some(started_at.to_string()),
+                duration_ms,
+                status,
+                ..Default::default()
+            };
+            let path = storage.config().summary_path(id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+            storage.import_invocation(id).await.unwrap();
+        }
+        let metrics = Arc::new(Metrics::new());
+        metrics.set_spot_price("m7g.8xlarge", "us-east-1a", 0.25);
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_metrics(metrics)
+            .router();
+        let post = |body: serde_json::Value| {
+            let router = router.clone();
+            async move {
+                router
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .method("POST")
+                            .uri("/api/report")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let response = post(serde_json::json!({
+            "start": "2026-11-01T00:00:00Z",
+            "end": "2026-11-02T00:00:00Z",
+            "node_groups": [{
+                "nodegroup": "workers",
+                "node_seconds": 3600.0,
+                "cold_starts": 2,
+                "instance_type": "m7g.8xlarge",
+                "zone": "us-east-1a"
+            }]
+        }))
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["unit"], "bazel_invocation");
+        assert_eq!(report["actual"]["source"], "bes");
+        assert_eq!(report["actual"]["work_count"], 2);
+        assert_eq!(report["actual"]["successful_minutes"], 1.0);
+        assert_eq!(report["actual"]["total_minutes"], 3.0);
+        assert_eq!(report["actual"]["cost_per_success_minute"], 0.25);
+        assert_eq!(report["actual"]["node_hours_per_work_hour"], 20.0);
+        assert_eq!(report["actual"]["cold_starts_per_month"], 60.0);
+        assert_eq!(
+            report["actual"]["node_groups"][0]["rate_source"],
+            "spot_gauge"
+        );
+
+        let mixed = post(serde_json::json!({
+            "start": "2026-11-01T00:00:00Z",
+            "end": "2026-11-02T00:00:00Z",
+            "node_groups": [],
+            "baseline": {
+                "unit": "forge_job",
+                "start": "2026-10-01T00:00:00Z",
+                "end": "2026-10-02T00:00:00Z",
+                "records": [],
+                "node_groups": []
+            }
+        }))
+        .await;
+        assert_eq!(mixed.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn report_enforces_tenant_scope_and_accounts_for_bad_records() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for (id, tenant, started_at, status) in [
+            (
+                "11111111-1111-1111-1111-111111111111",
+                "acme",
+                Some("2026-11-01T01:00:00Z"),
+                BuildStatus::Success,
+            ),
+            (
+                "22222222-2222-2222-2222-222222222222",
+                "globex",
+                Some("2026-11-01T01:00:00Z"),
+                BuildStatus::Success,
+            ),
+            (
+                "33333333-3333-3333-3333-333333333333",
+                "acme",
+                Some("2026-11-01T02:00:00Z"),
+                BuildStatus::InProgress,
+            ),
+            (
+                "44444444-4444-4444-4444-444444444444",
+                "acme",
+                Some("not-a-date"),
+                BuildStatus::Success,
+            ),
+            (
+                "55555555-5555-5555-5555-555555555555",
+                "acme",
+                None,
+                BuildStatus::Success,
+            ),
+        ] {
+            let summary = crate::models::BuildSummary {
+                invocation_id: id.to_string(),
+                start_time: started_at.map(str::to_string),
+                duration_ms: 60_000,
+                status,
+                tenant: tenant.to_string(),
+                ..Default::default()
+            };
+            let path = storage.config().summary_path(id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+            storage.import_invocation(id).await.unwrap();
+        }
+        let router = BesApi::new(storage, BesConfig::default()).router();
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/report")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "start": "2026-11-01T00:00:00Z",
+                    "end": "2026-11-02T00:00:00Z",
+                    "node_groups": [{
+                        "nodegroup": "workers",
+                        "node_seconds": 3600.0,
+                        "cold_starts": 0,
+                        "hourly_rate": 0.5
+                    }]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        request.extensions_mut().insert(Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: "acme-user".to_string(),
+            membership: Membership::Of(vec![rbe_core::tenant::Tenant::parse("acme").unwrap()]),
+            sandboxes: false,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        });
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["actual"]["work_count"], 1);
+        assert_eq!(report["actual"]["successful_minutes"], 1.0);
+        assert_eq!(report["actual"]["in_progress_count"], 1);
+        assert_eq!(report["actual"]["skipped_records"]["invalid_start_time"], 2);
+        assert_eq!(report["actual"]["skipped_records"]["total"], 2);
+        assert_eq!(report["actual"]["work_scope"], "tenants:acme");
+        assert_eq!(
+            report["actual"]["node_scope"],
+            "caller_provided_node_groups_not_tenant_allocated"
+        );
+        assert_eq!(report["actual"]["cost_per_success_minute"], 0.5);
+    }
+
+    #[tokio::test]
+    async fn report_collects_node_usage_from_prometheus_when_groups_are_empty() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let id = "11111111-1111-1111-1111-111111111111";
+        let summary = crate::models::BuildSummary {
+            invocation_id: id.to_string(),
+            start_time: Some("2026-11-01T01:00:00Z".to_string()),
+            duration_ms: 60_000,
+            status: BuildStatus::Success,
+            ..Default::default()
+        };
+        let path = storage.config().summary_path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+        storage.import_invocation(id).await.unwrap();
+
+        let handler = |axum::extract::Query(params): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >| async move {
+            let query = params["query"].as_str();
+            let result = if query.contains("node_seconds_total") {
+                serde_json::json!([{"metric":{"nodegroup":"workers"},"value":[0,"3600"]}])
+            } else if query.contains("cold_starts_total") {
+                serde_json::json!([{"metric":{"nodegroup":"workers"},"value":[0,"2"]}])
+            } else {
+                serde_json::json!([{"metric":{"nodegroup":"workers","instance_type":"m7g.8xlarge"},"value":[0,"1"]}])
+            };
+            Json(serde_json::json!({
+                "status": "success",
+                "data": {"resultType": "vector", "result": result}
+            }))
+        };
+        let app = Router::new().route("/api/v1/query", axum::routing::get(handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let metrics = Arc::new(Metrics::new());
+        metrics.set_spot_price("m7g.8xlarge", "us-east-1a", 0.25);
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_metrics(metrics)
+            .with_prometheus(Some(PrometheusClient::new(&format!("http://{address}"))))
+            .router();
+        let response = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/report")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "start": "2026-11-01T00:00:00Z",
+                            "end": "2026-11-02T00:00:00Z",
+                            "node_groups": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["actual"]["work_count"], 1);
+        assert_eq!(report["actual"]["cost_per_success_minute"], 0.25);
+        assert_eq!(report["actual"]["cold_starts_per_month"], 60.0);
+        assert_eq!(
+            report["actual"]["node_scope"],
+            "prometheus_node_groups_not_tenant_allocated"
+        );
+        assert_eq!(
+            report["actual"]["node_groups"][0]["rate_source"],
+            "spot_gauge"
+        );
+    }
+
+    #[tokio::test]
+    async fn report_does_not_query_prometheus_for_tenant_scoped_callers() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let id = "11111111-1111-1111-1111-111111111111";
+        let summary = crate::models::BuildSummary {
+            invocation_id: id.to_string(),
+            start_time: Some("2026-11-01T01:00:00Z".to_string()),
+            duration_ms: 60_000,
+            status: BuildStatus::Success,
+            tenant: "acme".to_string(),
+            ..Default::default()
+        };
+        let path = storage.config().summary_path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+        storage.import_invocation(id).await.unwrap();
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_handler = hits.clone();
+        let handler = move || {
+            let hits = hits_for_handler.clone();
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
+        };
+        let app = Router::new().route("/api/v1/query", axum::routing::get(handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_prometheus(Some(PrometheusClient::new(&format!("http://{address}"))))
+            .router();
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/report")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "start": "2026-11-01T00:00:00Z",
+                    "end": "2026-11-02T00:00:00Z",
+                    "node_groups": []
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        request.extensions_mut().insert(Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: "acme-user".to_string(),
+            membership: Membership::Of(vec![rbe_core::tenant::Tenant::parse("acme").unwrap()]),
+            sandboxes: false,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        });
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["actual"]["work_count"], 1);
+        assert_eq!(report["actual"]["work_scope"], "tenants:acme");
+        assert_eq!(
+            report["actual"]["node_scope"],
+            "fleet_prometheus_requires_operator"
+        );
+        assert_eq!(report["actual"]["node_groups"], serde_json::json!([]));
+        assert!(report["actual"]["cost_dollars"].is_null());
+    }
+
+    #[tokio::test]
+    async fn report_keeps_unpriced_prometheus_groups_and_applies_configured_rates() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let id = "11111111-1111-1111-1111-111111111111";
+        let summary = crate::models::BuildSummary {
+            invocation_id: id.to_string(),
+            start_time: Some("2026-11-01T01:00:00Z".to_string()),
+            duration_ms: 60_000,
+            status: BuildStatus::Success,
+            ..Default::default()
+        };
+        let path = storage.config().summary_path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+        storage.import_invocation(id).await.unwrap();
+
+        let handler = |axum::extract::Query(params): axum::extract::Query<
+            std::collections::HashMap<String, String>,
+        >| async move {
+            let query = params["query"].as_str();
+            let result = if query.contains("node_seconds_total") {
+                serde_json::json!([{"metric":{"nodegroup":"ci-runners"},"value":[0,"3600"]}])
+            } else if query.contains("cold_starts_total") {
+                serde_json::json!([{"metric":{"nodegroup":"ci-runners"},"value":[0,"2"]}])
+            } else {
+                serde_json::json!([
+                    {"metric":{"nodegroup":"ci-runners","instance_type":"m7g.8xlarge"},"value":[0,"1"]},
+                    {"metric":{"nodegroup":"ci-runners","instance_type":"x2gd.4xlarge"},"value":[0,"1"]}
+                ])
+            };
+            Json(serde_json::json!({
+                "status": "success",
+                "data": {"resultType": "vector", "result": result}
+            }))
+        };
+        let app = Router::new().route("/api/v1/query", axum::routing::get(handler));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let payload = serde_json::json!({
+            "start": "2026-11-01T00:00:00Z",
+            "end": "2026-11-02T00:00:00Z",
+            "node_groups": []
+        })
+        .to_string();
+
+        let unpriced_router = BesApi::new(storage.clone(), BesConfig::default())
+            .with_prometheus(Some(PrometheusClient::new(&format!("http://{address}"))))
+            .router();
+        let response = unpriced_router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/report")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["actual"]["node_hours"], 1.0);
+        assert_eq!(report["actual"]["cold_starts_per_month"], 60.0);
+        assert!(report["actual"]["cost_dollars"].is_null());
+        assert!(report["actual"]["cost_per_success_minute"].is_null());
+        assert_eq!(
+            report["actual"]["node_groups"][0]["rate_source"],
+            "unpriced"
+        );
+        assert!(report["actual"]["node_groups"][0]["cost_dollars"].is_null());
+
+        let priced_router = BesApi::new(storage, BesConfig::default())
+            .with_prometheus(Some(PrometheusClient::new(&format!("http://{address}"))))
+            .with_node_hourly_rates(BTreeMap::from([("ci-runners".to_string(), 0.25)]))
+            .with_node_ondemand_hourly_rates(BTreeMap::from([("ci-runners".to_string(), 0.75)]))
+            .router();
+        let response = priced_router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/report")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["actual"]["cost_dollars"], 0.25);
+        assert_eq!(report["actual"]["cost_per_success_minute"], 0.25);
+        assert_eq!(
+            report["actual"]["node_groups"][0]["rate_source"],
+            "configured"
+        );
+        assert_eq!(
+            report["actual"]["savings"]["spot_vs_ondemand"]["savings_dollars"],
+            0.5
+        );
+        assert_eq!(
+            report["actual"]["savings"]["spot_vs_ondemand"]["covered_node_hours"],
+            1.0
+        );
+    }
+
+    #[tokio::test]
+    async fn report_returns_502_on_prometheus_error_and_400_on_bad_window() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let app = Router::new().route(
+            "/api/v1/query",
+            axum::routing::get(|| async {
+                Json(serde_json::json!({
+                    "status": "error",
+                    "errorType": "execution",
+                    "error": "backend down"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_prometheus(Some(PrometheusClient::new(&format!("http://{address}"))))
+            .router();
+
+        let bad_window = router
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/report")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "start": "2026-11-02T00:00:00Z",
+                            "end": "2026-11-01T00:00:00Z",
+                            "node_groups": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_window.status(), StatusCode::BAD_REQUEST);
+
+        let upstream = router
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/report")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "start": "2026-11-01T00:00:00Z",
+                            "end": "2026-11-02T00:00:00Z",
+                            "node_groups": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upstream.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn sandbox_log_supports_offset_pending_and_follow_streaming() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (sandboxes, pods) = rbe_sandbox_fake::sandboxes(temp.path(), 4, false).await;
+        let created = sandboxes
+            .create(
+                &rbe_sandbox_fake::request("run-log"),
+                "keycloak:alice",
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_sandboxes(Arc::new(sandboxes))
+            .router();
+
+        let alice = || Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: "keycloak:alice".to_string(),
+            membership: Membership::Unscoped,
+            sandboxes: true,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+        let bob = || Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: "keycloak:bob".to_string(),
+            membership: Membership::Unscoped,
+            sandboxes: true,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+
+        let request = |uri: String, principal: Principal| {
+            let mut req = axum::http::Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut().insert(principal);
+            req
+        };
+
+        {
+            let mut all = pods.0.lock().unwrap();
+            all[0]["status"] = serde_json::json!({"phase": "Pending"});
+        }
+
+        let pending_snapshot = router
+            .clone()
+            .oneshot(request(
+                format!("/api/sandboxes/{}/log", created.id),
+                alice(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pending_snapshot.status(), StatusCode::OK);
+        assert_eq!(
+            pending_snapshot
+                .headers()
+                .get("x-log-offset")
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
+        );
+        assert_eq!(
+            pending_snapshot
+                .headers()
+                .get("x-log-truncated")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        assert_eq!(
+            pending_snapshot
+                .headers()
+                .get("x-sandbox-state")
+                .and_then(|v| v.to_str().ok()),
+            Some("pending")
+        );
+        let body = axum::body::to_bytes(pending_snapshot.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.is_empty());
+
+        let pending_follow = router
+            .clone()
+            .oneshot(request(
+                format!("/api/sandboxes/{}/log?follow=true", created.id),
+                alice(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(pending_follow.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            pending_follow
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("2")
+        );
+        let conflict: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(pending_follow.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(conflict["state"], "pending");
+
+        let bad_combo = router
+            .clone()
+            .oneshot(request(
+                format!("/api/sandboxes/{}/log?follow=true&offset=5", created.id),
+                alice(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_combo.status(), StatusCode::BAD_REQUEST);
+
+        let bad_since = router
+            .clone()
+            .oneshot(request(
+                format!(
+                    "/api/sandboxes/{}/log?since_time=2026-12-08T00:00:00Z",
+                    created.id
+                ),
+                alice(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bad_since.status(), StatusCode::BAD_REQUEST);
+
+        {
+            let mut all = pods.0.lock().unwrap();
+            all[0]["status"] = serde_json::json!({
+                "phase": "Running",
+                "containerStatuses": [{"state": {"running": {"startedAt": "2026-12-08T10:00:00Z"}}}]
+            });
+        }
+
+        let foreign_follow = router
+            .clone()
+            .oneshot(request(
+                format!("/api/sandboxes/{}/log?follow=true", created.id),
+                bob(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(foreign_follow.status(), StatusCode::NOT_FOUND);
+
+        let expected = format!("log of {}", created.id);
+        let incremental = router
+            .clone()
+            .oneshot(request(
+                format!("/api/sandboxes/{}/log?offset=7", created.id),
+                alice(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(incremental.status(), StatusCode::OK);
+        assert_eq!(
+            incremental
+                .headers()
+                .get("x-log-offset")
+                .and_then(|v| v.to_str().ok()),
+            Some(expected.len().to_string().as_str())
+        );
+        assert_eq!(
+            incremental
+                .headers()
+                .get("x-log-truncated")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+        let body = axum::body::to_bytes(incremental.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], &expected.as_bytes()[7..]);
+
+        let past_end = router
+            .clone()
+            .oneshot(request(
+                format!("/api/sandboxes/{}/log?offset=999", created.id),
+                alice(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(past_end.status(), StatusCode::OK);
+        assert_eq!(
+            past_end
+                .headers()
+                .get("x-log-truncated")
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let body = axum::body::to_bytes(past_end.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert!(body.is_empty());
+
+        let followed = router
+            .oneshot(request(
+                format!("/api/sandboxes/{}/log?follow=true", created.id),
+                alice(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(followed.status(), StatusCode::OK);
+        assert_eq!(
+            followed
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let body = axum::body::to_bytes(followed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], expected.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_injects_soft_warm_affinity_respecting_tenancy() {
+        use crate::warm::{tests::record, JOB_NAME_KEY};
+        use rbe_core::tenant::Tenant;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().join("bes"),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let acme = Tenant::parse("acme").unwrap();
+        let globex = Tenant::parse("globex").unwrap();
+        for i in 0..6 {
+            let id = format!("acme-lint-{i}");
+            storage.claim_tenant(&id, &acme).await.unwrap();
+            record(
+                &storage,
+                &id,
+                &[(JOB_NAME_KEY, "quality:lint")],
+                "/ob/lint",
+                i,
+            )
+            .await;
+        }
+        let leases = Arc::new(WarmLeases::default());
+        let profiles = leases.profiles(&storage).await.unwrap();
+        let acme_profile = profiles
+            .profiles
+            .iter()
+            .find(|p| p.tenant == "acme")
+            .expect("acme warm profile")
+            .clone();
+        let published_image = "warm/acme-lint/7";
+        leases.restore(
+            &acme_profile.id,
+            crate::lease::Published {
+                image: published_image.to_string(),
+                commit: "abc123".to_string(),
+                generation: "7".to_string(),
+                round: None,
+            },
+            chrono::Utc::now(),
+        );
+
+        let (sandboxes, pods) = rbe_sandbox_fake::sandboxes(temp.path(), 8, false).await;
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_leases(leases)
+            .with_sandboxes(Arc::new(sandboxes))
+            .router();
+
+        let post_sandbox = |principal: Principal, payload: serde_json::Value| {
+            let router = router.clone();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sandboxes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(principal);
+                router.oneshot(req).await.unwrap()
+            }
+        };
+        let principal = |name: &str, tenant: Tenant| Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: name.to_string(),
+            membership: Membership::Of(vec![tenant]),
+            sandboxes: true,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+
+        let acme_direct = post_sandbox(
+            principal("keycloak:acme-ci", acme.clone()),
+            serde_json::json!({
+                "job": "quality:lint",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-acme-direct",
+                "command": ["bazel", "test", "//..."]
+            }),
+        )
+        .await;
+        assert_eq!(acme_direct.status(), StatusCode::CREATED);
+
+        let acme_fallback = post_sandbox(
+            principal("keycloak:acme-ci", acme.clone()),
+            serde_json::json!({
+                "job": "quality:other",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-acme-fallback",
+                "command": ["bazel", "test", "//..."]
+            }),
+        )
+        .await;
+        assert_eq!(acme_fallback.status(), StatusCode::CREATED);
+
+        let globex_isolated = post_sandbox(
+            principal("keycloak:globex-ci", globex),
+            serde_json::json!({
+                "job": "quality:lint",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-globex",
+                "command": ["bazel", "test", "//..."]
+            }),
+        )
+        .await;
+        assert_eq!(globex_isolated.status(), StatusCode::CREATED);
+
+        let acme_no_image = post_sandbox(
+            principal("keycloak:acme-ci", acme),
+            serde_json::json!({
+                "job": "quality:lint",
+                "repo": "https://git/unwarmed",
+                "ref": "main",
+                "run_id": "run-acme-cold",
+                "command": ["bazel", "test", "//..."]
+            }),
+        )
+        .await;
+        assert_eq!(acme_no_image.status(), StatusCode::CREATED);
+
+        let expected_label = warm_image_label(published_image);
+        let expected_affinity = serde_json::json!({
+            "nodeAffinity": {
+                "preferredDuringSchedulingIgnoredDuringExecution": [{
+                    "weight": 100,
+                    "preference": {
+                        "matchExpressions": [{
+                            "key": expected_label,
+                            "operator": "In",
+                            "values": ["1"]
+                        }]
+                    }
+                }]
+            }
+        });
+        let stored = pods.0.lock().unwrap();
+        let pod_for_run = |run_id: &str| {
+            stored
+                .iter()
+                .find(|p| p["metadata"]["labels"]["ferrisrbe.dev/run"] == run_id)
+                .unwrap()
+        };
+        assert_eq!(
+            pod_for_run("run-acme-direct")["spec"]["affinity"],
+            expected_affinity
+        );
+        assert_eq!(
+            pod_for_run("run-acme-fallback")["spec"]["affinity"],
+            expected_affinity
+        );
+        assert!(pod_for_run("run-globex")["spec"].get("affinity").is_none());
+        assert!(pod_for_run("run-acme-cold")["spec"]
+            .get("affinity")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn sandbox_pools_enforce_mode_acl_bounds_and_listing_filter() {
+        use rbe_sandbox::sandbox::SandboxPool;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().join("bes"),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let pools = BTreeMap::from([
+            (
+                "default".to_string(),
+                SandboxPool {
+                    node_selector: BTreeMap::from([(
+                        "workload".to_string(),
+                        "ci-ephemeral".to_string(),
+                    )]),
+                    tolerations: vec!["ci-ephemeral".to_string()],
+                    labels: BTreeMap::from([("app".to_string(), "ci-run".to_string())]),
+                    cpu_request: Some("2".to_string()),
+                    cpu_limit: Some("4".to_string()),
+                    memory_request: Some("4Gi".to_string()),
+                    memory_limit: Some("8Gi".to_string()),
+                    allowed_owners: Vec::new(),
+                },
+            ),
+            (
+                "protected".to_string(),
+                SandboxPool {
+                    node_selector: BTreeMap::from([(
+                        "workload".to_string(),
+                        "ci-protected".to_string(),
+                    )]),
+                    tolerations: vec!["ci-protected".to_string()],
+                    labels: BTreeMap::new(),
+                    cpu_request: Some("4".to_string()),
+                    cpu_limit: Some("8".to_string()),
+                    memory_request: Some("8Gi".to_string()),
+                    memory_limit: Some("16Gi".to_string()),
+                    allowed_owners: vec!["keycloak:release-bot".to_string()],
+                },
+            ),
+        ]);
+        let (sandboxes, pods) =
+            rbe_sandbox_fake::sandboxes_with_pools(temp.path(), 8, false, pools).await;
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_sandboxes(Arc::new(sandboxes))
+            .router();
+
+        let post = |principal: Principal, payload: serde_json::Value| {
+            let router = router.clone();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sandboxes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(principal);
+                router.oneshot(req).await.unwrap()
+            }
+        };
+        let list = |principal: Principal, uri: &str| {
+            let router = router.clone();
+            let uri = uri.to_string();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("GET")
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(principal);
+                router.oneshot(req).await.unwrap()
+            }
+        };
+        let principal = |name: &str, membership: Membership| Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: name.to_string(),
+            membership,
+            sandboxes: true,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+        let dev = || principal("keycloak:dev", Membership::Unscoped);
+        let release_bot = || principal("keycloak:release-bot", Membership::Unscoped);
+        let ops = || principal("keycloak:ops", Membership::Operator);
+
+        let agent_with_pool = post(
+            dev(),
+            serde_json::json!({
+                "job": "quality:build",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "agent-pool",
+                "pool": "default"
+            }),
+        )
+        .await;
+        assert_eq!(agent_with_pool.status(), StatusCode::BAD_REQUEST);
+
+        let agent_with_resources = post(
+            dev(),
+            serde_json::json!({
+                "job": "quality:build",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "agent-res",
+                "resources": {"cpu": "2"}
+            }),
+        )
+        .await;
+        assert_eq!(agent_with_resources.status(), StatusCode::BAD_REQUEST);
+
+        let forbidden_pool = post(
+            dev(),
+            serde_json::json!({
+                "job": "deploy:prod",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-forbid",
+                "command": ["bazel", "run"],
+                "pool": "protected"
+            }),
+        )
+        .await;
+        assert_eq!(forbidden_pool.status(), StatusCode::FORBIDDEN);
+
+        let over_limit = post(
+            dev(),
+            serde_json::json!({
+                "job": "quality:build",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-over",
+                "command": ["bazel", "build"],
+                "resources": {"cpu": "5"}
+            }),
+        )
+        .await;
+        assert_eq!(over_limit.status(), StatusCode::BAD_REQUEST);
+
+        let default_run = post(
+            dev(),
+            serde_json::json!({
+                "job": "quality:build",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-default",
+                "command": ["bazel", "build"],
+                "resources": {"cpu": "3", "memory": "6Gi"}
+            }),
+        )
+        .await;
+        assert_eq!(default_run.status(), StatusCode::CREATED);
+        let default_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(default_run.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(default_json["pool"], "default");
+
+        let protected_run = post(
+            release_bot(),
+            serde_json::json!({
+                "job": "deploy:prod",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-protected",
+                "command": ["bazel", "run"],
+                "pool": "protected"
+            }),
+        )
+        .await;
+        assert_eq!(protected_run.status(), StatusCode::CREATED);
+        let protected_json: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(protected_run.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(protected_json["pool"], "protected");
+
+        let ops_protected = post(
+            ops(),
+            serde_json::json!({
+                "job": "deploy:prod",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-ops",
+                "command": ["bazel", "run"],
+                "pool": "protected"
+            }),
+        )
+        .await;
+        assert_eq!(ops_protected.status(), StatusCode::CREATED);
+
+        {
+            let stored = pods.0.lock().unwrap();
+            let pod = stored
+                .iter()
+                .find(|p| p["metadata"]["labels"]["ferrisrbe.dev/run"] == "run-default")
+                .unwrap();
+            assert_eq!(
+                pod["spec"]["containers"][0]["resources"],
+                serde_json::json!({
+                    "requests": {"cpu": "3", "memory": "6Gi"},
+                    "limits": {"cpu": "4", "memory": "8Gi"}
+                })
+            );
+        }
+
+        let bad_pool_filter = list(ops(), "/api/sandboxes?pool=bad%20pool").await;
+        assert_eq!(bad_pool_filter.status(), StatusCode::BAD_REQUEST);
+
+        let only_protected = list(ops(), "/api/sandboxes?pool=protected").await;
+        assert_eq!(only_protected.status(), StatusCode::OK);
+        let listed: Vec<serde_json::Value> = serde_json::from_slice(
+            &axum::body::to_bytes(only_protected.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|s| s["pool"] == "protected"));
+    }
+
+    #[tokio::test]
+    async fn create_sandbox_materializes_env_and_ephemeral_secrets_and_blocks_reserved() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().join("bes"),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let (sandboxes, pods) = rbe_sandbox_fake::sandboxes(temp.path(), 8, false).await;
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_sandboxes(Arc::new(sandboxes))
+            .router();
+        let principal = || Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: "keycloak:ci".to_string(),
+            membership: Membership::Unscoped,
+            sandboxes: true,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+        let post = |payload: serde_json::Value| {
+            let router = router.clone();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sandboxes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(principal());
+                router.oneshot(req).await.unwrap()
+            }
+        };
+
+        let reserved = post(serde_json::json!({
+            "job": "quality:test",
+            "repo": "https://git/acme",
+            "ref": "main",
+            "run_id": "run-reserved",
+            "command": ["bazel", "test"],
+            "secrets": {"GIT_SSH_COMMAND": "evil"}
+        }))
+        .await;
+        assert_eq!(reserved.status(), StatusCode::BAD_REQUEST);
+
+        let collision = post(serde_json::json!({
+            "job": "quality:test",
+            "repo": "https://git/acme",
+            "ref": "main",
+            "run_id": "run-collision",
+            "command": ["bazel", "test"],
+            "env": {"TOKEN": "plain"},
+            "secrets": {"TOKEN": "secret"}
+        }))
+        .await;
+        assert_eq!(collision.status(), StatusCode::BAD_REQUEST);
+
+        let created = post(serde_json::json!({
+            "job": "quality:test",
+            "repo": "https://git/acme",
+            "ref": "main",
+            "run_id": "run-ok",
+            "command": ["bazel", "test"],
+            "env": {"APP_ENV": "ci"},
+            "secrets": {"FORGE_TOKEN": "ghp_very_secret"}
+        }))
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let body = axum::body::to_bytes(created.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body_text = String::from_utf8_lossy(&body);
+        assert!(!body_text.contains("ghp_very_secret"));
+        let sandbox: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let sandbox_id = sandbox["id"].as_str().unwrap().to_string();
+        assert_eq!(pods.2.lock().unwrap().len(), 1);
+        assert_eq!(
+            pods.2.lock().unwrap()[0]["metadata"]["name"],
+            format!("{sandbox_id}-env")
+        );
+
+        let mut del = axum::http::Request::builder()
+            .method("DELETE")
+            .uri(format!("/api/sandboxes/{sandbox_id}"))
+            .body(Body::empty())
+            .unwrap();
+        del.extensions_mut().insert(principal());
+        let deleted = router.oneshot(del).await.unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        assert!(pods.2.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sandbox_quotas_return_structured_429_with_retry_after_without_starvation() {
+        use rbe_sandbox::sandbox::{SandboxPool, SandboxQuotas};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().join("bes"),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let pools = BTreeMap::from([
+            ("default".to_string(), SandboxPool::default()),
+            ("gpu".to_string(), SandboxPool::default()),
+        ]);
+        let quotas = SandboxQuotas::parse(
+            "owner:keycloak:ci=1,owner:*=2,mode:agent=1,mode:run=2,pool:gpu=1",
+        )
+        .unwrap();
+        let (sandboxes, _pods) =
+            rbe_sandbox_fake::sandboxes_with_pools_and_quotas(temp.path(), 3, false, pools, quotas)
+                .await;
+        let metrics = Arc::new(Metrics::new());
+        let sandboxes = Arc::new(sandboxes.with_metrics(metrics.clone()));
+        let router = BesApi::new(storage, BesConfig::default())
+            .with_sandboxes(sandboxes)
+            .router();
+
+        let post = |owner: &str, payload: serde_json::Value| {
+            let router = router.clone();
+            let owner = owner.to_string();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/sandboxes")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap();
+                req.extensions_mut().insert(Principal {
+                    role: rbe_core::principal::Role::Developer,
+                    name: owner,
+                    membership: Membership::Unscoped,
+                    sandboxes: true,
+                    readonly: false,
+                    issuer: rbe_core::principal::IssuerKind::Primary,
+                    worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+                });
+                router.oneshot(req).await.unwrap()
+            }
+        };
+
+        let ci_1 = post(
+            "keycloak:ci",
+            serde_json::json!({
+                "job": "quality:test",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-ci-1",
+                "command": ["bazel", "test"],
+                "pool": "gpu"
+            }),
+        )
+        .await;
+        assert_eq!(ci_1.status(), StatusCode::CREATED);
+
+        let ci_2 = post(
+            "keycloak:ci",
+            serde_json::json!({
+                "job": "quality:test",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-ci-2",
+                "command": ["bazel", "test"],
+                "pool": "default"
+            }),
+        )
+        .await;
+        assert_eq!(ci_2.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            ci_2.headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(ci_2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["scope"], "owner");
+        assert_eq!(body["limit"], 1);
+
+        let other_gpu = post(
+            "keycloak:ci-b",
+            serde_json::json!({
+                "job": "quality:test",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "run-gpu-2",
+                "command": ["bazel", "test"],
+                "pool": "gpu"
+            }),
+        )
+        .await;
+        assert_eq!(other_gpu.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(other_gpu.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["scope"], "pool");
+        assert_eq!(body["limit"], 1);
+
+        let agent_1 = post(
+            "keycloak:coder",
+            serde_json::json!({
+                "job": "quality:test",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "agent-1"
+            }),
+        )
+        .await;
+        assert_eq!(agent_1.status(), StatusCode::CREATED);
+
+        let agent_2 = post(
+            "keycloak:coder-2",
+            serde_json::json!({
+                "job": "quality:test",
+                "repo": "https://git/acme",
+                "ref": "main",
+                "run_id": "agent-2"
+            }),
+        )
+        .await;
+        assert_eq!(agent_2.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(agent_2.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["scope"], "mode");
+        assert_eq!(body["limit"], 1);
+
+        let exported = metrics.gather();
+        assert!(exported.contains(r#"rbe_sandbox_rejections_total{reason="quota_owner"} 1"#));
+        assert!(exported.contains(r#"rbe_sandbox_rejections_total{reason="quota_pool"} 1"#));
+        assert!(exported.contains(r#"rbe_sandbox_rejections_total{reason="quota_mode"} 1"#));
+        assert!(exported.contains(r#"rbe_sandbox_creations_total{mode="run",pool="gpu"} 1"#));
+        assert!(exported.contains(r#"rbe_sandbox_creations_total{mode="agent",pool="none"} 1"#));
+    }
+
+    #[tokio::test]
+    async fn get_profile_and_blob_resolve_tenant_cas_namespace() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use rbe_core::principal::{IssuerKind, Principal, Role};
+        use rbe_proto::build::bazel::build_event_stream::{
+            build_event::Payload, BuildEvent, BuildStarted, BuildToolLogs, File,
+        };
+        use rbe_storage::cas::backends::DiskBackend;
+        use rbe_storage::cas::{CasStore, PublicCasConfig};
+        use std::io::Write;
+        use tower::ServiceExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().join("bes"),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        storage.warm_up().await.unwrap();
+
+        let shared_cas = Arc::new(
+            DiskBackend::with_max_size_bytes(temp.path().join("shared-cas"), 1024 * 1024)
+                .await
+                .unwrap(),
+        );
+        let cas_store = Arc::new(CasStore::new(
+            shared_cas.clone(),
+            PublicCasConfig::disk(temp.path().join("public-cas"), 1024 * 1024),
+        ));
+
+        let tenant = Tenant::parse("gh-rules-vite").unwrap();
+        let shared_blob = bytes::Bytes::from_static(b"shared-only-blob");
+        let shared_digest = DigestInfo::from_bytes(&shared_blob);
+        shared_cas.write(&shared_digest, shared_blob).await.unwrap();
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(br#"{"traceEvents":[{"name":"action","cat":"action processing","ph":"X","ts":1000,"dur":2000,"tid":1}]}"#)
+            .unwrap();
+        let profile_bytes = bytes::Bytes::from(gz.finish().unwrap());
+        let profile_digest = DigestInfo::from_bytes(&profile_bytes);
+        cas_store
+            .for_tenant(&tenant)
+            .await
+            .unwrap()
+            .write(&profile_digest, profile_bytes)
+            .await
+            .unwrap();
+
+        let inv = "pub-profile-1";
+        storage.claim_tenant(inv, &tenant).await.unwrap();
+        storage
+            .store_event(
+                inv,
+                BuildEvent {
+                    payload: Some(Payload::Started(BuildStarted {
+                        uuid: inv.to_string(),
+                        command: "build".to_string(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                inv,
+                BuildEvent {
+                    payload: Some(Payload::BuildToolLogs(BuildToolLogs {
+                        log: vec![File {
+                            name: "command.profile.gz".to_string(),
+                            digest: profile_digest.hash_to_string(),
+                            length: profile_digest.size,
+                            ..Default::default()
+                        }],
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let app = BesApi::new(storage, BesConfig::default())
+            .with_cas_store(cas_store)
+            .unary_router();
+        let tenant_principal = Principal {
+            role: Role::Developer,
+            name: "dev:public".to_string(),
+            membership: Membership::Of(vec![tenant]),
+            sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+
+        let mut profile_req = axum::http::Request::builder()
+            .uri(format!("/api/builds/{inv}/profile"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        profile_req
+            .extensions_mut()
+            .insert(tenant_principal.clone());
+        let profile_resp = app.clone().oneshot(profile_req).await.unwrap();
+        assert_eq!(profile_resp.status(), StatusCode::OK);
+
+        let mut shared_blob_req = axum::http::Request::builder()
+            .uri(format!(
+                "/api/blobs/{}/{}",
+                shared_digest.hash_to_string(),
+                shared_digest.size
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        shared_blob_req
+            .extensions_mut()
+            .insert(tenant_principal.clone());
+        let shared_blob_resp = app.clone().oneshot(shared_blob_req).await.unwrap();
+        assert_eq!(shared_blob_resp.status(), StatusCode::NOT_FOUND);
+
+        let mut public_blob_req = axum::http::Request::builder()
+            .uri(format!(
+                "/api/blobs/{}/{}",
+                profile_digest.hash_to_string(),
+                profile_digest.size
+            ))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        public_blob_req.extensions_mut().insert(tenant_principal);
+        let public_blob_resp = app.oneshot(public_blob_req).await.unwrap();
+        assert_eq!(public_blob_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn tenant_member_is_forbidden_from_shared_s3_cas_routes() {
+        use rbe_core::principal::{IssuerKind, Principal, Role};
+        use tower::ServiceExt;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().join("bes"),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let blob_store = Arc::new(ObjectStoreBackend::new(
+            Arc::new(object_store::memory::InMemory::new()),
+            "prod",
+        ));
+        let app = BesApi::new(storage, BesConfig::default())
+            .with_blob_store(blob_store)
+            .unary_router();
+
+        let payload = bytes::Bytes::from_static(b"warm-chunk-bytes");
+        let digest = DigestInfo::from_bytes(&payload);
+        let tenant_principal = Principal {
+            role: Role::Developer,
+            name: "dev:acme".to_string(),
+            membership: Membership::Of(vec![Tenant::parse("acme").unwrap()]),
+            sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+        let operator_principal = Principal {
+            role: Role::Developer,
+            name: "dev:operator".to_string(),
+            membership: Membership::Operator,
+            sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+
+        let mut tenant_put = axum::http::Request::builder()
+            .method(axum::http::Method::PUT)
+            .uri(format!(
+                "/api/cas/blobs/{}/{}",
+                digest.hash_to_string(),
+                digest.size
+            ))
+            .body(axum::body::Body::from(payload.clone()))
+            .unwrap();
+        tenant_put.extensions_mut().insert(tenant_principal.clone());
+        assert_eq!(
+            app.clone().oneshot(tenant_put).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let urls_body = serde_json::json!({
+            "digests": [{
+                "hash": digest.hash_to_string(),
+                "size_bytes": digest.size,
+            }]
+        })
+        .to_string();
+        let mut tenant_urls = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/cas/urls")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(urls_body.clone()))
+            .unwrap();
+        tenant_urls.extensions_mut().insert(tenant_principal);
+        assert_eq!(
+            app.clone().oneshot(tenant_urls).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut op_put = axum::http::Request::builder()
+            .method(axum::http::Method::PUT)
+            .uri(format!(
+                "/api/cas/blobs/{}/{}",
+                digest.hash_to_string(),
+                digest.size
+            ))
+            .body(axum::body::Body::from(payload))
+            .unwrap();
+        op_put.extensions_mut().insert(operator_principal.clone());
+        assert_eq!(
+            app.clone().oneshot(op_put).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+
+        let mut op_urls = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/api/cas/urls")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(urls_body))
+            .unwrap();
+        op_urls.extensions_mut().insert(operator_principal);
+        assert_eq!(app.oneshot(op_urls).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn build_scoped_blobs_and_tenant_commit_filters_isolate_public_and_shared_builds() {
+        use bytes::Bytes;
+        use rbe_core::principal::{IssuerKind, Principal, Role, WorkerPool};
+        use rbe_proto::build::bazel::build_event_stream::{
+            build_event::Payload, file::File as FileLocation, ActionExecuted, BuildEvent,
+            BuildMetadata, BuildStarted, File,
+        };
+        use rbe_storage::cas::backends::DiskBackend;
+        use rbe_storage::cas::{CasBackend, CasStore, PublicCasConfig};
+        use std::collections::HashMap;
+        use tower::ServiceExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let bes_config = BesConfig {
+            data_dir: dir.path().join("bes"),
+            max_retention_days: None,
+            ..Default::default()
+        };
+        let storage = BesStorage::new(bes_config.clone()).await.unwrap();
+        storage.warm_up().await.unwrap();
+        let shared = Arc::new(
+            DiskBackend::with_max_size_bytes(dir.path().join("cas-shared"), 1024 * 1024)
+                .await
+                .unwrap(),
+        );
+        let cas_store = Arc::new(CasStore::new(
+            shared.clone(),
+            PublicCasConfig::disk(dir.path().join("cas-public"), 1024 * 1024),
+        ));
+
+        let pub_tenant = Tenant::parse("gh-rules-vite").unwrap();
+        let pub_cas = cas_store.for_tenant(&pub_tenant).await.unwrap();
+        let referenced_bytes = Bytes::from_static(b"public action stderr output");
+        let referenced_digest = DigestInfo::from_bytes(&referenced_bytes);
+        pub_cas
+            .write(&referenced_digest, referenced_bytes.clone())
+            .await
+            .unwrap();
+
+        let unreferenced_pub_bytes = Bytes::from_static(b"unreferenced public blob");
+        let unreferenced_pub_digest = DigestInfo::from_bytes(&unreferenced_pub_bytes);
+        pub_cas
+            .write(&unreferenced_pub_digest, unreferenced_pub_bytes)
+            .await
+            .unwrap();
+
+        let shared_secret_bytes = Bytes::from_static(b"internal shared secret blob");
+        let shared_secret_digest = DigestInfo::from_bytes(&shared_secret_bytes);
+        shared
+            .write(&shared_secret_digest, shared_secret_bytes)
+            .await
+            .unwrap();
+
+        let pub_inv = "public-build-1";
+        let shared_inv = "shared-build-1";
+        let make_started = |uuid: &str| BuildEvent {
+            payload: Some(Payload::Started(BuildStarted {
+                uuid: uuid.to_string(),
+                command: "test".to_string(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let make_meta = |commit: &str| BuildEvent {
+            payload: Some(Payload::BuildMetadata(BuildMetadata {
+                metadata: HashMap::from([("COMMIT_SHA".to_string(), commit.to_string())]),
+            })),
+            ..Default::default()
+        };
+        let make_action = |digest: &DigestInfo| {
+            #[allow(deprecated)]
+            let action = ActionExecuted {
+                success: false,
+                r#type: "TestRunner".to_string(),
+                exit_code: 1,
+                label: "//pkg:test".to_string(),
+                stderr: Some(File {
+                    name: "stderr".to_string(),
+                    digest: digest.hash_to_string(),
+                    length: digest.size,
+                    file: Some(FileLocation::Uri(format!(
+                        "bytestream://rbe/blobs/{}/{}",
+                        digest.hash_to_string(),
+                        digest.size
+                    ))),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            BuildEvent {
+                payload: Some(Payload::Action(action)),
+                ..Default::default()
+            }
+        };
+
+        storage.claim_tenant(pub_inv, &pub_tenant).await.unwrap();
+        storage
+            .store_event(pub_inv, make_started(pub_inv))
+            .await
+            .unwrap();
+        storage
+            .store_event(pub_inv, make_meta("deadbeef1"))
+            .await
+            .unwrap();
+        storage
+            .store_event(pub_inv, make_action(&referenced_digest))
+            .await
+            .unwrap();
+
+        storage
+            .store_event(shared_inv, make_started(shared_inv))
+            .await
+            .unwrap();
+        storage
+            .store_event(shared_inv, make_meta("deadbeef1"))
+            .await
+            .unwrap();
+        storage
+            .store_event(shared_inv, make_action(&shared_secret_digest))
+            .await
+            .unwrap();
+
+        let app = BesApi::new(storage, bes_config)
+            .with_cas_store(cas_store)
+            .router();
+
+        let public_anon = Principal {
+            role: Role::ReadOnly,
+            name: "public:anonymous".to_string(),
+            membership: Membership::Of(vec![pub_tenant]),
+            sandboxes: false,
+            readonly: true,
+            issuer: IssuerKind::Primary,
+            worker_pool: WorkerPool::default_pool(),
+        };
+
+        let get_as = |uri: String| {
+            let app = app.clone();
+            let principal = public_anon.clone();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(principal);
+                app.oneshot(req).await.unwrap()
+            }
+        };
+
+        let list_resp = get_as("/api/builds?tenant=gh-rules-vite&commit=deadbeef1".into()).await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(list_resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ids: Vec<&str> = list_body["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["invocation_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec![pub_inv]);
+
+        let miss_commit = get_as("/api/builds?tenant=gh-rules-vite&commit=other".into()).await;
+        let miss_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(miss_commit.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(miss_body["builds"].as_array().unwrap().is_empty());
+
+        let shared_filter = get_as("/api/builds?tenant=".into()).await;
+        let shared_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(shared_filter.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(shared_body["builds"].as_array().unwrap().is_empty());
+
+        let ok_blob = get_as(format!(
+            "/api/builds/{pub_inv}/blobs/{}/{}",
+            referenced_digest.hash_to_string(),
+            referenced_digest.size
+        ))
+        .await;
+        assert_eq!(ok_blob.status(), StatusCode::OK);
+        assert_eq!(
+            axum::body::to_bytes(ok_blob.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+            referenced_bytes
+        );
+
+        let unref_pub = get_as(format!(
+            "/api/builds/{pub_inv}/blobs/{}/{}",
+            unreferenced_pub_digest.hash_to_string(),
+            unreferenced_pub_digest.size
+        ))
+        .await;
+        assert_eq!(unref_pub.status(), StatusCode::NOT_FOUND);
+
+        let cross_cas = get_as(format!(
+            "/api/builds/{pub_inv}/blobs/{}/{}",
+            shared_secret_digest.hash_to_string(),
+            shared_secret_digest.size
+        ))
+        .await;
+        assert_eq!(cross_cas.status(), StatusCode::NOT_FOUND);
+
+        let shared_build_blob = get_as(format!(
+            "/api/builds/{shared_inv}/blobs/{}/{}",
+            shared_secret_digest.hash_to_string(),
+            shared_secret_digest.size
+        ))
+        .await;
+        assert_eq!(shared_build_blob.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn build_metadata_secrets_and_url_userinfo_are_redacted_in_list_detail_and_disk_reload() {
+        use rbe_core::principal::{IssuerKind, Principal, Role, WorkerPool};
+        use rbe_core::tenant::Tenant;
+        use rbe_proto::build::bazel::build_event_stream::{
+            build_event::Payload, BuildEvent, BuildMetadata,
+        };
+        use std::collections::HashMap;
+        use tower::ServiceExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let disk_inv = "inv-disk-legacy-1";
+        let disk_dir = dir.path().join(disk_inv);
+        std::fs::create_dir_all(&disk_dir).unwrap();
+        let legacy_summary = serde_json::json!({
+            "invocation_id": disk_inv,
+            "command": "test",
+            "workspace": "rules_vite",
+            "start_time": "2026-12-13T07:00:00Z",
+            "end_time": "2026-12-13T07:00:02Z",
+            "duration_ms": 2000,
+            "status": "success",
+            "total_actions": 1,
+            "cached_actions": 1,
+            "remote_cache_hits": 1,
+            "local_actions": 0,
+            "failed_actions": 0,
+            "targets": [],
+            "errors": [],
+            "pattern": [],
+            "metadata": {
+                "COMMIT_SHA": "abc123",
+                "ACTIONS_RUNTIME_URL": "https://pipelines.actions.githubusercontent.com/secret-run",
+                "API_TOKEN": "ghs_supersecret",
+                "REPO_URL": "https://x-access-token:ghp_topsecret@github.com/org/repo.git"
+            },
+            "tenant": "gh-rules-vite"
+        });
+        std::fs::write(
+            disk_dir.join("summary.json"),
+            serde_json::to_string_pretty(&legacy_summary).unwrap(),
+        )
+        .unwrap();
+
+        let replay_inv = "inv-replay-events-1";
+        let replay_dir = dir.path().join(replay_inv);
+        std::fs::create_dir_all(&replay_dir).unwrap();
+        std::fs::write(replay_dir.join("tenant"), "gh-rules-vite").unwrap();
+        std::fs::write(
+            replay_dir.join("events.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "sequence_number": 1,
+                    "kind": "BuildMetadata",
+                    "payload": {
+                        "BuildMetadata": {
+                            "metadata": {
+                                "COMMIT_SHA": "def456",
+                                "CLIENT_SECRET": "raw-secret",
+                                "REPO_URL": "https://bot:tok999@github.com/org/repo.git"
+                            }
+                        }
+                    }
+                })
+            ),
+        )
+        .unwrap();
+
+        let bes_config = BesConfig {
+            data_dir: dir.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        };
+        let storage = BesStorage::new(bes_config.clone()).await.unwrap();
+        storage.warm_up().await.unwrap();
+        let tenant = Tenant::parse("gh-rules-vite").unwrap();
+
+        let live_inv = "inv-live-meta-1";
+        storage.claim_tenant(live_inv, &tenant).await.unwrap();
+        storage
+            .store_event(
+                live_inv,
+                BuildEvent {
+                    payload: Some(Payload::BuildMetadata(BuildMetadata {
+                        metadata: HashMap::from([
+                            ("COMMIT_SHA".to_string(), "ghi789".to_string()),
+                            (
+                                "ACTIONS_RUNTIME_URL".to_string(),
+                                "https://pipelines.actions.githubusercontent.com/live-secret"
+                                    .to_string(),
+                            ),
+                            ("DEPLOY_TOKEN".to_string(), "tok-live".to_string()),
+                            (
+                                "REPO_URL".to_string(),
+                                "https://user:livepass@github.com/org/repo.git".to_string(),
+                            ),
+                        ]),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage.finalize(live_inv).await.unwrap();
+
+        let router = BesApi::new(storage, bes_config).router();
+        let principal = Principal {
+            role: Role::ReadOnly,
+            name: "public:anonymous".to_string(),
+            membership: Membership::Of(vec![tenant]),
+            sandboxes: false,
+            readonly: true,
+            issuer: IssuerKind::Primary,
+            worker_pool: WorkerPool::default_pool(),
+        };
+
+        let get_json = |uri: &str| {
+            let router = router.clone();
+            let principal = principal.clone();
+            let uri = uri.to_string();
+            async move {
+                let mut req = axum::http::Request::builder()
+                    .uri(uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                req.extensions_mut().insert(principal);
+                let resp = router.oneshot(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+
+        let listed = get_json("/api/builds?tenant=gh-rules-vite").await;
+        let listed_str = listed.to_string();
+        for leaked in [
+            "secret-run",
+            "ghs_supersecret",
+            "ghp_topsecret",
+            "raw-secret",
+            "tok999",
+            "live-secret",
+            "tok-live",
+            "livepass",
+        ] {
+            assert!(
+                !listed_str.contains(leaked),
+                "GET /api/builds leaked secret {leaked:?}: {listed_str}"
+            );
+        }
+
+        for (inv, secret_key, expected_repo, expected_sha) in [
+            (
+                disk_inv,
+                "ACTIONS_RUNTIME_URL",
+                "https://x-access-token:<redacted>@github.com/org/repo.git",
+                "abc123",
+            ),
+            (
+                replay_inv,
+                "CLIENT_SECRET",
+                "https://bot:<redacted>@github.com/org/repo.git",
+                "def456",
+            ),
+            (
+                live_inv,
+                "DEPLOY_TOKEN",
+                "https://user:<redacted>@github.com/org/repo.git",
+                "ghi789",
+            ),
+        ] {
+            let detail = get_json(&format!("/api/builds/{inv}")).await;
+            assert_eq!(detail["metadata"]["COMMIT_SHA"], expected_sha);
+            assert_eq!(detail["metadata"][secret_key], "<redacted>");
+            assert_eq!(detail["metadata"]["REPO_URL"], expected_repo);
+        }
     }
 }

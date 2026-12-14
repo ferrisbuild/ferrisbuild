@@ -150,6 +150,30 @@ impl Default for BuildListItem {
     }
 }
 
+/// Counts of builds per [`BuildStatus`] across all builds matching the
+/// non-status filters of a listing query.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildStatusCounts {
+    pub all: usize,
+    pub in_progress: usize,
+    pub success: usize,
+    pub failure: usize,
+    pub interrupted: usize,
+}
+
+impl BuildStatusCounts {
+    /// Increments the total and the bucket for `status`.
+    pub fn record(&mut self, status: BuildStatus) {
+        self.all += 1;
+        match status {
+            BuildStatus::InProgress => self.in_progress += 1,
+            BuildStatus::Success => self.success += 1,
+            BuildStatus::Failure => self.failure += 1,
+            BuildStatus::Interrupted => self.interrupted += 1,
+        }
+    }
+}
+
 /// One page of the build listing, newest first. `next_cursor` is opaque and
 /// absent on the last page.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -157,6 +181,8 @@ pub struct BuildPage {
     pub builds: Vec<BuildListItem>,
     pub next_cursor: Option<String>,
     pub total: usize,
+    #[serde(default)]
+    pub status_counts: BuildStatusCounts,
 }
 
 /// What a build was started with: its command line as typed, the options

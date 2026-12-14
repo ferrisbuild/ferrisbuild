@@ -60,7 +60,10 @@ use tracing::{error, info, warn};
 
 use rbe_bes::archive::Archive;
 use rbe_bes::journal::Journal;
-use rbe_bes::{with_embedded_ui, BesApi, BesConfig, BesService, BesStorage, LiveBus};
+use rbe_bes::{
+    with_embedded_ui_config, BesApi, BesConfig, BesService, BesStorage, GraphRemote, GraphStore,
+    GraphStoreConfig, LiveBus,
+};
 use rbe_core::env::parsed_or;
 use rbe_kube::Kube;
 use rbe_sandbox::sandbox;
@@ -68,14 +71,17 @@ use rbe_sandbox::sandbox;
 use leader::{ElectionConfig, Elector};
 use rbe_core::readiness::Readiness;
 use rbe_core::role::{Role, RoleControl};
-use rbe_core::tenant::TenantCaps;
+use rbe_core::tenant::{Tenant, TenantCaps, TenantCasLimits, TenantCpuLimits};
 use rbe_execution::engine::ExecutionEngine;
+use rbe_execution::quota::TenantCpuQuota;
 use rbe_execution::results::ResultsStore;
 use rbe_execution::scheduler::MultiLevelScheduler;
 use rbe_execution::state_machine::StateMachineManager;
 use rbe_fleet::WorkerRegistry;
 use rbe_metrics::Metrics;
 use rbe_proxy::{ProxyConfig, ProxyState, PullThroughCache};
+use rbe_report::prometheus::PrometheusClient;
+use rbe_report::{parse_node_hourly_rates, ENV_NODE_HOURLY_RATES, ENV_NODE_ONDEMAND_HOURLY_RATES};
 use rbe_storage::cache::action_cache::ActionCacheStore;
 use rbe_storage::cache::action_cache_log::ActionCacheLog;
 use rbe_storage::cache::disk_action_cache::DiskActionCache;
@@ -84,7 +90,7 @@ use rbe_storage::cache::tiered_action_cache::TieredActionCache;
 use rbe_storage::cas::backends::{
     BackfillOutcome, DiskBackend, ObjectStoreBackend, RefreshOutcome, TieredBackend,
 };
-use rbe_storage::cas::SharedCasBackend;
+use rbe_storage::cas::{CasStore, PublicCasConfig, SharedCasBackend};
 
 /// A UI or API request that runs longer than this is answered 408; the
 /// proxy streams large artifacts but every read is bounded well below it.
@@ -150,8 +156,25 @@ pub struct RbeServerConfig {
     pub cas_s3_refresh_after: Option<Duration>,
     /// Interval between two refreshes (`FERRIS_CAS_S3_REFRESH_EVERY_SECS`).
     pub cas_s3_refresh_every: Duration,
+    /// Directory holding isolated per-tenant public CAS subdirectories
+    /// (`FERRIS_PUBLIC_CAS_DIR`, defaults to `<cache_dir>/public-cas`).
+    pub public_cas_dir: Option<String>,
+    /// Per-tenant local disk budget in GiB for public CAS namespaces
+    /// (`FERRIS_PUBLIC_CAS_MAX_SIZE_GB`); `0` uses S3 directly when
+    /// [`Self::public_cas_s3_bucket`] is set.
+    pub public_cas_max_size_gb: u64,
+    /// Separate S3 bucket backing isolated public tenant CAS namespaces
+    /// (`FERRIS_PUBLIC_CAS_S3_BUCKET`).
+    pub public_cas_s3_bucket: Option<String>,
+    /// Optional key prefix under [`Self::public_cas_s3_bucket`]
+    /// (`FERRIS_PUBLIC_CAS_S3_PREFIX`).
+    pub public_cas_s3_prefix: String,
     /// The most actions each tenant runs at once (`FERRIS_TENANT_MAX_RUNNING`).
     pub tenant_caps: TenantCaps,
+    /// Daily UTC CPU-minute quotas per tenant (`FERRIS_TENANT_MAX_CPU_MINUTES_PER_DAY`).
+    pub tenant_cpu_limits: TenantCpuLimits,
+    /// Per-tenant CAS byte quotas (`FERRIS_TENANT_CAS_MAX_BYTES`).
+    pub tenant_cas_limits: TenantCasLimits,
     /// UI bundle served at `/`; `None` serves the API only.
     pub ui_assets: Option<&'static Dir<'static>>,
     /// Journal the BES in [`Self::cas_s3_bucket`] and follow it as a
@@ -189,6 +212,47 @@ fn tenant_caps_from_env() -> TenantCaps {
     caps
 }
 
+/// The daily UTC CPU-minute quotas of `FERRIS_TENANT_MAX_CPU_MINUTES_PER_DAY`,
+/// logging entries that do not parse.
+fn tenant_cpu_limits_from_env() -> TenantCpuLimits {
+    let (limits, invalid) = TenantCpuLimits::parse(
+        &rbe_core::env::var("FERRIS_TENANT_MAX_CPU_MINUTES_PER_DAY").unwrap_or_default(),
+    );
+    if !invalid.is_empty() {
+        warn!(
+            "FERRIS_TENANT_MAX_CPU_MINUTES_PER_DAY: ignoring {:?}; entries are tenant=n or *=n",
+            invalid
+        );
+    }
+    limits
+}
+
+/// The per-tenant CAS byte quotas of `FERRIS_TENANT_CAS_MAX_BYTES`, logging
+/// entries that do not parse.
+fn tenant_cas_limits_from_env() -> TenantCasLimits {
+    let (limits, invalid) = TenantCasLimits::parse(
+        &rbe_core::env::var("FERRIS_TENANT_CAS_MAX_BYTES").unwrap_or_default(),
+    );
+    if !invalid.is_empty() {
+        warn!(
+            "FERRIS_TENANT_CAS_MAX_BYTES: ignoring {:?}; entries are tenant=n or *=n (bytes)",
+            invalid
+        );
+    }
+    limits
+}
+
+/// Parses a comma-separated `nodegroup=rate` environment variable, logging
+/// entries that do not parse.
+fn node_rates_from_env(var: &str) -> std::collections::BTreeMap<String, f64> {
+    let raw = rbe_core::env::var(var).unwrap_or_default();
+    let (rates, invalid) = parse_node_hourly_rates(&raw);
+    if !invalid.is_empty() {
+        warn!("{var}: ignoring {invalid:?}; entries are nodegroup=rate");
+    }
+    rates
+}
+
 impl RbeServerConfig {
     /// Configuration from the `FERRIS_*` environment, with the [`Default`]
     /// values for anything unset.
@@ -211,7 +275,14 @@ impl RbeServerConfig {
             cas_s3_prefix: rbe_core::env::var("FERRIS_CAS_S3_PREFIX").unwrap_or_default(),
             cas_s3_backfill_concurrency: parsed_or("FERRIS_CAS_S3_BACKFILL_CONCURRENCY", 16),
             cas_s3_backfill: parsed_or("FERRIS_CAS_S3_BACKFILL", false),
+            public_cas_dir: rbe_core::env::non_empty("FERRIS_PUBLIC_CAS_DIR"),
+            public_cas_max_size_gb: parsed_or("FERRIS_PUBLIC_CAS_MAX_SIZE_GB", 20),
+            public_cas_s3_bucket: rbe_core::env::non_empty("FERRIS_PUBLIC_CAS_S3_BUCKET"),
+            public_cas_s3_prefix: rbe_core::env::var("FERRIS_PUBLIC_CAS_S3_PREFIX")
+                .unwrap_or_default(),
             tenant_caps: tenant_caps_from_env(),
+            tenant_cpu_limits: tenant_cpu_limits_from_env(),
+            tenant_cas_limits: tenant_cas_limits_from_env(),
             cas_s3_refresh_after: Some(parsed_or(
                 "FERRIS_CAS_S3_REFRESH_AFTER_SECS",
                 20 * 24 * 60 * 60,
@@ -262,7 +333,13 @@ impl Default for RbeServerConfig {
             cas_s3_prefix: String::new(),
             cas_s3_backfill_concurrency: 16,
             cas_s3_backfill: false,
+            public_cas_dir: None,
+            public_cas_max_size_gb: 20,
+            public_cas_s3_bucket: None,
+            public_cas_s3_prefix: String::new(),
             tenant_caps: TenantCaps::default(),
+            tenant_cpu_limits: TenantCpuLimits::default(),
+            tenant_cas_limits: TenantCasLimits::default(),
             cas_s3_refresh_after: Some(Duration::from_secs(20 * 24 * 60 * 60)),
             cas_s3_refresh_every: Duration::from_secs(24 * 60 * 60),
             ui_assets: None,
@@ -283,9 +360,12 @@ impl Default for RbeServerConfig {
 pub struct RbeServer {
     config: RbeServerConfig,
     cas_backend: Arc<DiskBackend>,
-    /// What the services read and write: [`Self::cas_backend`], alone or in
-    /// front of S3.
+    /// What the services read and write for the default namespace:
+    /// [`Self::cas_backend`], alone or in front of S3.
     cas: SharedCasBackend,
+    /// Tenant-partitioned CAS store routing [`Tenant::shared`] to [`Self::cas`]
+    /// and non-shared tenants to isolated public namespaces.
+    cas_store: Arc<CasStore>,
     /// The disk-and-S3 CAS and its S3 tier, when S3 is configured.
     cas_tiers: Option<(Arc<TieredBackend>, Arc<ObjectStoreBackend>)>,
     /// The disk-and-S3 Action Cache and its S3 tier, when S3 is configured.
@@ -302,8 +382,11 @@ pub struct RbeServer {
     worker_registry: Arc<WorkerRegistry>,
     results_store: Arc<ResultsStore>,
     execution_engine: Arc<ExecutionEngine>,
+    auth_state: Arc<auth::AuthState>,
+    cpu_quota: Arc<TenantCpuQuota>,
     bes_config: BesConfig,
     bes_storage: BesStorage,
+    graph_store: Arc<GraphStore>,
     live_bus: LiveBus,
     role: Role,
     role_control: Arc<RoleControl>,
@@ -768,10 +851,72 @@ impl RbeServer {
                 }
             };
 
-        let recorder =
-            execution_service::ActionRecorder::new(action_cache_store.clone(), cas.clone())
-                .with_metrics(metrics.clone())
-                .with_action_cache_log(action_cache_log.clone());
+        let auth_state = Arc::new(auth::AuthState::try_from_env()?);
+        let (public_cas_remote, public_cas_unavailable) = match &config.public_cas_s3_bucket {
+            Some(bucket) => {
+                match ObjectStoreBackend::s3_from_env(bucket, config.public_cas_s3_prefix.clone()) {
+                    Ok(remote) => match remote.check_access().await {
+                        Ok(()) => {
+                            info!(
+                                "Public tenant CAS S3 tier: s3://{}/{}<tenant>/cas/",
+                                bucket, config.public_cas_s3_prefix
+                            );
+                            (Some(Arc::new(remote)), false)
+                        }
+                        Err(e) => {
+                            warn!(
+                            "Public S3 CAS tier s3://{bucket} is not usable ({e}); degrading public tenant CAS while keeping shared CAS available"
+                        );
+                            (None, true)
+                        }
+                    },
+                    Err(e) => {
+                        warn!(
+                        "Failed to initialize public S3 CAS tier s3://{bucket} ({e}); degrading public tenant CAS while keeping shared CAS available"
+                    );
+                        (None, true)
+                    }
+                }
+            }
+            None => (None, false),
+        };
+        let public_cas_dir = if public_cas_unavailable && config.public_cas_max_size_gb == 0 {
+            None
+        } else {
+            Some(
+                config
+                    .public_cas_dir
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(&config.cache_dir).join("public-cas")),
+            )
+        };
+        let public_cas_config = PublicCasConfig {
+            disk_dir: public_cas_dir,
+            disk_max_bytes_per_tenant: config.public_cas_max_size_gb.saturating_mul(1 << 30),
+            remote: public_cas_remote,
+            byte_limits: config.tenant_cas_limits.clone(),
+            dynamic_limit: Some({
+                let auth = auth_state.clone();
+                Arc::new(move |tenant: &Tenant| auth.github_cas_limit_bytes(tenant))
+            }),
+            refresh_after: config.cas_s3_refresh_after,
+            metrics: Some(metrics.clone()),
+        };
+        let cas_store = Arc::new(CasStore::new(cas.clone(), public_cas_config));
+        let cpu_quota = Arc::new(
+            TenantCpuQuota::new(config.tenant_cpu_limits.clone()).with_dynamic_limit({
+                let auth = auth_state.clone();
+                Arc::new(move |tenant: &Tenant| auth.github_cpu_limit_minutes(tenant))
+            }),
+        );
+
+        let recorder = execution_service::ActionRecorder::with_store(
+            action_cache_store.clone(),
+            cas_store.clone(),
+        )
+        .with_metrics(metrics.clone())
+        .with_action_cache_log(action_cache_log.clone());
         let execution_engine = ExecutionEngine::new(
             scheduler.clone(),
             worker_registry.clone(),
@@ -779,7 +924,8 @@ impl RbeServer {
             results_store.clone(),
             Arc::new(recorder),
         )
-        .with_metrics(metrics.clone());
+        .with_metrics(metrics.clone())
+        .with_cpu_quota(cpu_quota.clone());
         let execution_engine = Arc::new(match &elector {
             Some(_) => execution_engine
                 .with_adoption_window(role.watch_leader(), config.execution_adoption_window),
@@ -830,10 +976,19 @@ impl RbeServer {
             });
         }
 
+        let graph_remote = cas_tiers
+            .as_ref()
+            .map(|(_, remote)| GraphRemote::new(remote.store(), remote.prefix()));
+        let graph_store = GraphStore::new(
+            GraphStoreConfig::from_env(PathBuf::from(&config.cache_dir).join("graphs")),
+            graph_remote,
+        );
+
         Ok(Self {
             config,
             cas_backend,
             cas,
+            cas_store,
             cas_tiers,
             action_cache_tiers,
             action_cache,
@@ -846,8 +1001,11 @@ impl RbeServer {
             worker_registry,
             results_store,
             execution_engine,
+            auth_state,
+            cpu_quota,
             bes_config,
             bes_storage,
+            graph_store,
             live_bus,
             role,
             role_control: Arc::new(role_control),
@@ -911,6 +1069,7 @@ impl RbeServer {
             spawn_archiver(durable, self.role.clone());
         }
         spawn_leader_gauge(self.role.clone(), metrics.clone());
+        spawn_graph_catalog_sync(self.graph_store.clone(), self.role.clone(), metrics.clone());
         if let Some(elector) = &self.elector {
             tokio::spawn(
                 elector
@@ -955,29 +1114,48 @@ impl RbeServer {
         if !critical_actions.is_empty() {
             info!("Critical actions: {:?}", critical_actions);
         }
+        let auth_state = self.auth_state.clone();
+        let tenant_disabled: auth::TenantDisabledFn = {
+            let auth = auth_state.clone();
+            Arc::new(move |tenant: &Tenant| auth.is_tenant_disabled(tenant))
+        };
+        let public_tenant: auth::PublicTenantFn = {
+            let auth = auth_state.clone();
+            Arc::new(move |tenant: &Tenant| auth.is_public_tenant(tenant))
+        };
         let cas = self.cas.clone();
+        let cas_store = self.cas_store.clone();
         let action_cache_store = self.action_cache_store.clone();
-        let byte_stream_service = byte_stream::ByteStreamService::new(cas.clone(), metrics.clone());
-        let result_verifier = Arc::new(action_cache_service::ResultVerifier::new(cas.clone()));
+        let byte_stream_service =
+            byte_stream::ByteStreamService::with_store(cas_store.clone(), metrics.clone())
+                .with_tenant_disabled(tenant_disabled.clone());
+        let result_verifier = Arc::new(action_cache_service::ResultVerifier::with_store(
+            cas_store.clone(),
+        ));
         let action_cache_service = action_cache_service::ActionCacheService::with_verifier(
             action_cache_store.clone(),
             result_verifier.clone(),
             metrics.clone(),
         )
-        .with_log(self.action_cache_log.clone());
-        let cas_service = cas_service::CasService::new(cas.clone(), metrics.clone());
-        let execution_service = execution_service::ExecutionService::new(
+        .with_log(self.action_cache_log.clone())
+        .with_tenant_disabled(tenant_disabled.clone());
+        let cas_service = cas_service::CasService::with_store(cas_store.clone(), metrics.clone())
+            .with_tenant_disabled(tenant_disabled.clone());
+        let execution_service = execution_service::ExecutionService::with_store(
             self.scheduler.clone(),
             self.state_manager.clone(),
             action_cache_store,
             self.results_store.clone(),
-            cas.clone(),
+            cas_store.clone(),
         )
         .with_critical_actions(critical_actions)
         .with_verifier(result_verifier)
         .with_metrics(metrics.clone())
         .with_action_cache_log(self.action_cache_log.clone())
-        .with_role(self.role.clone());
+        .with_role(self.role.clone())
+        .with_cpu_quota(self.cpu_quota.clone())
+        .with_tenant_disabled(tenant_disabled.clone())
+        .with_public_tenant(public_tenant);
         let capabilities_service =
             capabilities_service::CapabilitiesService::new(true, metrics.clone());
         let worker_service = worker_service::WorkerServiceImpl::new(
@@ -994,10 +1172,9 @@ impl RbeServer {
             remote_asset_service = remote_asset_service.with_remote_tier(tiered.clone());
         }
 
-        let auth_state = Arc::new(auth::AuthState::from_env());
         let auth_config = auth_state.config();
         info!(
-            "Auth: http={} grpc={} issuer={} allowed_clients={:?} required_role={:?} required_group={:?}",
+            "Auth: http={} grpc={} issuer={} github_issuer={} github_repos={} allowed_clients={:?} required_role={:?} required_group={:?}",
             if auth_config.enabled {
                 "enforced"
             } else {
@@ -1009,6 +1186,14 @@ impl RbeServer {
                 "open"
             },
             auth_config.issuer.as_deref().unwrap_or("none"),
+            auth_config
+                .github_oidc
+                .as_ref()
+                .map_or("none", |gh| gh.issuer.as_str()),
+            auth_config
+                .github_oidc
+                .as_ref()
+                .map_or(0, |gh| gh.repos.len()),
             auth_config.allowed_clients,
             auth_config.required_role,
             auth_config.required_group
@@ -1032,8 +1217,9 @@ impl RbeServer {
             .server_builder()?
             .layer(auth::GrpcAuthLayer::new(auth_state.clone()));
 
-        let mut bes_service =
-            BesService::new(self.bes_storage.clone()).with_role(self.role.clone());
+        let mut bes_service = BesService::new(self.bes_storage.clone())
+            .with_role(self.role.clone())
+            .with_tenant_disabled(tenant_disabled);
         if let Some(journal) = journal {
             bes_service = bes_service.with_journal(journal, self.config.bes_journal_flush);
         }
@@ -1115,7 +1301,9 @@ impl RbeServer {
             Ok(None) => None,
             Ok(Some(config)) => match Kube::in_cluster() {
                 Ok(kube) => {
-                    let sandboxes = Arc::new(sandbox::Sandboxes::new(config, kube));
+                    let sandboxes = Arc::new(
+                        sandbox::Sandboxes::new(config, kube).with_metrics(self.metrics.clone()),
+                    );
                     tokio::spawn(sandbox::reap(sandboxes.clone(), self.role.clone()));
                     Some(sandboxes)
                 }
@@ -1131,18 +1319,23 @@ impl RbeServer {
         };
         let mut bes_api = BesApi::new(self.bes_storage.clone(), self.bes_config.clone())
             .with_leases(warm_leases)
-            .with_cas(cas.clone())
+            .with_cas_store(cas_store)
             .with_workers(self.worker_registry.clone())
-            .with_proxy(self.proxy_cache.clone());
+            .with_proxy(self.proxy_cache.clone())
+            .with_metrics(self.metrics.clone())
+            .with_graph_store(self.graph_store.clone())
+            .with_prometheus(PrometheusClient::from_env())
+            .with_node_hourly_rates(node_rates_from_env(ENV_NODE_HOURLY_RATES))
+            .with_node_ondemand_hourly_rates(node_rates_from_env(ENV_NODE_ONDEMAND_HOURLY_RATES));
         if let Some((_, remote)) = &self.cas_tiers {
             bes_api = bes_api.with_blob_store(remote.clone());
         }
         if let Some(sandboxes) = sandboxes {
             bes_api = bes_api.with_sandboxes(sandboxes);
         }
-        let mut http = probes::router(metrics.clone(), readiness)
+        let mut unary = probes::router(metrics.clone(), readiness)
             .merge(rbe_proxy::router(proxy_state))
-            .merge(bes_api.router())
+            .merge(bes_api.unary_router())
             .merge(rbe_bes::live::router(
                 self.live_bus.clone(),
                 self.worker_registry.clone(),
@@ -1156,18 +1349,15 @@ impl RbeServer {
                 metrics.clone(),
             ));
         if let Some(assets) = self.config.ui_assets {
-            http = with_embedded_ui(http, assets);
+            let auth = auth_state.clone();
+            unary = with_embedded_ui_config(unary, assets, Arc::new(move || auth.has_public_bes()));
         }
-        http = http
-            .layer(axum::middleware::from_fn_with_state(
-                auth_state,
-                auth::auth_middleware,
-            ))
-            .layer(TimeoutLayer::with_status_code(
-                axum::http::StatusCode::REQUEST_TIMEOUT,
-                Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS),
-            ))
-            .layer(CatchPanicLayer::new());
+        let http = http_router(
+            unary,
+            bes_api.streaming_router(),
+            auth_state,
+            Duration::from_secs(HTTP_REQUEST_TIMEOUT_SECS),
+        );
         let listener = tokio::net::TcpListener::bind(http_addr).await?;
         info!(
             "HTTP server listening on http://{} (BES API, UI, proxy, metrics, probes)",
@@ -1361,6 +1551,41 @@ fn spawn_leader_gauge(role: Role, metrics: Arc<Metrics>) {
     });
 }
 
+fn spawn_graph_catalog_sync(graph_store: Arc<GraphStore>, role: Role, metrics: Arc<Metrics>) {
+    let notify_store = Arc::clone(&graph_store);
+    let notify_metrics = Arc::clone(&metrics);
+    tokio::spawn(async move {
+        let notify = notify_store.reload_notifier();
+        loop {
+            notify.notified().await;
+            let stats = notify_store.stats();
+            notify_metrics.record_graph_stats(stats.workspace_count, stats.memory_bytes);
+        }
+    });
+
+    let mut leader = role.watch_leader();
+    tokio::spawn(async move {
+        if let Err(err) = graph_store.sync_from_disk().await {
+            warn!("initial local graph catalog scan failed: {}", err);
+        }
+        let stats = graph_store.stats();
+        metrics.record_graph_stats(stats.workspace_count, stats.memory_bytes);
+        loop {
+            let leads = *leader.borrow_and_update();
+            if leads {
+                if let Err(err) = graph_store.sync_from_remote().await {
+                    warn!("graph catalog sync from remote failed: {}", err);
+                }
+                let stats = graph_store.stats();
+                metrics.record_graph_stats(stats.workspace_count, stats.memory_bytes);
+            }
+            if leader.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
 /// Waits until no execution is queued or running, or `deadline` passes.
 async fn drain_executions(
     scheduler: &MultiLevelScheduler,
@@ -1459,6 +1684,28 @@ async fn shutdown_signal() {
     }
 }
 
+/// Assembles the server's HTTP router: bounded routes stay under
+/// [`TimeoutLayer`], streaming routes bypass the unary timeout, and both share
+/// authentication and panic protection.
+fn http_router(
+    unary: axum::Router,
+    streaming: axum::Router,
+    auth_state: Arc<auth::AuthState>,
+    timeout: Duration,
+) -> axum::Router {
+    unary
+        .layer(TimeoutLayer::with_status_code(
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            timeout,
+        ))
+        .merge(streaming)
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            auth::auth_middleware,
+        ))
+        .layer(CatchPanicLayer::new())
+}
+
 /// Flattens a listener task's join result into a single error message.
 fn join_outcome<E: std::fmt::Display>(
     result: Result<Result<(), E>, tokio::task::JoinError>,
@@ -1497,5 +1744,110 @@ async fn drain<E: std::fmt::Display>(name: &str, task: JoinHandle<Result<(), E>>
             "{} server still draining after {}s; exiting anyway",
             name, SHUTDOWN_DRAIN_SECS
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use axum::routing::get;
+    use bytes::Bytes;
+    use tower::ServiceExt;
+
+    fn auth_state(enabled: bool) -> Arc<auth::AuthState> {
+        Arc::new(auth::AuthState::new(auth::AuthConfig {
+            enabled,
+            grpc_enabled: false,
+            issuer: None,
+            allowed_clients: Vec::new(),
+            required_role: None,
+            required_group: None,
+            static_tokens: vec!["valid-token".to_string()],
+            readonly_tokens: Vec::new(),
+            worker_tokens: Vec::new(),
+            tenancy: rbe_core::tenant::TenancyConfig::default(),
+            sandbox_role: None,
+            claims: auth::ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: Vec::new(),
+        }))
+    }
+
+    #[tokio::test]
+    async fn streaming_routes_bypass_unary_timeout_while_keeping_auth() {
+        let unary = axum::Router::new().route(
+            "/api/slow",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                "late"
+            }),
+        );
+        let streaming = axum::Router::new().route(
+            "/api/sandboxes/s0/log",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                let chunks = futures::stream::unfold(0_u8, |step| async move {
+                    match step {
+                        0 => Some((Ok::<Bytes, std::io::Error>(Bytes::from_static(b"a\n")), 1)),
+                        1 => {
+                            tokio::time::sleep(Duration::from_millis(120)).await;
+                            Some((Ok(Bytes::from_static(b"b\n")), 2))
+                        }
+                        _ => None,
+                    }
+                });
+                Body::from_stream(chunks)
+            }),
+        );
+        let router = http_router(
+            unary,
+            streaming,
+            auth_state(true),
+            Duration::from_millis(80),
+        );
+
+        let unauth = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sandboxes/s0/log")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let timed_out = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/slow")
+                    .header(header::AUTHORIZATION, "Bearer valid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(timed_out.status(), StatusCode::REQUEST_TIMEOUT);
+
+        let streamed = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/sandboxes/s0/log")
+                    .header(header::AUTHORIZATION, "Bearer valid-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(streamed.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(streamed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"a\nb\n");
     }
 }

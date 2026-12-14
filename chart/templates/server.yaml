@@ -57,6 +57,16 @@ spec:
               value: /data/bes
             - name: FERRIS_CACHE_MAX_SIZE_GB
               value: {{ .cacheMaxSizeGB | quote }}
+            {{- with $.Values.graph }}
+            {{- with .maxMemoryMb }}
+            - name: FERRIS_GRAPH_MAX_MEMORY_MB
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .maxWorkspacesPerTenant }}
+            - name: FERRIS_GRAPH_MAX_WORKSPACES_PER_TENANT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             - name: FERRIS_LEADER_LEASE
               value: {{ $fullname }}
             - name: FERRIS_LEADER_POD_SELECTOR
@@ -195,6 +205,10 @@ spec:
             - name: FERRIS_PREFETCH_REPO
               value: {{ . | quote }}
             {{- end }}
+            {{- if .lazyBlocks }}
+            - name: FERRIS_PREFETCH_LAZY_BLOCKS
+              value: "1"
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- with $.Values.sandboxes }}
@@ -214,6 +228,27 @@ spec:
             {{- with .maxTtlSecs }}
             - name: FERRIS_SANDBOX_MAX_TTL_SECS
               value: {{ . | quote }}
+            {{- end }}
+            {{- with .runCpu }}
+            - name: FERRIS_SANDBOX_RUN_CPU
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .pools }}
+            - name: FERRIS_SANDBOX_POOLS
+              value: {{ toJson . | quote }}
+            {{- end }}
+            {{- with .quotas }}
+            - name: FERRIS_SANDBOX_QUOTAS
+              {{- if kindIs "string" . }}
+              value: {{ . | quote }}
+              {{- else }}
+              {{- $quotas := . }}
+              {{- $entries := list }}
+              {{- range $k := keys $quotas | sortAlpha }}
+              {{- $entries = append $entries (printf "%s=%v" $k (index $quotas $k)) }}
+              {{- end }}
+              value: {{ join "," $entries | quote }}
+              {{- end }}
             {{- end }}
             {{- end }}
             {{- end }}

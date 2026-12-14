@@ -16,7 +16,7 @@ Bazel is the only client it is designed and tested against.
 | `ferris-cli`    | Authenticated access from a laptop: OIDC login, Bazel credential helper and a local MCP server. |
 | `ferris-ci`     | CI over Radicle patches, run in FerrisRBE sandboxes. |
 
-Everything targets Linux on arm64.
+The container images (`ferris-server` and `ferris-worker`) are multi-platform (`linux/amd64` and `linux/arm64`). Release archives and warm CI jobs (CRIU) target Linux on `arm64`.
 
 ## Install
 
@@ -45,8 +45,8 @@ for this repository itself.
 [docs/architecture.md](docs/architecture.md) is the map: how the pieces fit,
 the principles behind them, and their limits.
 [docs/reapi.md](docs/reapi.md), [docs/snapshot.md](docs/snapshot.md),
-[docs/sandboxes.md](docs/sandboxes.md), [docs/tenancy.md](docs/tenancy.md) and
-[docs/mcp.md](docs/mcp.md) cover each part.
+[docs/sandboxes.md](docs/sandboxes.md), [docs/tenancy.md](docs/tenancy.md),
+[docs/graph.md](docs/graph.md) and [docs/mcp.md](docs/mcp.md) cover each part.
 
 ## License
 

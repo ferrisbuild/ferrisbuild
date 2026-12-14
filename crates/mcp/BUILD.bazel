@@ -12,6 +12,7 @@ rust_library(
         "//crates/fleet",
         "//crates/metrics",
         "//crates/proxy",
+        "//crates/report",
         "//crates/storage",
         "//:tls_roots",
         "@rbe_crates//:axum",

@@ -21,13 +21,15 @@ use rbe_proto::build::bazel::remote::execution::v2::{
 };
 use rbe_proto::google::rpc::Status as RpcStatus;
 
+use super::auth::TenantDisabledFn;
 use super::capabilities_service::MAX_BATCH_TOTAL_SIZE_BYTES;
 use super::compression::{self, Compressor};
 use bytes::Bytes;
 use prost::Message;
+use rbe_core::tenant::cas_request_tenant;
 use rbe_core::types::DigestInfo;
 use rbe_metrics::Metrics;
-use rbe_storage::cas::{CasBackend, CasError, CasResult};
+use rbe_storage::cas::{CasBackend, CasError, CasResult, CasStore, SharedCasBackend};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
@@ -50,15 +52,32 @@ fn rpc_status(code: Code, message: impl Into<String>) -> Option<RpcStatus> {
     })
 }
 
-/// `ContentAddressableStorage` over the shared [`CasBackend`].
+/// `ContentAddressableStorage` over a tenant-partitioned [`CasStore`].
 pub struct CasService {
-    backend: Arc<dyn CasBackend>,
+    cas: Arc<CasStore>,
     metrics: Arc<Metrics>,
+    tenant_disabled: Option<TenantDisabledFn>,
 }
 
 impl CasService {
     pub fn new(backend: Arc<dyn CasBackend>, metrics: Arc<Metrics>) -> Self {
-        Self { backend, metrics }
+        Self::with_store(Arc::new(CasStore::shared_only(backend)), metrics)
+    }
+
+    /// `ContentAddressableStorage` routing each caller to its isolated
+    /// [`CasStore`] namespace.
+    pub fn with_store(cas: Arc<CasStore>, metrics: Arc<Metrics>) -> Self {
+        Self {
+            cas,
+            metrics,
+            tenant_disabled: None,
+        }
+    }
+
+    /// Rejects CAS writes for any tenant disabled by the live kill switch.
+    pub fn with_tenant_disabled(mut self, check: TenantDisabledFn) -> Self {
+        self.tenant_disabled = Some(check);
+        self
     }
 
     /// The tonic server for this service, with message limits of
@@ -80,13 +99,15 @@ impl CasService {
     }
 
     /// The gRPC status for a CAS failure: missing blobs are `NOT_FOUND`,
-    /// digest problems `INVALID_ARGUMENT`, everything else `INTERNAL`.
+    /// digest problems `INVALID_ARGUMENT`, quota exhaustion
+    /// `RESOURCE_EXHAUSTED`, everything else `INTERNAL`.
     fn to_status(err: CasError) -> Status {
         match err {
             CasError::NotFound(_) | CasError::MissingBlob(_) => Status::not_found(err.to_string()),
             CasError::Io(e) => Status::internal(format!("IO error: {}", e)),
             CasError::DigestMismatch { .. } => Status::invalid_argument(err.to_string()),
             CasError::InvalidDigest(_) => Status::invalid_argument(err.to_string()),
+            CasError::QuotaExceeded { .. } => Status::resource_exhausted(err.to_string()),
             _ => Status::internal(err.to_string()),
         }
     }
@@ -95,12 +116,16 @@ impl CasService {
     /// Every `Directory` reachable from `root`, breadth-first, each once.
     /// Children missing from the CAS are left out, as REAPI allows; a missing
     /// root is `NOT_FOUND`.
-    async fn collect_tree(&self, root: DigestInfo) -> Result<Vec<Directory>, Status> {
+    async fn collect_tree(
+        &self,
+        backend: &SharedCasBackend,
+        root: DigestInfo,
+    ) -> Result<Vec<Directory>, Status> {
         let mut directories = Vec::new();
         let mut seen = HashSet::from([root]);
         let mut pending = VecDeque::from([root]);
         while let Some(digest) = pending.pop_front() {
-            let Some(bytes) = self.backend.read(&digest).await.map_err(Self::to_status)? else {
+            let Some(bytes) = backend.read(&digest).await.map_err(Self::to_status)? else {
                 if digest == root {
                     return Err(Status::not_found(format!(
                         "root directory {digest} not found"
@@ -153,8 +178,8 @@ impl CasService {
     }
 
     async fn update_cas_stats(&self) {
-        let size = self.backend.size_bytes();
-        let entries = self.backend.count_entries().await;
+        let size = self.cas.shared().size_bytes();
+        let entries = self.cas.shared().count_entries().await;
         self.metrics.record_cas_stats(size, entries);
     }
 }
@@ -167,17 +192,22 @@ impl ContentAddressableStorage for CasService {
     ) -> Result<Response<FindMissingBlobsResponse>, Status> {
         let start = Instant::now();
         let method = "FindMissingBlobs";
+        let tenant = cas_request_tenant(&request, &request.get_ref().instance_name)?;
         let req = request.into_inner();
         let requested_count = req.blob_digests.len();
 
         let result: Result<Response<FindMissingBlobsResponse>, Status> = async move {
+            let backend = self
+                .cas
+                .for_tenant(&tenant)
+                .await
+                .map_err(Self::to_status)?;
             let digest_infos: Vec<DigestInfo> = req
                 .blob_digests
                 .iter()
                 .map(Self::to_digest_info)
                 .collect::<Result<Vec<_>, _>>()?;
-            let missing_infos = self
-                .backend
+            let missing_infos = backend
                 .find_missing(&digest_infos)
                 .await
                 .map_err(Self::to_status)?;
@@ -219,6 +249,21 @@ impl ContentAddressableStorage for CasService {
     ) -> Result<Response<BatchUpdateBlobsResponse>, Status> {
         let start = Instant::now();
         let method = "BatchUpdateBlobs";
+        let tenant = cas_request_tenant(&request, &request.get_ref().instance_name)?;
+        if self
+            .tenant_disabled
+            .as_ref()
+            .is_some_and(|disabled| disabled(&tenant))
+        {
+            return Err(Status::permission_denied(format!(
+                "tenant {tenant} is disabled by kill switch"
+            )));
+        }
+        let backend = self
+            .cas
+            .for_tenant(&tenant)
+            .await
+            .map_err(Self::to_status)?;
         let req = request.into_inner();
 
         let mut ordered_digests = Vec::with_capacity(req.requests.len());
@@ -241,7 +286,7 @@ impl ContentAddressableStorage for CasService {
         }
 
         let responses: Vec<batch_update_blobs_response::Response> =
-            match self.backend.batch_write(&items).await {
+            match backend.batch_write(&items).await {
                 Ok(batch_results) => {
                     let result_by_hash: HashMap<String, CasResult<()>> = batch_results
                         .into_iter()
@@ -255,6 +300,9 @@ impl ContentAddressableStorage for CasService {
                                     rpc_status(Code::InvalidArgument, refused[&hash].clone())
                                 }
                                 Some(Ok(())) => rpc_status(Code::Ok, String::new()),
+                                Some(Err(e @ CasError::QuotaExceeded { .. })) => {
+                                    rpc_status(Code::ResourceExhausted, e.to_string())
+                                }
                                 Some(Err(e)) => {
                                     tracing::error!("Failed to write blob {}: {}", hash, e);
                                     rpc_status(Code::InvalidArgument, e.to_string())
@@ -307,6 +355,12 @@ impl ContentAddressableStorage for CasService {
     ) -> Result<Response<BatchReadBlobsResponse>, Status> {
         let start = Instant::now();
         let method = "BatchReadBlobs";
+        let tenant = cas_request_tenant(&request, &request.get_ref().instance_name)?;
+        let backend = self
+            .cas
+            .for_tenant(&tenant)
+            .await
+            .map_err(Self::to_status)?;
         let req = request.into_inner();
         let accepts_zstd = req.acceptable_compressors.contains(&compression::ZSTD);
 
@@ -364,8 +418,7 @@ impl ContentAddressableStorage for CasService {
             }
         };
 
-        let responses: Vec<batch_read_blobs_response::Response> = match self
-            .backend
+        let responses: Vec<batch_read_blobs_response::Response> = match backend
             .batch_read(&digest_infos)
             .await
         {
@@ -428,6 +481,12 @@ impl ContentAddressableStorage for CasService {
     ) -> Result<Response<ReceiverStream<Result<GetTreeResponse, Status>>>, Status> {
         let start = Instant::now();
         let method = "GetTree";
+        let tenant = cas_request_tenant(&request, &request.get_ref().instance_name)?;
+        let backend = self
+            .cas
+            .for_tenant(&tenant)
+            .await
+            .map_err(Self::to_status)?;
         let req = request.into_inner();
 
         let root = req
@@ -446,7 +505,7 @@ impl ContentAddressableStorage for CasService {
             .filter(|&size| size > 0)
             .unwrap_or(DEFAULT_TREE_PAGE_SIZE);
 
-        let directories = match self.collect_tree(root).await {
+        let directories = match self.collect_tree(&backend, root).await {
             Ok(directories) => directories,
             Err(status) => {
                 self.metrics
@@ -533,7 +592,8 @@ mod tests {
         };
         let info = CasService::to_digest_info(&digest).unwrap();
         service
-            .backend
+            .cas
+            .shared()
             .write(&info, Bytes::from(bytes))
             .await
             .unwrap();

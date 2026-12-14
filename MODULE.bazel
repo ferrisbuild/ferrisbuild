@@ -16,6 +16,7 @@ bazel_dep(name = "rules_rust", version = "0.70.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "rules_vite", version = "0.1.0")
 bazel_dep(name = "llvm", version = "0.8.24")
+bazel_dep(name = "zstd", version = "1.5.7")
 
 local_path_override(
     module_name = "criu",
@@ -26,7 +27,10 @@ git_override(
     module_name = "rules_vite",
     commit = "e6e285a359075565614894f41afd7699ad36a327",
     patch_strip = 1,
-    patches = ["//third_party/patches:rules_vite-0001-vite-build-in-a-dependency-module.patch"],
+    patches = [
+        "//third_party/patches:rules_vite-0001-vite-build-in-a-dependency-module.patch",
+        "//third_party/patches:rules_vite-0002-vitest-test-in-a-dependency-module.patch",
+    ],
     remote = "https://github.com/xangcastle/rules_vite.git",
 )
 
@@ -388,7 +392,15 @@ crate.annotation(
         "opt-level=3",
     ],
 )
+crate.annotation(
+    crate = "zstd-sys",
+    gen_build_script = "off",
+    repositories = ["rbe_crates"],
+    deps = ["@zstd"],
+)
 use_repo(crate, "rbe_crates")
+
+inject_repo(crate, "zstd")
 
 npm = use_extension("@aspect_rules_js//npm:extensions.bzl", "npm")
 npm.npm_translate_lock(

@@ -10,6 +10,8 @@ import {
 import { live, type LiveStatus } from "../lib/live";
 import type {
   BuildEvent,
+  BuildStatus,
+  BuildStatusCounts,
   BuildSummary,
   FailedAction,
   GlobalStats,
@@ -39,41 +41,76 @@ const RUNNING_LIMIT = 500;
  * current from the `builds` topic. `loadMore` appends the next page; the
  * server pages by cursor.
  */
-export function useLiveBuilds(pageSize = 50) {
+export function useLiveBuilds(
+  pageSize = 50,
+  status?: BuildStatus,
+  filters?: { tenant?: string; commit?: string },
+) {
+  const tenant = filters?.tenant;
+  const commit = filters?.commit;
   const [builds, setBuilds] = useState<BuildSummary[]>([]);
   const [running, setRunning] = useState<BuildSummary[]>([]);
   const [total, setTotal] = useState(0);
+  const [statusCounts, setStatusCounts] = useState<BuildStatusCounts | null>(
+    null,
+  );
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [stats, setStats] = useState<GlobalStats | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestRef = useRef(0);
+  const seenStatusRef = useRef(new Map<string, BuildStatus>());
 
-  const snapshot = useCallback(async () => {
+  /** Reloads the REST snapshot; `quiet` (a resync) keeps the current list on screen. */
+  const snapshot = useCallback(async (quiet = false) => {
+    const requestId = ++requestRef.current;
+    if (!quiet) setLoading(true);
+    setLoadingMore(false);
     try {
       const [page, runningPage, statsData] = await Promise.all([
-        getBuilds({ limit: pageSize }),
-        getBuilds({ limit: RUNNING_LIMIT, status: "in_progress" }),
+        getBuilds({ limit: pageSize, status, tenant, commit }),
+        getBuilds({ limit: RUNNING_LIMIT, status: "in_progress", tenant, commit }),
         getStats(),
       ]);
+      if (requestId !== requestRef.current) return;
+      const seen = new Map<string, BuildStatus>();
+      for (const item of page.builds) seen.set(item.invocation_id, item.status);
+      for (const item of runningPage.builds) {
+        seen.set(item.invocation_id, item.status);
+      }
+      seenStatusRef.current = seen;
       setBuilds(page.builds);
       setRunning(runningPage.builds);
       setTotal(page.total);
+      setStatusCounts(page.status_counts ?? null);
       setNextCursor(page.next_cursor ?? null);
       setStats(statsData);
       setError(null);
     } catch (err) {
+      if (requestId !== requestRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load builds");
     } finally {
-      setLoading(false);
+      if (requestId === requestRef.current) setLoading(false);
     }
-  }, [pageSize]);
+  }, [pageSize, status, tenant, commit]);
 
   const loadMore = useCallback(async () => {
     if (!nextCursor || loadingMore) return;
+    const requestId = requestRef.current;
     setLoadingMore(true);
     try {
-      const page = await getBuilds({ limit: pageSize, cursor: nextCursor });
+      const page = await getBuilds({
+        limit: pageSize,
+        cursor: nextCursor,
+        status,
+        tenant,
+        commit,
+      });
+      if (requestId !== requestRef.current) return;
+      for (const item of page.builds) {
+        seenStatusRef.current.set(item.invocation_id, item.status);
+      }
       setBuilds((list) => {
         const known = new Set(list.map((b) => b.invocation_id));
         return [
@@ -82,36 +119,57 @@ export function useLiveBuilds(pageSize = 50) {
         ];
       });
       setTotal(page.total);
+      if (page.status_counts) setStatusCounts(page.status_counts);
       setNextCursor(page.next_cursor ?? null);
     } catch (err) {
+      if (requestId !== requestRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load builds");
     } finally {
-      setLoadingMore(false);
+      if (requestId === requestRef.current) setLoadingMore(false);
     }
-  }, [nextCursor, loadingMore, pageSize]);
+  }, [nextCursor, loadingMore, pageSize, status, tenant, commit]);
 
   useEffect(() => {
     snapshot();
     return live.subscribe("builds", (event: LiveEvent) => {
       if (event.type === "build_updated") {
         const { build } = event;
-        setBuilds((list) => upsertBuild(list, build));
+        if (tenant && build.tenant !== tenant) return;
+        if (commit && build.metadata?.COMMIT_SHA !== commit) return;
+        const previous = seenStatusRef.current.get(build.invocation_id);
+        seenStatusRef.current.set(build.invocation_id, build.status);
+        setBuilds((list) =>
+          !status || build.status === status
+            ? upsertBuild(list, build)
+            : list.filter((b) => b.invocation_id !== build.invocation_id),
+        );
         setRunning((list) =>
           build.status === "in_progress"
             ? upsertBuild(list, build)
             : list.filter((b) => b.invocation_id !== build.invocation_id),
         );
+        if (previous !== build.status) {
+          const requestId = requestRef.current;
+          getBuilds({ limit: 1, status, tenant, commit })
+            .then((page) => {
+              if (requestId !== requestRef.current) return;
+              setTotal(page.total);
+              if (page.status_counts) setStatusCounts(page.status_counts);
+            })
+            .catch(() => {});
+        }
         if (build.status !== "in_progress") getStats().then(setStats);
       } else if (event.type === "resync") {
-        snapshot();
+        snapshot(true);
       }
     });
-  }, [snapshot]);
+  }, [snapshot, status, tenant, commit]);
 
   return {
     builds,
     running,
     total,
+    statusCounts,
     hasMore: nextCursor !== null,
     loadMore,
     loadingMore,

@@ -12,7 +12,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/shadcn/ui/card";
-import StatusBadge from "./StatusBadge";
+import StatusBadge, { buildStatus } from "./StatusBadge";
 import { BuildOrigin, invocationTitle } from "./BuildMeta";
 
 /**
@@ -55,7 +55,7 @@ export default function LiveBuildCard({ build }: { build: BuildSummary }) {
             <TimerIcon className="size-3.5" />
             {formatElapsed(build.start_time, now)}
           </span>
-          <StatusBadge status={build.status} />
+          <StatusBadge status={buildStatus(build)} />
         </CardAction>
       </CardHeader>
       <div className="flex gap-4 border-b bg-muted/40 px-6 py-2 text-xs text-muted-foreground tabular-nums">

@@ -1,10 +1,15 @@
 //! Authentication of the HTTP and gRPC surfaces.
 //!
-//! Both accept the same credentials: a configured static token, or an RS256
-//! access token issued by the OpenID Connect issuer in `FERRIS_OIDC_ISSUER`
-//! (or, for one more release, the Keycloak realm in `RBE_KEYCLOAK_URL` and
-//! `RBE_KEYCLOAK_REALM`), whose signing keys come from the `jwks_uri` of its
-//! discovery document. Without an issuer only static tokens are accepted.
+//! Both accept the same primary credentials: a configured static token, or an
+//! RS256 access token issued by the OpenID Connect issuer in
+//! `FERRIS_OIDC_ISSUER` (or, for one more release, the Keycloak realm in
+//! `RBE_KEYCLOAK_URL` and `RBE_KEYCLOAK_REALM`), whose signing keys come from
+//! the `jwks_uri` of its discovery document. When `FERRIS_GITHUB_OIDC_CONFIG`
+//! is configured, gRPC also accepts RS256 GitHub Actions OIDC tokens matching
+//! the configured `audience` and numeric repository allowlist; GitHub tokens
+//! are strictly gRPC-only (refused on HTTP with `403`) and limited to an
+//! explicit REAPI + BES allowlist. Without any issuer only static tokens are
+//! accepted.
 //!
 //! - HTTP (`FERRIS_AUTH_ENABLED`): `/api/*` and `/mcp` are protected. Probes
 //!   (`/healthz`, `/readyz`, `/metrics`), the pull-through proxy and the SPA
@@ -31,6 +36,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -38,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use axum::{
     extract::{Request, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -51,8 +57,10 @@ use tonic::body::BoxBody;
 use tracing::{debug, info, warn};
 
 use crate::server::audit;
-use rbe_core::principal::{Principal, Role};
-use rbe_core::tenant::{Membership, TenancyConfig};
+use anyhow::Context as _;
+use rbe_core::github_oidc::{GitHubClaims, GitHubOidcConfig, GitHubPolicyError};
+use rbe_core::principal::{IssuerKind, Principal, Role, WorkerPool};
+use rbe_core::tenant::{Membership, TenancyConfig, Tenant};
 
 /// Minimum spacing between JWKS fetches. A token signed with an unknown key
 /// triggers at most one refetch per interval, so a flood of forged `kid`s
@@ -75,6 +83,35 @@ const WORKER_PATH_PREFIXES: &[&str] = &[
     WORKER_SERVICE_PREFIX,
     "/build.bazel.remote.execution.v2.ContentAddressableStorage/",
     "/google.bytestream.ByteStream/",
+];
+
+/// Read-only REAPI methods reachable by [`Role::ReadOnly`] and GitHub Actions
+/// OIDC credentials.
+const CACHE_READ_PATHS: &[&str] = &[
+    "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+    "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+    "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+    "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs",
+    "/build.bazel.remote.execution.v2.ContentAddressableStorage/GetTree",
+    "/google.bytestream.ByteStream/Read",
+];
+
+/// Minimum interval between disk checks when reloading
+/// `FERRIS_GITHUB_OIDC_CONFIG` in place for live kill-switch and quota updates.
+const GITHUB_CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Write, execution, and BES methods reachable by trusted GitHub Actions OIDC
+/// credentials (`Role::Client` and `Role::Developer`); `UpdateActionResult` is
+/// granted separately to `Role::Client` only. `build.bazel.remote.asset.v1.*`,
+/// `WorkerService/*`, and any future service stay denied by default.
+const GITHUB_EXEC_AND_WRITE_PATHS: &[&str] = &[
+    "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+    "/google.bytestream.ByteStream/Write",
+    "/google.bytestream.ByteStream/QueryWriteStatus",
+    "/build.bazel.remote.execution.v2.Execution/Execute",
+    "/build.bazel.remote.execution.v2.Execution/WaitExecution",
+    "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream",
+    "/google.devtools.build.v1.PublishBuildEvent/PublishLifecycleEvent",
 ];
 
 /// How long a Keycloak token stays trusted after its signature was verified,
@@ -120,6 +157,16 @@ pub struct AuthConfig {
     pub sandbox_role: Option<String>,
     /// Where the issuer's tokens carry roles, groups, client and user.
     pub claims: ClaimMapping,
+    /// Optional GitHub Actions OIDC issuer and repository policy loaded from
+    /// `FERRIS_GITHUB_OIDC_CONFIG`.
+    pub github_oidc: Option<GitHubOidcConfig>,
+    /// File path of `FERRIS_GITHUB_OIDC_CONFIG` when loaded from disk, polled
+    /// for live kill-switch and quota updates without restarting the server.
+    pub github_oidc_path: Option<PathBuf>,
+    /// Tenants whose BES data is readable anonymously (read-only) over HTTP,
+    /// from `FERRIS_PUBLIC_BES_TENANTS` (merged with `public_bes: true` entries
+    /// in `FERRIS_GITHUB_OIDC_CONFIG`).
+    pub public_bes_tenants: Vec<Tenant>,
 }
 
 /// Where an issuer's access tokens carry what the server reads, from
@@ -218,8 +265,24 @@ fn comma_separated(list: &str) -> Vec<String> {
         .collect()
 }
 
+/// Combines `FERRIS_AUTH_WORKER_TOKENS` with any optional raw tokens from
+/// `FERRIS_AUTH_PUBLIC_WORKER_TOKEN` (bound to the `@public` worker pool).
+fn combine_worker_tokens(worker_tokens_raw: &str, public_worker_token_raw: &str) -> Vec<String> {
+    let mut tokens = comma_separated(worker_tokens_raw);
+    for token in comma_separated(public_worker_token_raw) {
+        if token.starts_with('@') {
+            tokens.push(token);
+        } else {
+            tokens.push(format!("@public:{token}"));
+        }
+    }
+    tokens
+}
+
 impl AuthConfig {
-    pub fn from_env() -> Self {
+    /// Loads [`AuthConfig`] from the process environment, failing if
+    /// `FERRIS_GITHUB_OIDC_CONFIG` is set but unreadable or invalid.
+    pub fn try_from_env() -> anyhow::Result<Self> {
         let flag = |name: &str| {
             rbe_core::env::var(name)
                 .map(|v| v == "true" || v == "1")
@@ -241,8 +304,10 @@ impl AuthConfig {
         let required_group = non_blank("FERRIS_AUTH_REQUIRED_GROUP");
         let static_tokens =
             comma_separated(&rbe_core::env::var("FERRIS_AUTH_STATIC_TOKENS").unwrap_or_default());
-        let worker_tokens =
-            comma_separated(&rbe_core::env::var("FERRIS_AUTH_WORKER_TOKENS").unwrap_or_default());
+        let worker_tokens = combine_worker_tokens(
+            &rbe_core::env::var("FERRIS_AUTH_WORKER_TOKENS").unwrap_or_default(),
+            &rbe_core::env::var("FERRIS_AUTH_PUBLIC_WORKER_TOKEN").unwrap_or_default(),
+        );
         let readonly_tokens =
             comma_separated(&rbe_core::env::var("FERRIS_AUTH_READONLY_TOKENS").unwrap_or_default());
         let (tenancy, invalid) = TenancyConfig::from_env();
@@ -251,10 +316,30 @@ impl AuthConfig {
                 "FERRIS_TENANT_GROUPS: skipping entries that are not <group>=<tenant>: {invalid:?}"
             );
         }
-        Self {
+        let issuer = issuer.map(|issuer| issuer.url);
+        let github_oidc_path = non_blank("FERRIS_GITHUB_OIDC_CONFIG").map(PathBuf::from);
+        let github_oidc = match &github_oidc_path {
+            Some(path) => Some(load_github_oidc_config(
+                &path.to_string_lossy(),
+                issuer.as_deref(),
+            )?),
+            None => None,
+        };
+        let mut public_bes_tenants = Vec::new();
+        for entry in
+            comma_separated(&rbe_core::env::var("FERRIS_PUBLIC_BES_TENANTS").unwrap_or_default())
+        {
+            match Tenant::parse(&entry) {
+                Some(tenant) => public_bes_tenants.push(tenant),
+                None => warn!("FERRIS_PUBLIC_BES_TENANTS: skipping invalid tenant {entry:?}"),
+            }
+        }
+        public_bes_tenants.sort();
+        public_bes_tenants.dedup();
+        Ok(Self {
             enabled,
             grpc_enabled,
-            issuer: issuer.map(|issuer| issuer.url),
+            issuer,
             allowed_clients,
             required_role,
             required_group,
@@ -264,8 +349,37 @@ impl AuthConfig {
             tenancy,
             sandbox_role: non_blank("FERRIS_SANDBOX_ROLE"),
             claims: ClaimMapping::from_env(),
-        }
+            github_oidc,
+            github_oidc_path,
+            public_bes_tenants,
+        })
     }
+
+    pub fn from_env() -> Self {
+        Self::try_from_env().expect("invalid auth configuration")
+    }
+}
+
+/// Reads and validates a [`GitHubOidcConfig`] JSON file from `path`, refusing
+/// an issuer URL that collides with the primary OIDC issuer.
+fn load_github_oidc_config(
+    path: &str,
+    primary_issuer: Option<&str>,
+) -> anyhow::Result<GitHubOidcConfig> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading FERRIS_GITHUB_OIDC_CONFIG from {path}"))?;
+    let config: GitHubOidcConfig = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing FERRIS_GITHUB_OIDC_CONFIG from {path}"))?;
+    config
+        .validate()
+        .with_context(|| format!("validating FERRIS_GITHUB_OIDC_CONFIG from {path}"))?;
+    if primary_issuer.is_some_and(|primary| primary == config.issuer) {
+        anyhow::bail!(
+            "FERRIS_GITHUB_OIDC_CONFIG issuer {} must differ from FERRIS_OIDC_ISSUER",
+            config.issuer
+        );
+    }
+    Ok(config)
 }
 
 /// Why a request was refused; rendered as the body of the 401 response.
@@ -303,24 +417,55 @@ pub enum AuthError {
 
     #[error("a {role:?} credential may not call {path}", role = .0.role, path = .1)]
     Forbidden(Principal, String),
+
+    #[error("GitHub OIDC policy denied {0}: {1}")]
+    PolicyDenied(String, #[source] GitHubPolicyError),
 }
 
-fn principal_of_token(role: Role, kind: &str, token: &str, membership: Membership) -> Principal {
+fn principal_of_token(
+    role: Role,
+    kind: &str,
+    token: &str,
+    membership: Membership,
+    readonly: bool,
+    worker_pool: WorkerPool,
+) -> Principal {
     let digest = Sha256::digest(token.as_bytes());
     Principal {
         role,
         name: format!("{kind}:{}", hex::encode(&digest[..4])),
         membership,
         sandboxes: false,
+        readonly,
+        issuer: IssuerKind::Primary,
+        worker_pool,
     }
 }
 
-fn may_call(role: Role, path: &str) -> bool {
-    match role {
+fn may_call(principal: &Principal, path: &str) -> bool {
+    if principal.role == Role::ReadOnly {
+        return CACHE_READ_PATHS.contains(&path);
+    }
+    if principal.issuer == IssuerKind::GitHub {
+        return match principal.role {
+            Role::Client => {
+                CACHE_READ_PATHS.contains(&path)
+                    || GITHUB_EXEC_AND_WRITE_PATHS.contains(&path)
+                    || path == UPDATE_ACTION_RESULT_PATH
+            }
+            Role::Developer => {
+                CACHE_READ_PATHS.contains(&path) || GITHUB_EXEC_AND_WRITE_PATHS.contains(&path)
+            }
+            Role::ReadOnly => CACHE_READ_PATHS.contains(&path),
+            Role::Worker => false,
+        };
+    }
+    match principal.role {
         Role::Client => !path.starts_with(WORKER_SERVICE_PREFIX),
         Role::Developer => {
             !path.starts_with(WORKER_SERVICE_PREFIX) && path != UPDATE_ACTION_RESULT_PATH
         }
+        Role::ReadOnly => CACHE_READ_PATHS.contains(&path),
         Role::Worker => WORKER_PATH_PREFIXES
             .iter()
             .any(|prefix| path.starts_with(prefix)),
@@ -412,46 +557,216 @@ fn client_allowed(allowed_clients: &[String], azp: Option<&str>) -> bool {
         || azp.is_some_and(|azp| allowed_clients.iter().any(|client| client == azp))
 }
 
-/// Configuration plus the issuer's signing keys, fetched lazily and cached by
-/// key id.
-pub struct AuthState {
-    config: AuthConfig,
-    /// Each static token with what it may act for.
-    static_members: Vec<(String, Membership)>,
-    readonly_members: Vec<(String, Membership)>,
-    /// Each worker token with the tenant its worker serves, if any.
-    worker_members: Vec<(String, Membership)>,
+/// Unverified `iss` peek used solely to select which configured OIDC issuer's
+/// JWKS verifies the token signature; the token is never trusted until full
+/// signature and claim validation succeeds against that issuer.
+#[derive(Deserialize)]
+struct IssuerPeek {
+    iss: String,
+}
+
+fn peek_issuer(token: &str) -> Result<String, AuthError> {
+    use base64::Engine as _;
+
+    let invalid = || AuthError::InvalidToken(jsonwebtoken::errors::ErrorKind::InvalidToken.into());
+    let mut parts = token.split('.');
+    let (_header, payload, _sig) = (
+        parts.next().ok_or_else(invalid)?,
+        parts.next().ok_or_else(invalid)?,
+        parts.next().ok_or_else(invalid)?,
+    );
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .map_err(|_| invalid())?;
+    let peek: IssuerPeek = serde_json::from_slice(&decoded).map_err(|_| invalid())?;
+    Ok(peek.iss)
+}
+
+/// Discovery document and cached RS256 signing keys for one OIDC issuer.
+struct OidcVerifier {
+    issuer: String,
     http: reqwest::Client,
     /// The issuer's `jwks_uri`, discovered on the first key fetch; a failed
     /// discovery is tried again on the next one.
     jwks_uri: tokio::sync::OnceCell<String>,
     keys: RwLock<JwksCache>,
-    /// SHA-256 of Keycloak tokens whose signature was already verified,
-    /// mapped to their `exp` and principal; see [`VERIFIED_TOKEN_TTL`].
+}
+
+impl OidcVerifier {
+    fn new(issuer: String, http: reqwest::Client) -> Self {
+        Self {
+            issuer,
+            http,
+            jwks_uri: tokio::sync::OnceCell::new(),
+            keys: RwLock::new(JwksCache::default()),
+        }
+    }
+
+    /// The `jwks_uri` of the issuer's discovery document, whose `issuer` must
+    /// be the configured one (OpenID Connect Discovery 1.0, section 4.3).
+    async fn jwks_uri(&self) -> Result<&str, AuthError> {
+        self.jwks_uri
+            .get_or_try_init(|| async {
+                let body = self
+                    .http
+                    .get(rbe_core::oidc::discovery_url(&self.issuer))
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .text()
+                    .await?;
+                let discovery: Discovery =
+                    serde_json::from_str(&body).map_err(|e| AuthError::Discovery(e.to_string()))?;
+                if discovery.issuer != self.issuer {
+                    return Err(AuthError::Discovery(format!(
+                        "it names the issuer {}, not {}",
+                        discovery.issuer, self.issuer
+                    )));
+                }
+                Ok(discovery.jwks_uri)
+            })
+            .await
+            .map(String::as_str)
+    }
+
+    /// The signing key for `kid`, refetching the JWKS when the key is not
+    /// cached. The lookup is repeated under the write lock, so concurrent
+    /// requests for the same new key trigger a single fetch.
+    async fn decoding_key(&self, kid: &str) -> Result<Arc<DecodingKey>, AuthError> {
+        if let Some(key) = self.keys.read().await.lookup(kid)? {
+            return Ok(key);
+        }
+
+        let mut cache = self.keys.write().await;
+        if let Some(key) = cache.lookup(kid)? {
+            return Ok(key);
+        }
+
+        let jwks_uri = self.jwks_uri().await?;
+        let body = self
+            .http
+            .get(jwks_uri)
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let jwks: Jwks =
+            serde_json::from_str(&body).map_err(|e| AuthError::JwksFormat(e.to_string()))?;
+        cache.by_kid = AuthState::parse_jwks(&jwks);
+        cache.last_fetch = Some(Instant::now());
+        cache.by_kid.get(kid).cloned().ok_or(AuthError::UnknownKey)
+    }
+
+    /// Verifies an RS256 JWT against this issuer's JWKS, `iss`, `exp`, and
+    /// optionally `aud` and `nbf`.
+    async fn decode_claims<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        audience: Option<&str>,
+        require_nbf: bool,
+    ) -> Result<T, AuthError> {
+        let header = decode_header(token)?;
+        if header.alg != Algorithm::RS256 {
+            return Err(AuthError::InvalidToken(
+                jsonwebtoken::errors::ErrorKind::InvalidAlgorithm.into(),
+            ));
+        }
+        let kid = header.kid.ok_or(AuthError::UnknownKey)?;
+        let key = self.decoding_key(&kid).await?;
+
+        let mut validation = Validation::new(Algorithm::RS256);
+        validation.set_issuer(&[&self.issuer]);
+        if let Some(aud) = audience {
+            validation.set_audience(&[aud]);
+            validation.validate_aud = true;
+        } else {
+            validation.validate_aud = false;
+        }
+        validation.validate_nbf = require_nbf;
+        if require_nbf {
+            validation.set_required_spec_claims(&["exp", "nbf", "iss", "aud"]);
+        }
+        Ok(decode::<T>(token, &key, &validation)?.claims)
+    }
+}
+
+/// Predicate reporting whether `tenant` is currently blocked by the live
+/// kill switch.
+pub type TenantDisabledFn = Arc<dyn Fn(&Tenant) -> bool + Send + Sync>;
+
+/// Predicate reporting whether `tenant` is a configured public (GitHub OIDC)
+/// tenant that must execute in the isolated public worker pool without
+/// network access.
+pub type PublicTenantFn = Arc<dyn Fn(&Tenant) -> bool + Send + Sync>;
+
+/// Verified GitHub Actions OIDC issuer state and repository policy.
+struct GitHubAuth {
+    config: GitHubOidcConfig,
+    verifier: Arc<OidcVerifier>,
+}
+
+/// Tracks the last loaded `FERRIS_GITHUB_OIDC_CONFIG` bytes for hot reloads.
+struct GitHubConfigWatch {
+    path: PathBuf,
+    last_checked: Instant,
+    last_digest: Option<[u8; 32]>,
+}
+
+/// Configuration plus each configured OIDC issuer's signing keys, fetched
+/// lazily and cached by key id.
+pub struct AuthState {
+    config: AuthConfig,
+    http: reqwest::Client,
+    /// Each static token with what it may act for.
+    static_members: Vec<(String, Membership)>,
+    readonly_members: Vec<(String, Membership)>,
+    /// Each worker token with the tenant its worker serves, if any, and the
+    /// execution pool its credential binds it to.
+    worker_members: Vec<(String, Membership, WorkerPool)>,
+    /// Primary interactive OIDC issuer (`FERRIS_OIDC_ISSUER`).
+    primary: Option<OidcVerifier>,
+    /// Optional GitHub Actions OIDC issuer (`FERRIS_GITHUB_OIDC_CONFIG`),
+    /// swapped atomically on live reloads.
+    github: parking_lot::RwLock<Option<Arc<GitHubAuth>>>,
+    /// File watcher state for `FERRIS_GITHUB_OIDC_CONFIG`.
+    github_watch: Option<parking_lot::Mutex<GitHubConfigWatch>>,
+    /// SHA-256 of verified OIDC tokens mapped to their `exp` and principal;
+    /// see [`VERIFIED_TOKEN_TTL`].
     verified: moka::future::Cache<[u8; 32], (u64, Arc<Principal>)>,
 }
 
 impl AuthState {
     pub fn new(mut config: AuthConfig) -> Self {
-        let worker_tokens = config.worker_tokens.clone();
-        config
-            .static_tokens
-            .retain(|token| !worker_tokens.contains(token));
+        let mut worker_members: Vec<(String, Membership, WorkerPool)> = Vec::new();
+        for entry in &config.worker_tokens {
+            match config.tenancy.worker_entry_with_pool(entry) {
+                Some((token, membership, pool)) => {
+                    worker_members.push((token.to_string(), membership, pool));
+                }
+                None => {
+                    warn!("FERRIS_AUTH_WORKER_TOKENS: skipping malformed pool-scoped worker token entry");
+                }
+            }
+        }
+        let is_worker_token = |entry: &str| {
+            let (secret, _) = config.tenancy.static_entry(entry);
+            config.worker_tokens.iter().any(|w| w == entry)
+                || worker_members
+                    .iter()
+                    .any(|(tok, _, _)| tok == entry || tok == secret)
+        };
+        config.static_tokens.retain(|token| !is_worker_token(token));
         config
             .readonly_tokens
-            .retain(|token| !worker_tokens.contains(token));
+            .retain(|token| !is_worker_token(token));
         let readonly_tokens = config.readonly_tokens.clone();
         config
             .static_tokens
             .retain(|token| !readonly_tokens.contains(token));
-        let worker_members: Vec<(String, Membership)> = config
-            .worker_tokens
-            .iter()
-            .map(|entry| {
-                let (token, membership) = config.tenancy.worker_entry(entry);
-                (token.to_string(), membership)
-            })
-            .collect();
         let static_members: Vec<(String, Membership)> = config
             .static_tokens
             .iter()
@@ -487,14 +802,47 @@ impl AuthState {
             .timeout(JWKS_HTTP_TIMEOUT)
             .build()
             .expect("reqwest client");
+        let primary = config
+            .issuer
+            .clone()
+            .map(|issuer| OidcVerifier::new(issuer, http.clone()));
+        let github = config.github_oidc.clone().and_then(|gh| {
+            if let Err(error) = gh.validate() {
+                warn!("Ignoring invalid GitHub OIDC config: {error}");
+                return None;
+            }
+            if config.issuer.as_deref() == Some(gh.issuer.as_str()) {
+                warn!(
+                    "Ignoring GitHub OIDC config: issuer {} matches FERRIS_OIDC_ISSUER",
+                    gh.issuer
+                );
+                return None;
+            }
+            let verifier = Arc::new(OidcVerifier::new(gh.issuer.clone(), http.clone()));
+            Some(Arc::new(GitHubAuth {
+                config: gh,
+                verifier,
+            }))
+        });
+        let github_watch = config.github_oidc_path.clone().map(|path| {
+            let last_digest = std::fs::read(&path)
+                .ok()
+                .map(|bytes| Sha256::digest(&bytes).into());
+            parking_lot::Mutex::new(GitHubConfigWatch {
+                path,
+                last_checked: Instant::now(),
+                last_digest,
+            })
+        });
         Self {
             config,
+            http,
             static_members,
             readonly_members,
             worker_members,
-            http,
-            jwks_uri: tokio::sync::OnceCell::new(),
-            keys: RwLock::new(JwksCache::default()),
+            primary,
+            github: parking_lot::RwLock::new(github),
+            github_watch,
             verified: moka::future::Cache::builder()
                 .max_capacity(VERIFIED_TOKEN_CAPACITY)
                 .time_to_live(VERIFIED_TOKEN_TTL)
@@ -504,6 +852,156 @@ impl AuthState {
 
     pub fn config(&self) -> &AuthConfig {
         &self.config
+    }
+
+    /// Reloads `FERRIS_GITHUB_OIDC_CONFIG` from disk when at least
+    /// [`GITHUB_CONFIG_RELOAD_INTERVAL`] has elapsed since the previous check
+    /// and the file contents changed. Invalid updates are logged and ignored,
+    /// keeping the previous valid policy active.
+    pub fn maybe_reload_github_config(&self) {
+        self.reload_github_config(false);
+    }
+
+    /// Forces an immediate check of `FERRIS_GITHUB_OIDC_CONFIG` on disk.
+    pub fn reload_github_config_now(&self) {
+        self.reload_github_config(true);
+    }
+
+    fn reload_github_config(&self, force: bool) {
+        let Some(watch_lock) = &self.github_watch else {
+            return;
+        };
+        let (path, prev_digest) = {
+            let mut watch = watch_lock.lock();
+            if !force && watch.last_checked.elapsed() < GITHUB_CONFIG_RELOAD_INTERVAL {
+                return;
+            }
+            watch.last_checked = Instant::now();
+            (watch.path.clone(), watch.last_digest)
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::error!(
+                    "Failed to reload FERRIS_GITHUB_OIDC_CONFIG from {}: {error}; keeping previous policy",
+                    path.display()
+                );
+                return;
+            }
+        };
+        let digest: [u8; 32] = Sha256::digest(&bytes).into();
+        if prev_digest == Some(digest) {
+            return;
+        }
+        let raw = match std::str::from_utf8(&bytes) {
+            Ok(raw) => raw,
+            Err(error) => {
+                tracing::error!(
+                    "Invalid UTF-8 in FERRIS_GITHUB_OIDC_CONFIG {}: {error}; keeping previous policy",
+                    path.display()
+                );
+                return;
+            }
+        };
+        let parsed: GitHubOidcConfig = match serde_json::from_str(raw) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                tracing::error!(
+                    "Failed to parse reloaded FERRIS_GITHUB_OIDC_CONFIG {}: {error}; keeping previous policy",
+                    path.display()
+                );
+                return;
+            }
+        };
+        if let Err(error) = parsed.validate() {
+            tracing::error!(
+                "Invalid reloaded FERRIS_GITHUB_OIDC_CONFIG {}: {error}; keeping previous policy",
+                path.display()
+            );
+            return;
+        }
+        if self.config.issuer.as_deref() == Some(parsed.issuer.as_str()) {
+            tracing::error!(
+                "Reloaded FERRIS_GITHUB_OIDC_CONFIG issuer {} matches FERRIS_OIDC_ISSUER; keeping previous policy",
+                parsed.issuer
+            );
+            return;
+        }
+        {
+            let mut slot = self.github.write();
+            let verifier = match slot.as_ref() {
+                Some(existing) if existing.config.issuer == parsed.issuer => {
+                    existing.verifier.clone()
+                }
+                _ => Arc::new(OidcVerifier::new(parsed.issuer.clone(), self.http.clone())),
+            };
+            *slot = Some(Arc::new(GitHubAuth {
+                config: parsed,
+                verifier,
+            }));
+        }
+        watch_lock.lock().last_digest = Some(digest);
+        self.verified.invalidate_all();
+        info!("Reloaded FERRIS_GITHUB_OIDC_CONFIG from {}", path.display());
+    }
+
+    fn current_github(&self) -> Option<Arc<GitHubAuth>> {
+        self.maybe_reload_github_config();
+        self.github.read().clone()
+    }
+
+    /// Whether `tenant` is currently disabled by the reloadable GitHub OIDC
+    /// kill switch.
+    pub fn is_tenant_disabled(&self, tenant: &Tenant) -> bool {
+        self.current_github()
+            .is_some_and(|github| github.config.is_tenant_disabled(tenant))
+    }
+
+    /// Whether `tenant` is a configured GitHub OIDC (public) tenant.
+    pub fn is_public_tenant(&self, tenant: &Tenant) -> bool {
+        self.current_github().is_some_and(|github| {
+            github
+                .config
+                .repos
+                .iter()
+                .any(|repo| repo.tenant == tenant.as_str())
+        })
+    }
+
+    /// Live daily UTC CPU-minute limit configured for `tenant` in
+    /// `FERRIS_GITHUB_OIDC_CONFIG`, if any.
+    pub fn github_cpu_limit_minutes(&self, tenant: &Tenant) -> Option<u64> {
+        self.current_github()
+            .and_then(|github| github.config.cpu_limit_minutes(tenant))
+    }
+
+    /// Live CAS byte limit configured for `tenant` in
+    /// `FERRIS_GITHUB_OIDC_CONFIG`, if any.
+    pub fn github_cas_limit_bytes(&self, tenant: &Tenant) -> Option<u64> {
+        self.current_github()
+            .and_then(|github| github.config.cas_limit_bytes(tenant))
+    }
+
+    /// Sorted, deduplicated tenants exposed for anonymous read-only BES access
+    /// (`FERRIS_PUBLIC_BES_TENANTS` merged with `public_bes: true` repos in
+    /// `FERRIS_GITHUB_OIDC_CONFIG`).
+    pub fn public_bes_tenants(&self) -> Vec<Tenant> {
+        let mut tenants = self.config.public_bes_tenants.clone();
+        if let Some(github) = self.current_github() {
+            tenants.extend(github.config.public_bes_tenants());
+        }
+        tenants.sort();
+        tenants.dedup();
+        tenants
+    }
+
+    /// Whether anonymous read-only BES access is active for at least one tenant.
+    pub fn has_public_bes(&self) -> bool {
+        self.config.enabled && !self.public_bes_tenants().is_empty()
+    }
+
+    pub fn try_from_env() -> anyhow::Result<Self> {
+        Ok(Self::new(AuthConfig::try_from_env()?))
     }
 
     pub fn from_env() -> Self {
@@ -533,78 +1031,21 @@ impl AuthState {
         by_kid
     }
 
-    /// The signing key for `kid`, refetching the JWKS when the key is not
-    /// cached. The lookup is repeated under the write lock, so concurrent
-    /// requests for the same new key trigger a single fetch.
-    async fn decoding_key(&self, kid: &str) -> Result<Arc<DecodingKey>, AuthError> {
-        if let Some(key) = self.keys.read().await.lookup(kid)? {
-            return Ok(key);
-        }
-
-        let mut cache = self.keys.write().await;
-        if let Some(key) = cache.lookup(kid)? {
-            return Ok(key);
-        }
-
-        let jwks_uri = self.jwks_uri().await?;
-        let body = self.http.get(jwks_uri).send().await?.text().await?;
-        let jwks: Jwks =
-            serde_json::from_str(&body).map_err(|e| AuthError::JwksFormat(e.to_string()))?;
-        cache.by_kid = Self::parse_jwks(&jwks);
-        cache.last_fetch = Some(Instant::now());
-        cache.by_kid.get(kid).cloned().ok_or(AuthError::UnknownKey)
-    }
-
-    /// The `jwks_uri` of the issuer's discovery document, whose `issuer` must
-    /// be the configured one (OpenID Connect Discovery 1.0, section 4.3).
+    #[cfg(test)]
     async fn jwks_uri(&self) -> Result<&str, AuthError> {
-        let issuer = self.config.issuer.as_deref().ok_or(AuthError::NoIssuer)?;
-        self.jwks_uri
-            .get_or_try_init(|| async {
-                let body = self
-                    .http
-                    .get(rbe_core::oidc::discovery_url(issuer))
-                    .send()
-                    .await?
-                    .error_for_status()?
-                    .text()
-                    .await?;
-                let discovery: Discovery =
-                    serde_json::from_str(&body).map_err(|e| AuthError::Discovery(e.to_string()))?;
-                if discovery.issuer != issuer {
-                    return Err(AuthError::Discovery(format!(
-                        "it names the issuer {}, not {issuer}",
-                        discovery.issuer
-                    )));
-                }
-                Ok(discovery.jwks_uri)
-            })
-            .await
-            .map(String::as_str)
+        let primary = self.primary.as_ref().ok_or(AuthError::NoIssuer)?;
+        primary.jwks_uri().await
     }
 
-    /// Validates an RS256 access token: signature against the issuer's keys,
-    /// expiry, issuer, and the `azp` claim against the client allowlist.
+    /// Validates an RS256 access token against the primary OIDC issuer:
+    /// signature against the issuer's keys, expiry, issuer, and the `azp`
+    /// claim against the client allowlist.
     ///
     /// Audience is not checked: Keycloak access tokens carry `aud="account"`,
     /// and the calling client is identified by `azp` instead.
     pub async fn validate(&self, token: &str) -> Result<Claims, AuthError> {
-        let Some(issuer) = self.config.issuer.clone() else {
-            return Err(AuthError::NoIssuer);
-        };
-        let header = decode_header(token)?;
-        if header.alg != Algorithm::RS256 {
-            return Err(AuthError::InvalidToken(
-                jsonwebtoken::errors::ErrorKind::InvalidAlgorithm.into(),
-            ));
-        }
-        let kid = header.kid.ok_or(AuthError::UnknownKey)?;
-        let key = self.decoding_key(&kid).await?;
-
-        let mut validation = Validation::new(Algorithm::RS256);
-        validation.set_issuer(&[issuer]);
-        validation.validate_aud = false;
-        let raw = decode::<serde_json::Value>(token, &key, &validation)?.claims;
+        let primary = self.primary.as_ref().ok_or(AuthError::NoIssuer)?;
+        let raw: serde_json::Value = primary.decode_claims(token, None, false).await?;
         let claims = self.config.claims.read(&raw);
 
         if !client_allowed(&self.config.allowed_clients, claims.client.as_deref()) {
@@ -625,21 +1066,43 @@ impl AuthState {
         Ok(claims)
     }
 
+    /// Validates a GitHub Actions RS256 JWT (`iss`, `aud`, `exp`, `nbf`) and
+    /// evaluates repository policy, returning `(exp, Principal)`.
+    async fn authorize_github(
+        &self,
+        github: &GitHubAuth,
+        token: &str,
+    ) -> Result<(u64, Principal), AuthError> {
+        let claims: GitHubClaims = github
+            .verifier
+            .decode_claims(token, Some(&github.config.audience), true)
+            .await?;
+        let principal = github.config.evaluate(&claims).map_err(|error| {
+            let repo = claims.repository_id.as_deref().unwrap_or("unknown");
+            let run = claims.run_id.as_deref().unwrap_or("unknown");
+            AuthError::PolicyDenied(format!("github:{repo}:{run}"), error)
+        })?;
+        Ok((claims.exp, principal))
+    }
+
     /// The role `token` grants: [`Role::Worker`] for a worker token,
     /// [`Role::Developer`] for a read-only static token, [`Role::Client`] for
-    /// any other static token, [`Role::Developer`] for a Keycloak access token
-    /// that [`validate`] accepts. A Keycloak token
-    /// is verified once and then trusted until the earlier of its `exp` and
-    /// [`VERIFIED_TOKEN_TTL`].
+    /// any other static token, a mapped GitHub Actions [`Principal`] for a
+    /// GitHub OIDC token, or [`Role::Developer`] for a primary OIDC access
+    /// token that [`validate`] accepts. An OIDC token is verified once and
+    /// then trusted until the earlier of its `exp` and [`VERIFIED_TOKEN_TTL`],
+    /// unless a reloaded kill switch revokes its tenant first.
     ///
     /// [`validate`]: AuthState::validate
     pub async fn authorize(&self, token: &str) -> Result<Principal, AuthError> {
-        if let Some(membership) = member_of(&self.worker_members, token) {
+        if let Some((membership, pool)) = worker_member_of(&self.worker_members, token) {
             return Ok(principal_of_token(
                 Role::Worker,
                 "worker",
                 token,
                 membership,
+                false,
+                pool,
             ));
         }
         if let Some(membership) = member_of(&self.readonly_members, token) {
@@ -648,6 +1111,8 @@ impl AuthState {
                 "readonly",
                 token,
                 membership,
+                true,
+                WorkerPool::default_pool(),
             ));
         }
         if let Some(membership) = self.static_membership(token) {
@@ -656,37 +1121,78 @@ impl AuthState {
                 "static",
                 token,
                 membership,
+                false,
+                WorkerPool::default_pool(),
             ));
         }
+        let github = self.current_github();
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some((exp, principal)) = self.verified.get(&digest).await {
             if exp > unix_now() {
+                if principal.issuer == IssuerKind::GitHub {
+                    if let Membership::Of(tenants) = &principal.membership {
+                        if let Some(disabled) = tenants.iter().find(|tenant| {
+                            github
+                                .as_ref()
+                                .is_some_and(|gh| gh.config.is_tenant_disabled(tenant))
+                        }) {
+                            self.verified.invalidate(&digest).await;
+                            return Err(AuthError::PolicyDenied(
+                                principal.name.clone(),
+                                GitHubPolicyError::TenantDisabled(disabled.as_str().to_string()),
+                            ));
+                        }
+                    }
+                }
                 return Ok((*principal).clone());
             }
             self.verified.invalidate(&digest).await;
         }
-        let claims = self.validate(token).await?;
-        let membership = self
-            .config
-            .tenancy
-            .membership_of_user(&claims.groups, &claims.roles);
-        let user = claims
-            .user
-            .or(claims.client)
-            .unwrap_or_else(|| "unknown".to_string());
-        let sandboxes = self
-            .config
-            .sandbox_role
-            .as_deref()
-            .is_some_and(|role| claims.roles.iter().any(|granted| granted == role));
-        let principal = Principal {
-            role: Role::Developer,
-            name: format!("{}:{user}", self.config.claims.principal_prefix),
-            membership,
-            sandboxes,
+        if self.primary.is_none() && github.is_none() {
+            return Err(AuthError::NoIssuer);
+        }
+        let token_issuer = peek_issuer(token)?;
+        let (exp, principal) = if let Some(github) = github
+            .as_ref()
+            .filter(|github| github.config.issuer == token_issuer)
+        {
+            self.authorize_github(github, token).await?
+        } else if self
+            .primary
+            .as_ref()
+            .is_some_and(|primary| primary.issuer == token_issuer)
+        {
+            let claims = self.validate(token).await?;
+            let membership = self
+                .config
+                .tenancy
+                .membership_of_user(&claims.groups, &claims.roles);
+            let user = claims
+                .user
+                .or(claims.client)
+                .unwrap_or_else(|| "unknown".to_string());
+            let sandboxes = self
+                .config
+                .sandbox_role
+                .as_deref()
+                .is_some_and(|role| claims.roles.iter().any(|granted| granted == role));
+            let principal = Principal {
+                role: Role::Developer,
+                name: format!("{}:{user}", self.config.claims.principal_prefix),
+                membership,
+                sandboxes,
+                readonly: false,
+                issuer: IssuerKind::Primary,
+                worker_pool: WorkerPool::default_pool(),
+            };
+            (claims.exp, principal)
+        } else {
+            return Err(AuthError::InvalidToken(
+                jsonwebtoken::errors::ErrorKind::InvalidIssuer.into(),
+            ));
         };
         self.verified
-            .insert(digest, (claims.exp, Arc::new(principal.clone())))
+            .insert(digest, (exp, Arc::new(principal.clone())))
             .await;
         Ok(principal)
     }
@@ -699,8 +1205,7 @@ impl AuthState {
     /// Enforces [`AuthConfig::grpc_enabled`] on one gRPC call to `path`:
     /// open paths and a disabled configuration pass, anything else needs an
     /// `authorization: Bearer` credential that [`authorize`] accepts with a
-    /// [`Role`] that may call `path`. The caller's [`Principal`], when a
-    /// credential was checked.
+    /// [`Principal`] permitted to call `path`.
     ///
     /// [`authorize`]: AuthState::authorize
     async fn authorize_grpc(
@@ -721,7 +1226,7 @@ impl AuthState {
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(AuthError::MissingToken)?;
         let principal = self.authorize(token).await?;
-        if !may_call(principal.role, path) {
+        if !may_call(&principal, path) {
             return Err(AuthError::Forbidden(principal, path.to_string()));
         }
         Ok(Some(principal))
@@ -802,6 +1307,7 @@ where
                 Err(e) => {
                     let principal = match &e {
                         AuthError::Forbidden(principal, _) => principal.name.as_str(),
+                        AuthError::PolicyDenied(principal, _) => principal.as_str(),
                         _ => "unauthenticated",
                     };
                     info!(
@@ -813,7 +1319,9 @@ where
                         reason = %e,
                     );
                     let status = match e {
-                        AuthError::Forbidden(..) => tonic::Status::permission_denied(e.to_string()),
+                        AuthError::Forbidden(..) | AuthError::PolicyDenied(..) => {
+                            tonic::Status::permission_denied(e.to_string())
+                        }
                         _ => tonic::Status::unauthenticated(e.to_string()),
                     };
                     return Ok(status.into_http());
@@ -842,6 +1350,17 @@ fn member_of(members: &[(String, Membership)], token: &str) -> Option<Membership
         .map(|(_, membership)| membership.clone())
 }
 
+fn worker_member_of(
+    members: &[(String, Membership, WorkerPool)],
+    token: &str,
+) -> Option<(Membership, WorkerPool)> {
+    let presented = Sha256::digest(token.as_bytes());
+    members
+        .iter()
+        .find(|(configured, _, _)| Sha256::digest(configured.as_bytes())[..] == presented[..])
+        .map(|(_, membership, pool)| (membership.clone(), pool.clone()))
+}
+
 /// The bearer token of a request: the `Authorization: Bearer` header, or the
 /// `token` query parameter, which browser WebSocket handshakes use because
 /// they cannot set headers.
@@ -861,10 +1380,58 @@ fn presented_token(req: &Request) -> Result<&str, AuthError> {
         .ok_or(AuthError::MissingToken)
 }
 
+/// Whether `path` belongs to the exact read-only BES HTTP allowlist reachable
+/// without login when public BES tenants are configured.
+fn is_public_bes_read_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return false;
+    }
+    matches!(
+        segments.as_slice(),
+        ["health"]
+            | ["stats"]
+            | ["builds"]
+            | ["targets"]
+            | ["tests"]
+            | ["builds", _]
+            | ["targets", _]
+            | ["tests", _]
+            | [
+                "builds",
+                _,
+                "events" | "timeline" | "log" | "inputs" | "profile" | "misses" | "targets"
+            ]
+            | ["builds", _, "blobs", _, _]
+    )
+}
+
+/// Whether `req` presented any credential (either an `Authorization` header
+/// or a `token=` query parameter), even a malformed one.
+fn has_presented_credential(req: &Request) -> bool {
+    if req.headers().contains_key(header::AUTHORIZATION) {
+        return true;
+    }
+    req.uri()
+        .query()
+        .is_some_and(|query| query.split('&').any(|pair| pair.starts_with("token=")))
+}
+
 /// Axum middleware enforcing [`AuthConfig`] on the protected paths: a static
-/// token or a valid Keycloak access token is required, anything else gets a
-/// `401` with a `WWW-Authenticate: Bearer` challenge. The caller's
-/// [`Principal`] goes into the request extensions; worker tokens are refused.
+/// token or a valid primary OIDC access token is required, anything else gets
+/// a `401` with a `WWW-Authenticate: Bearer` challenge — except that when
+/// public BES tenants are configured, unauthenticated `GET`/`HEAD` requests to
+/// [`is_public_bes_read_path`] receive a read-only anonymous [`Principal`]
+/// scoped strictly to those tenants. Worker tokens are refused with `401`, and
+/// GitHub Actions OIDC tokens are gRPC-only and refused on every protected
+/// HTTP path with `403`. The caller's [`Principal`] goes into the request
+/// extensions.
 pub async fn auth_middleware(
     State(state): State<Arc<AuthState>>,
     mut req: Request,
@@ -874,12 +1441,39 @@ pub async fn auth_middleware(
         return next.run(req).await;
     }
 
+    if !has_presented_credential(&req) {
+        if matches!(*req.method(), Method::GET | Method::HEAD)
+            && is_public_bes_read_path(req.uri().path())
+        {
+            let public_tenants = state.public_bes_tenants();
+            if !public_tenants.is_empty() {
+                req.extensions_mut().insert(Principal {
+                    role: Role::ReadOnly,
+                    name: "public:anonymous".to_string(),
+                    membership: Membership::Of(public_tenants),
+                    sandboxes: false,
+                    readonly: true,
+                    issuer: IssuerKind::Primary,
+                    worker_pool: WorkerPool::default_pool(),
+                });
+                return next.run(req).await;
+            }
+        }
+        return unauthorized(AuthError::MissingToken);
+    }
+
     let token = match presented_token(&req) {
         Ok(token) => token.to_string(),
         Err(e) => return unauthorized(e),
     };
 
     match state.authorize(&token).await {
+        Ok(principal)
+            if principal.issuer == IssuerKind::GitHub || principal.role == Role::ReadOnly =>
+        {
+            let path = req.uri().path().to_string();
+            forbidden(AuthError::Forbidden(principal, path))
+        }
         Ok(principal) if principal.role == Role::Worker => {
             let path = req.uri().path().to_string();
             unauthorized(AuthError::Forbidden(principal, path))
@@ -889,8 +1483,14 @@ pub async fn auth_middleware(
             req.extensions_mut().insert(principal);
             next.run(req).await
         }
+        Err(e @ AuthError::PolicyDenied(..)) => forbidden(e),
         Err(e) => unauthorized(e),
     }
+}
+
+fn forbidden(error: AuthError) -> Response {
+    debug!("request forbidden: {}", error);
+    (StatusCode::FORBIDDEN, error.to_string()).into_response()
 }
 
 fn unauthorized(error: AuthError) -> Response {
@@ -1107,6 +1707,9 @@ mod tests {
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
             claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
         });
         assert!(state.authorize("s3cret").await.is_ok());
         assert!(matches!(
@@ -1130,6 +1733,9 @@ mod tests {
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
             claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
         }));
         let app = Router::new()
             .route("/api/stats", get(|| async { "stats" }))
@@ -1162,6 +1768,9 @@ mod tests {
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
             claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
         }));
         let app = Router::new()
             .route("/api/stats", get(|| async { "stats" }))
@@ -1207,6 +1816,9 @@ mod tests {
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
             claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
         }));
         let app = Router::new()
             .route("/api/stats", get(|| async { "stats" }))
@@ -1265,6 +1877,9 @@ mod tests {
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
             claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
         })
     }
 
@@ -1405,6 +2020,9 @@ mod tests {
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
             claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
         }))
     }
 
@@ -1629,6 +2247,9 @@ mod tests {
             },
             sandbox_role: None,
             claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
         }))
     }
 
@@ -1698,6 +2319,9 @@ mod tests {
             name: format!("keycloak:{user}"),
             membership: Membership::Unscoped,
             sandboxes: false,
+            readonly: false,
+            issuer: IssuerKind::Primary,
+            worker_pool: WorkerPool::default_pool(),
         }
     }
 
@@ -1738,5 +2362,1110 @@ mod tests {
         assert_eq!(member_of(&members, "alphb"), None);
         assert_eq!(member_of(&members, ""), None);
         assert_eq!(member_of(&[], "alpha"), None);
+    }
+
+    #[tokio::test]
+    async fn readonly_tokens_set_readonly_flag_and_worker_is_rejected_on_graph_api() {
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec!["ci-token".to_string()],
+            readonly_tokens: vec!["ro-token".to_string()],
+            worker_tokens: vec!["worker-token".to_string()],
+            claims: ClaimMapping::default(),
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
+        }));
+
+        let ro = state.authorize("ro-token").await.unwrap();
+        assert!(ro.readonly);
+        assert_eq!(ro.role, Role::Developer);
+
+        let ci = state.authorize("ci-token").await.unwrap();
+        assert!(!ci.readonly);
+        assert_eq!(ci.role, Role::Client);
+
+        let app = Router::new()
+            .route(
+                "/api/graphs/demo",
+                axum::routing::put(
+                    |axum::Extension(p): axum::Extension<Principal>| async move {
+                        if p.readonly {
+                            StatusCode::FORBIDDEN
+                        } else {
+                            StatusCode::OK
+                        }
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::clone(&state),
+                auth_middleware,
+            ));
+
+        let send_put = |token: &str| {
+            let app = app.clone();
+            let req = HttpRequest::builder()
+                .method(axum::http::Method::PUT)
+                .uri("/api/graphs/demo")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+
+        assert_eq!(send_put("worker-token").await, StatusCode::UNAUTHORIZED);
+        assert_eq!(send_put("ro-token").await, StatusCode::FORBIDDEN);
+        assert_eq!(send_put("ci-token").await, StatusCode::OK);
+    }
+
+    /// Second throwaway RSA key dedicated to the mock GitHub OIDC issuer so
+    /// tests verify cross-issuer key isolation.
+    const GITHUB_TEST_KEY: &str = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAw2VmXNazyQSIeNowef9Y7mZ3+zy4b9iyNbAlNMZAglXX8FOs\nuWNJiPF0ytN4gp7k2V4BiROGu9ITqpM8UVwq6Ucubbu15IFipk+xDp5cp0KwgYyN\nxuWPyE48DiW0HDu3ZIyUgM3eRoat6EoLqNoiAqBwSGeoGn7q9ahH1kq7vcZ00o2w\n9VeJ3eYiWoVa2joZRloKoNH0bPPqVgWsb4OIdXyhN7zob4EOswH0Fpe/Qi2dpcnh\nGiBsXq6fAhePYmvNjEHU/vVhLJCLvzBN5nk26ggVYsYMbWNr/3uWBX32UIbloA7y\n7MzcC+UXzC3XNMKr3zfS01yUdxJpUrFKgCKi+QIDAQABAoIBAC4xGXrXEtdxp+WS\nByXAFMD/HlwZZayjOLXyd0k7mOJ28r6QuWN2MlsaYbbVOUb/0zADxi8mm5JpPlbz\nya2eMVLGjhZI6t4jLDQO4NeI3nR4Eov9s0KS4GPFAvOBPEv0Xg16Il00zdg0XIZu\ngsUfFC00ynaDcr0YxejfKGRjdHCPQQYi8y+LQg020qSaSijspX8g7CVdMJDeY+Ac\nr4TSAO4bMsAWJLChbJAYXqxVhQ6HVNRoK2I/cgqFJjK6+08pQieSoJ9+KSn5Qjxy\nlpQi50R+JhcgIy6KnEVXmMQlHia5JPCRZvaz/QIYbzKzNCIn3Oz/24Ybk3dqDSmU\nJSLkY9ECgYEA7BmcTSRJ4X4Pt2+k0y39UAWMKv56AhmK+4zbUEiBxcXtHNsrMTkK\nIugtHyvdXybXLoEMnMfMcZ7vVHz3AqDsCoS/b4GTbPB1ln5R8IquurP3CMUJjap9\nSa9m+Bsqu1Mm+I5BCWyfE71rCTJ2SYHRM4qD6To5WCYmUXw54gnRb+UCgYEA092C\nk886efOo4YiHntXY2DG2EzdQj8twH+9ohx8y+Mx5iwQSExqrgzB8UZNlzRyz4rr4\nyc8NCffCUc8VcgB2Cm45Pkb9lDKMNQ5K9RDymQnPPiIA/zRadpV7V5yZnbRNcRTO\nVTuXF5GfEKWsZyCC4FUnCkyIWbpu7xSGIqIDbYUCgYB6uIEu88rXQ6BFt+lTv5bo\nzkliW63tg3tjb37bxyR1OYEbO6zCxCRJqqcxiapieBznVjrJD21sLbG3F9GI8z5d\n5UxgWFjaCk8Er5pFzsAt2bdxPoHNui2vbFW4Zt6aSgl6ru6NSIGTUCTfvfQQF0M3\naCtSwmnmMMZAGrM3k+TiJQKBgQCdp7gDRbG+DhMdwPsqtvcl6dgTdJX+auSE3yJp\nak4D1iSbzeulS7NVbD8WdRjMCQ/TKE753ZlWUYfIWNEchDtSh7MRJMKOBQ9Qa9Jb\nisD8INCW67bSMaMfmxytlVq6f/EgtNrVkgJdB3/WY3JnS0oYpUTn5QuRuanTPvKR\n0v26AQKBgGdEYELf9xOjdBOvn0q2SSBa1EetFmVQ0XPt5GaNpkOzGYBjS9i6i/Xs\nWVSBHEhM0VzxOBo14r9ONNew2qbDTJAE+cPIdoAZFrWoOFxD5p0qQcpOLvCikdAy\nRUhpP/qlIc9yJYjsdKC9ihcC8L9PP+C7NTuwUM498iy5m5KiIWL0\n-----END RSA PRIVATE KEY-----\n";
+    const GITHUB_TEST_KEY_MODULUS: &str = "w2VmXNazyQSIeNowef9Y7mZ3-zy4b9iyNbAlNMZAglXX8FOsuWNJiPF0ytN4gp7k2V4BiROGu9ITqpM8UVwq6Ucubbu15IFipk-xDp5cp0KwgYyNxuWPyE48DiW0HDu3ZIyUgM3eRoat6EoLqNoiAqBwSGeoGn7q9ahH1kq7vcZ00o2w9VeJ3eYiWoVa2joZRloKoNH0bPPqVgWsb4OIdXyhN7zob4EOswH0Fpe_Qi2dpcnhGiBsXq6fAhePYmvNjEHU_vVhLJCLvzBN5nk26ggVYsYMbWNr_3uWBX32UIbloA7y7MzcC-UXzC3XNMKr3zfS01yUdxJpUrFKgCKi-Q";
+
+    const GITHUB_AUDIENCE: &str = "https://rbe.example.com";
+
+    async fn serve_issuer_with_key(kid: &'static str, modulus: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let issuer = format!("http://{}/oidc", listener.local_addr().unwrap());
+        let document = serde_json::json!({
+            "issuer": issuer,
+            "jwks_uri": format!("{issuer}/keys"),
+        });
+        let keys = serde_json::json!({"keys": [{
+            "kid": kid, "kty": "RSA", "alg": "RS256", "use": "sig",
+            "n": modulus, "e": "AQAB",
+        }]});
+        let app = Router::new()
+            .route(
+                "/oidc/.well-known/openid-configuration",
+                get(move || {
+                    let document = document.clone();
+                    async move { axum::Json(document) }
+                }),
+            )
+            .route(
+                "/oidc/keys",
+                get(move || {
+                    let keys = keys.clone();
+                    async move { axum::Json(keys) }
+                }),
+            );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        issuer
+    }
+
+    fn signed_with(pem: &str, kid: &str, claims: serde_json::Value) -> String {
+        let mut header = jsonwebtoken::Header::new(Algorithm::RS256);
+        header.kid = Some(kid.to_string());
+        let key = jsonwebtoken::EncodingKey::from_rsa_pem(pem.as_bytes()).unwrap();
+        jsonwebtoken::encode(&header, &claims, &key).unwrap()
+    }
+
+    async fn multi_issuer_state() -> (Arc<AuthState>, String, String) {
+        let primary_issuer = serve_issuer_with_key("kc-key", TEST_KEY_MODULUS).await;
+        let github_issuer = serve_issuer_with_key("gh-key", GITHUB_TEST_KEY_MODULUS).await;
+        let github_oidc = GitHubOidcConfig {
+            issuer: github_issuer.clone(),
+            audience: GITHUB_AUDIENCE.to_string(),
+            repos: vec![rbe_core::github_oidc::GitHubRepoPolicy {
+                tenant: "gh-rules-vite".to_string(),
+                repository_id: "1398659858".to_string(),
+                repository_owner_id: "13787208".to_string(),
+                default_branch: "main".to_string(),
+                allow_release_tags: false,
+                pr_role: rbe_core::github_oidc::GitHubPrRole::Developer,
+                allowed_workflow_ref_prefixes: vec![
+                    "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@".to_string(),
+                ],
+                disabled: false,
+                max_cpu_minutes_per_day: None,
+                max_cas_bytes: None,
+                public_bes: false,
+            }],
+        };
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: Some(primary_issuer.clone()),
+            allowed_clients: vec!["rbe-cli".to_string()],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec!["ci-machine-token".to_string()],
+            readonly_tokens: vec![],
+            worker_tokens: vec!["worker-machine-token".to_string()],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(github_oidc),
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
+        }));
+        (state, primary_issuer, github_issuer)
+    }
+
+    fn github_jwt(github_issuer: &str, event: &str, git_ref: &str) -> String {
+        let now = unix_now();
+        signed_with(
+            GITHUB_TEST_KEY,
+            "gh-key",
+            serde_json::json!({
+                "iss": github_issuer,
+                "aud": GITHUB_AUDIENCE,
+                "nbf": now - 10,
+                "exp": now + 300,
+                "repository_id": "1398659858",
+                "repository_owner_id": "13787208",
+                "event_name": event,
+                "ref": git_ref,
+                "job_workflow_ref": format!("xangcastle/rules_vite/.github/workflows/ferris-ci.yml@{git_ref}"),
+                "run_id": "4242",
+            }),
+        )
+    }
+
+    #[tokio::test]
+    async fn github_push_and_workflow_dispatch_grant_client_on_allowlisted_grpc_only() {
+        let (state, _, github_issuer) = multi_issuer_state().await;
+        let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
+
+        for event in ["push", "workflow_dispatch"] {
+            let token = github_jwt(&github_issuer, event, "refs/heads/main");
+            let principal = state.authorize(&token).await.unwrap();
+            assert_eq!(principal.role, Role::Client);
+            assert_eq!(principal.issuer, IssuerKind::GitHub);
+            assert_eq!(principal.name, "github:1398659858:4242");
+            assert_eq!(
+                principal.membership.resolve("").unwrap().as_str(),
+                "gh-rules-vite"
+            );
+            assert!(!principal.sandboxes);
+
+            let bearer = format!("Bearer {token}");
+            for path in CACHE_READ_PATHS
+                .iter()
+                .chain(GITHUB_EXEC_AND_WRITE_PATHS.iter())
+                .chain(std::iter::once(&UPDATE_ACTION_RESULT_PATH))
+            {
+                assert_eq!(
+                    grpc_status_of(state.clone(), path, Some(&bearer)).await,
+                    None,
+                    "{event} should reach {path}"
+                );
+            }
+            for blocked in [
+                "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+                "/build.bazel.remote.asset.v1.Fetch/FetchDirectory",
+                WORKER_PATH,
+                "/build.bazel.remote.execution.v2.ContentAddressableStorage/SplitBlob",
+                "/unknown.v1.Future/Call",
+            ] {
+                assert_eq!(
+                    grpc_status_of(state.clone(), blocked, Some(&bearer)).await,
+                    denied,
+                    "{event} must be denied on {blocked}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn github_pull_request_grants_developer_without_action_cache_write() {
+        let (state, _, github_issuer) = multi_issuer_state().await;
+        let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
+        let token = github_jwt(&github_issuer, "pull_request", "refs/pull/19/merge");
+        let principal = state.authorize(&token).await.unwrap();
+        assert_eq!(principal.role, Role::Developer);
+        assert_eq!(principal.issuer, IssuerKind::GitHub);
+        assert_eq!(
+            principal.membership.resolve("").unwrap().as_str(),
+            "gh-rules-vite"
+        );
+
+        let bearer = format!("Bearer {token}");
+        for allowed in [
+            "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+            "/build.bazel.remote.execution.v2.Execution/Execute",
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+            "/google.bytestream.ByteStream/Write",
+            "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream",
+        ] {
+            assert_eq!(
+                grpc_status_of(state.clone(), allowed, Some(&bearer)).await,
+                None,
+                "same-repo PR should reach {allowed}"
+            );
+        }
+        for blocked in [
+            UPDATE_ACTION_RESULT_PATH,
+            "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+            WORKER_PATH,
+        ] {
+            assert_eq!(
+                grpc_status_of(state.clone(), blocked, Some(&bearer)).await,
+                denied,
+                "same-repo PR must be denied on {blocked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn github_pull_request_target_and_policy_mismatches_return_permission_denied() {
+        let (state, _, github_issuer) = multi_issuer_state().await;
+        let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
+        let now = unix_now();
+
+        let pr_target = github_jwt(&github_issuer, "pull_request_target", "refs/heads/main");
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                CAS_PATH,
+                Some(&format!("Bearer {pr_target}"))
+            )
+            .await,
+            denied
+        );
+
+        let renamed_repo = signed_with(
+            GITHUB_TEST_KEY,
+            "gh-key",
+            serde_json::json!({
+                "iss": github_issuer,
+                "aud": GITHUB_AUDIENCE,
+                "nbf": now - 10,
+                "exp": now + 300,
+                "repository_id": "9999999999",
+                "repository_owner_id": "13787208",
+                "event_name": "push",
+                "ref": "refs/heads/main",
+                "job_workflow_ref": "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@refs/heads/main",
+                "run_id": "1",
+            }),
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                CAS_PATH,
+                Some(&format!("Bearer {renamed_repo}"))
+            )
+            .await,
+            denied
+        );
+
+        let transferred_owner = signed_with(
+            GITHUB_TEST_KEY,
+            "gh-key",
+            serde_json::json!({
+                "iss": github_issuer,
+                "aud": GITHUB_AUDIENCE,
+                "nbf": now - 10,
+                "exp": now + 300,
+                "repository_id": "1398659858",
+                "repository_owner_id": "7777777",
+                "event_name": "push",
+                "ref": "refs/heads/main",
+                "job_workflow_ref": "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@refs/heads/main",
+                "run_id": "2",
+            }),
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                CAS_PATH,
+                Some(&format!("Bearer {transferred_owner}"))
+            )
+            .await,
+            denied
+        );
+
+        let wrong_workflow = signed_with(
+            GITHUB_TEST_KEY,
+            "gh-key",
+            serde_json::json!({
+                "iss": github_issuer,
+                "aud": GITHUB_AUDIENCE,
+                "nbf": now - 10,
+                "exp": now + 300,
+                "repository_id": "1398659858",
+                "repository_owner_id": "13787208",
+                "event_name": "push",
+                "ref": "refs/heads/main",
+                "job_workflow_ref": "xangcastle/rules_vite/.github/workflows/unlisted.yml@refs/heads/main",
+                "run_id": "3",
+            }),
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                CAS_PATH,
+                Some(&format!("Bearer {wrong_workflow}"))
+            )
+            .await,
+            denied
+        );
+
+        let feature_branch = github_jwt(&github_issuer, "push", "refs/heads/feature");
+        assert_eq!(
+            grpc_status_of(state, CAS_PATH, Some(&format!("Bearer {feature_branch}"))).await,
+            denied
+        );
+    }
+
+    #[tokio::test]
+    async fn github_oidc_enforces_audience_nbf_exp_and_cross_issuer_key_isolation() {
+        let (state, primary_issuer, github_issuer) = multi_issuer_state().await;
+        let unauthenticated = Some((tonic::Code::Unauthenticated as i32).to_string());
+        let now = unix_now();
+
+        let base_claims = |aud: &str, nbf: Option<u64>, exp: u64, iss: &str| {
+            let mut value = serde_json::json!({
+                "iss": iss,
+                "aud": aud,
+                "exp": exp,
+                "repository_id": "1398659858",
+                "repository_owner_id": "13787208",
+                "event_name": "push",
+                "ref": "refs/heads/main",
+                "job_workflow_ref": "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@refs/heads/main",
+                "run_id": "99",
+            });
+            if let Some(nbf) = nbf {
+                value["nbf"] = serde_json::json!(nbf);
+            }
+            value
+        };
+
+        let cases = [
+            signed_with(
+                GITHUB_TEST_KEY,
+                "gh-key",
+                base_claims(
+                    "https://other.example.com",
+                    Some(now - 10),
+                    now + 300,
+                    &github_issuer,
+                ),
+            ),
+            signed_with(
+                GITHUB_TEST_KEY,
+                "gh-key",
+                base_claims(GITHUB_AUDIENCE, None, now + 300, &github_issuer),
+            ),
+            signed_with(
+                GITHUB_TEST_KEY,
+                "gh-key",
+                base_claims(GITHUB_AUDIENCE, Some(now + 120), now + 600, &github_issuer),
+            ),
+            signed_with(
+                GITHUB_TEST_KEY,
+                "gh-key",
+                base_claims(GITHUB_AUDIENCE, Some(now - 300), now - 120, &github_issuer),
+            ),
+            signed_with(
+                TEST_KEY,
+                "kc-key",
+                base_claims(GITHUB_AUDIENCE, Some(now - 10), now + 300, &github_issuer),
+            ),
+            signed_with(
+                GITHUB_TEST_KEY,
+                "gh-key",
+                serde_json::json!({
+                    "iss": primary_issuer,
+                    "exp": now + 300,
+                    "azp": "rbe-cli",
+                    "preferred_username": "alice",
+                }),
+            ),
+            signed_with(
+                GITHUB_TEST_KEY,
+                "gh-key",
+                base_claims(
+                    GITHUB_AUDIENCE,
+                    Some(now - 10),
+                    now + 300,
+                    "https://rogue.example.com",
+                ),
+            ),
+        ];
+
+        for token in cases {
+            assert_eq!(
+                grpc_status_of(state.clone(), CAS_PATH, Some(&format!("Bearer {token}"))).await,
+                unauthenticated
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn github_jwt_is_forbidden_on_every_protected_http_route_while_primary_works() {
+        let (state, primary_issuer, github_issuer) = multi_issuer_state().await;
+        let app = Router::new()
+            .route("/api/blobs/{hash}/{size}", get(|| async { "blob" }))
+            .route("/api/cas/urls", axum::routing::post(|| async { "urls" }))
+            .route(
+                "/api/cas/blobs/{hash}/{size}",
+                axum::routing::put(|| async { "put" }),
+            )
+            .route("/api/sandboxes", get(|| async { "sandboxes" }))
+            .route("/api/workers", get(|| async { "workers" }))
+            .route("/api/ws", get(|| async { "ws" }))
+            .route("/api/report", axum::routing::post(|| async { "report" }))
+            .route("/api/warm-leases", axum::routing::post(|| async { "warm" }))
+            .route("/api/proxy/externals", get(|| async { "proxy" }))
+            .route("/api/graphs/demo", get(|| async { "graph" }))
+            .route("/api/stats", get(|| async { "stats" }))
+            .route("/mcp", axum::routing::post(|| async { "mcp" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+
+        let gh_token = github_jwt(&github_issuer, "push", "refs/heads/main");
+        for (method, uri) in [
+            (axum::http::Method::GET, "/api/blobs/abcd/12"),
+            (axum::http::Method::POST, "/api/cas/urls"),
+            (axum::http::Method::PUT, "/api/cas/blobs/abcd/12"),
+            (axum::http::Method::GET, "/api/sandboxes"),
+            (axum::http::Method::GET, "/api/workers"),
+            (axum::http::Method::GET, "/api/ws"),
+            (axum::http::Method::POST, "/api/report"),
+            (axum::http::Method::POST, "/api/warm-leases"),
+            (axum::http::Method::GET, "/api/proxy/externals"),
+            (axum::http::Method::GET, "/api/graphs/demo"),
+            (axum::http::Method::GET, "/api/stats"),
+            (axum::http::Method::POST, "/mcp"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    HttpRequest::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {gh_token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "GitHub JWT must get 403 on {uri}"
+            );
+        }
+
+        let ws_query = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri(format!("/api/ws?token={gh_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_query.status(), StatusCode::FORBIDDEN);
+
+        let now = unix_now();
+        let kc_token = signed_with(
+            TEST_KEY,
+            "kc-key",
+            serde_json::json!({
+                "iss": primary_issuer,
+                "exp": now + 300,
+                "azp": "rbe-cli",
+                "preferred_username": "alice",
+            }),
+        );
+        let kc_principal = state.authorize(&kc_token).await.unwrap();
+        assert_eq!(kc_principal.issuer, IssuerKind::Primary);
+        assert_eq!(kc_principal.membership, Membership::Unscoped);
+        let kc_http = app
+            .clone()
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/stats")
+                    .header(header::AUTHORIZATION, format!("Bearer {kc_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(kc_http.status(), StatusCode::OK);
+
+        let static_ci = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/api/stats")
+                    .header(header::AUTHORIZATION, "Bearer ci-machine-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(static_ci.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn load_github_oidc_config_validates_file_and_rejects_issuer_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("github-oidc.json");
+        std::fs::write(
+            &path,
+            r#"{
+                "audience": "https://rbe.example.com",
+                "repos": [{
+                    "tenant": "gh-rules-vite",
+                    "repository_id": "1398659858",
+                    "repository_owner_id": "13787208",
+                    "allowed_workflow_ref_prefixes": [
+                        "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@"
+                    ]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let loaded = load_github_oidc_config(
+            path.to_str().unwrap(),
+            Some("https://kc.example.com/realms/acme"),
+        )
+        .unwrap();
+        assert_eq!(
+            loaded.issuer,
+            rbe_core::github_oidc::DEFAULT_GITHUB_OIDC_ISSUER
+        );
+        assert_eq!(loaded.repos.len(), 1);
+
+        assert!(load_github_oidc_config(
+            path.to_str().unwrap(),
+            Some(rbe_core::github_oidc::DEFAULT_GITHUB_OIDC_ISSUER),
+        )
+        .is_err());
+
+        let bad_path = dir.path().join("bad.json");
+        std::fs::write(&bad_path, r#"{"audience": ""}"#).unwrap();
+        assert!(load_github_oidc_config(bad_path.to_str().unwrap(), None).is_err());
+        assert!(
+            load_github_oidc_config(dir.path().join("missing.json").to_str().unwrap(), None)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_only_role_permits_cache_reads_and_denies_writes_execution_bes_and_fetch() {
+        let denied_paths = [
+            "/build.bazel.remote.execution.v2.Execution/Execute",
+            "/build.bazel.remote.execution.v2.Execution/WaitExecution",
+            UPDATE_ACTION_RESULT_PATH,
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+            "/google.bytestream.ByteStream/Write",
+            "/google.bytestream.ByteStream/QueryWriteStatus",
+            "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream",
+            "/google.devtools.build.v1.PublishBuildEvent/PublishLifecycleEvent",
+            "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+            "/build.bazel.remote.asset.v1.Fetch/FetchDirectory",
+            WORKER_PATH,
+            "/unknown.v1.Future/Call",
+        ];
+
+        for issuer in [IssuerKind::Primary, IssuerKind::GitHub] {
+            let principal = Principal {
+                role: Role::ReadOnly,
+                name: "reader".to_string(),
+                membership: Membership::Of(vec![Tenant::parse("gh-rules-vite").unwrap()]),
+                sandboxes: false,
+                readonly: true,
+                issuer,
+                worker_pool: WorkerPool::default_pool(),
+            };
+            for allowed in CACHE_READ_PATHS {
+                assert!(
+                    may_call(&principal, allowed),
+                    "Role::ReadOnly ({issuer:?}) should allow {allowed}"
+                );
+            }
+            for blocked in denied_paths {
+                assert!(
+                    !may_call(&principal, blocked),
+                    "Role::ReadOnly ({issuer:?}) must deny {blocked}"
+                );
+            }
+        }
+
+        let github_issuer = serve_issuer_with_key("gh-key", GITHUB_TEST_KEY_MODULUS).await;
+        let github_oidc = GitHubOidcConfig {
+            issuer: github_issuer.clone(),
+            audience: GITHUB_AUDIENCE.to_string(),
+            repos: vec![rbe_core::github_oidc::GitHubRepoPolicy {
+                tenant: "gh-rules-vite".to_string(),
+                repository_id: "1398659858".to_string(),
+                repository_owner_id: "13787208".to_string(),
+                default_branch: "main".to_string(),
+                allow_release_tags: false,
+                pr_role: rbe_core::github_oidc::GitHubPrRole::ReadOnly,
+                allowed_workflow_ref_prefixes: vec![
+                    "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@".to_string(),
+                ],
+                disabled: false,
+                max_cpu_minutes_per_day: None,
+                max_cas_bytes: None,
+                public_bes: false,
+            }],
+        };
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec![],
+            readonly_tokens: vec![],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(github_oidc),
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
+        }));
+
+        let pr_token = github_jwt(&github_issuer, "pull_request", "refs/pull/7/merge");
+        let principal = state.authorize(&pr_token).await.unwrap();
+        assert_eq!(principal.role, Role::ReadOnly);
+        assert!(principal.readonly);
+
+        let bearer = format!("Bearer {pr_token}");
+        let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
+        for allowed in CACHE_READ_PATHS {
+            assert_eq!(
+                grpc_status_of(state.clone(), allowed, Some(&bearer)).await,
+                None,
+                "GitHub Role::ReadOnly should reach {allowed}"
+            );
+        }
+        for blocked in denied_paths {
+            assert_eq!(
+                grpc_status_of(state.clone(), blocked, Some(&bearer)).await,
+                denied,
+                "GitHub Role::ReadOnly must be denied on {blocked}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn github_oidc_hot_reload_kill_switch_revokes_cached_jwt_and_survives_invalid_updates() {
+        let github_issuer = serve_issuer_with_key("gh-key", GITHUB_TEST_KEY_MODULUS).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("github-oidc.json");
+
+        let write_config = |disabled: bool, max_cpu_minutes_per_day: Option<u64>| {
+            let doc = serde_json::json!({
+                "issuer": github_issuer,
+                "audience": GITHUB_AUDIENCE,
+                "repos": [{
+                    "tenant": "gh-rules-vite",
+                    "repository_id": "1398659858",
+                    "repository_owner_id": "13787208",
+                    "default_branch": "main",
+                    "allowed_workflow_ref_prefixes": [
+                        "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@"
+                    ],
+                    "disabled": disabled,
+                    "max_cpu_minutes_per_day": max_cpu_minutes_per_day,
+                }]
+            });
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+
+        write_config(false, Some(120));
+        let initial = load_github_oidc_config(path.to_str().unwrap(), None).unwrap();
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec![],
+            readonly_tokens: vec![],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(initial),
+            github_oidc_path: Some(path.clone()),
+            public_bes_tenants: vec![],
+        }));
+
+        let tenant = Tenant::parse("gh-rules-vite").unwrap();
+        let token = github_jwt(&github_issuer, "push", "refs/heads/main");
+        let bearer = format!("Bearer {token}");
+        let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
+
+        assert!(!state.is_tenant_disabled(&tenant));
+        assert_eq!(state.github_cpu_limit_minutes(&tenant), Some(120));
+        assert_eq!(
+            grpc_status_of(state.clone(), CAS_PATH, Some(&bearer)).await,
+            None
+        );
+
+        write_config(true, Some(30));
+        state.reload_github_config_now();
+        assert!(state.is_tenant_disabled(&tenant));
+        assert_eq!(state.github_cpu_limit_minutes(&tenant), Some(30));
+        assert_eq!(
+            grpc_status_of(state.clone(), CAS_PATH, Some(&bearer)).await,
+            denied,
+            "kill switch must immediately revoke an already-cached JWT"
+        );
+
+        std::fs::write(&path, b"{not valid json").unwrap();
+        state.reload_github_config_now();
+        assert!(
+            state.is_tenant_disabled(&tenant),
+            "invalid reload must keep the previous valid policy active"
+        );
+        assert_eq!(
+            grpc_status_of(state.clone(), CAS_PATH, Some(&bearer)).await,
+            denied
+        );
+
+        write_config(false, Some(240));
+        state.reload_github_config_now();
+        assert!(!state.is_tenant_disabled(&tenant));
+        assert_eq!(state.github_cpu_limit_minutes(&tenant), Some(240));
+        assert_eq!(
+            grpc_status_of(state.clone(), CAS_PATH, Some(&bearer)).await,
+            None,
+            "clearing disabled must restore access without restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn pool_scoped_worker_tokens_bind_worker_pool_and_reject_malformed_entries() {
+        let state = AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec!["pub-secret".to_string(), "client-secret".to_string()],
+            readonly_tokens: vec!["pub-secret".to_string()],
+            worker_tokens: vec![
+                "default-worker-secret".to_string(),
+                "@public:pub-secret".to_string(),
+                "@BAD POOL:bad-secret".to_string(),
+                "@:empty-pool".to_string(),
+                "@public:".to_string(),
+            ],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
+        });
+
+        let pub_worker = state.authorize("pub-secret").await.unwrap();
+        assert_eq!(pub_worker.role, Role::Worker);
+        assert_eq!(pub_worker.worker_pool, WorkerPool::public());
+        assert_eq!(pub_worker.membership, Membership::Unscoped);
+
+        let def_worker = state.authorize("default-worker-secret").await.unwrap();
+        assert_eq!(def_worker.role, Role::Worker);
+        assert_eq!(def_worker.worker_pool, WorkerPool::default_pool());
+
+        let client = state.authorize("client-secret").await.unwrap();
+        assert_eq!(client.role, Role::Client);
+        assert_eq!(client.worker_pool, WorkerPool::default_pool());
+
+        for bad in [
+            "bad-secret",
+            "@BAD POOL:bad-secret",
+            "empty-pool",
+            "@public:",
+        ] {
+            assert!(
+                state.authorize(bad).await.is_err(),
+                "malformed worker entry {bad:?} must never authorize"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_public_worker_token_env_binds_public_pool_and_ignores_blank() {
+        let absent = combine_worker_tokens("default-tok", "");
+        assert_eq!(absent, vec!["default-tok"]);
+
+        let blank = combine_worker_tokens("default-tok", "  ,  ");
+        assert_eq!(blank, vec!["default-tok"]);
+
+        let combined = combine_worker_tokens("default-tok", "pub-tok");
+        assert_eq!(combined, vec!["default-tok", "@public:pub-tok"]);
+
+        let state = AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec![],
+            readonly_tokens: vec![],
+            worker_tokens: combined,
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
+        });
+
+        let default_worker = state.authorize("default-tok").await.unwrap();
+        assert_eq!(default_worker.role, Role::Worker);
+        assert_eq!(default_worker.worker_pool, WorkerPool::default_pool());
+
+        let public_worker = state.authorize("pub-tok").await.unwrap();
+        assert_eq!(public_worker.role, Role::Worker);
+        assert_eq!(public_worker.worker_pool, WorkerPool::public());
+    }
+
+    #[tokio::test]
+    async fn public_bes_anonymous_http_allowlist_and_github_jwt_denial() {
+        let github_issuer = serve_issuer_with_key("gh-key", GITHUB_TEST_KEY_MODULUS).await;
+        let github_oidc = GitHubOidcConfig {
+            issuer: github_issuer.clone(),
+            audience: GITHUB_AUDIENCE.to_string(),
+            repos: vec![rbe_core::github_oidc::GitHubRepoPolicy {
+                tenant: "gh-rules-vite".to_string(),
+                repository_id: "1398659858".to_string(),
+                repository_owner_id: "13787208".to_string(),
+                default_branch: "main".to_string(),
+                allow_release_tags: false,
+                pr_role: rbe_core::github_oidc::GitHubPrRole::Developer,
+                allowed_workflow_ref_prefixes: vec![
+                    "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@".to_string(),
+                ],
+                disabled: false,
+                max_cpu_minutes_per_day: None,
+                max_cas_bytes: None,
+                public_bes: true,
+            }],
+        };
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec!["ci-token".to_string()],
+            readonly_tokens: vec![],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(github_oidc),
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
+        }));
+
+        assert!(state.has_public_bes());
+        assert_eq!(
+            state.public_bes_tenants(),
+            vec![Tenant::parse("gh-rules-vite").unwrap()]
+        );
+
+        let echo = |principal: Option<axum::Extension<Principal>>| async move {
+            match principal {
+                Some(axum::Extension(p)) => format!("{:?}:{:?}", p.role, p.membership),
+                None => "none".to_string(),
+            }
+        };
+        let app = axum::Router::new()
+            .fallback(echo)
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+
+        let send = |method: Method, uri: &str, auth_hdr: Option<&str>| {
+            let app = app.clone();
+            let uri = uri.to_string();
+            let auth_hdr = auth_hdr.map(str::to_string);
+            async move {
+                let mut builder = axum::http::Request::builder().method(method).uri(uri);
+                if let Some(h) = auth_hdr {
+                    builder = builder.header(header::AUTHORIZATION, h);
+                }
+                app.oneshot(builder.body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap()
+            }
+        };
+
+        let allowed = [
+            "/api/health",
+            "/api/stats",
+            "/api/builds?tenant=gh-rules-vite&commit=abc",
+            "/api/builds/inv-1",
+            "/api/builds/inv-1/events",
+            "/api/builds/inv-1/timeline",
+            "/api/builds/inv-1/log",
+            "/api/builds/inv-1/inputs",
+            "/api/builds/inv-1/profile",
+            "/api/builds/inv-1/misses",
+            "/api/builds/inv-1/targets",
+            "/api/builds/inv-1/blobs/abcd/12",
+            "/api/targets",
+            "/api/targets/%2F%2Fpkg%3At",
+            "/api/tests",
+            "/api/tests/%2F%2Fpkg%3Atest",
+        ];
+        for path in allowed {
+            let resp = send(Method::GET, path, None).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "anonymous GET {path} must be allowed"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body = String::from_utf8_lossy(&body);
+            assert!(
+                body.contains("ReadOnly") && body.contains("gh-rules-vite"),
+                "anonymous {path} got {body}"
+            );
+            let head_resp = send(Method::HEAD, path, None).await;
+            assert_eq!(
+                head_resp.status(),
+                StatusCode::OK,
+                "anonymous HEAD {path} must be allowed"
+            );
+            let post_resp = send(Method::POST, path, None).await;
+            assert_eq!(
+                post_resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "anonymous POST {path} must be 401"
+            );
+        }
+
+        let denied = [
+            "/api/ws",
+            "/api/workers",
+            "/api/blobs/abcd/12",
+            "/api/cas/urls",
+            "/api/cas/blobs/abcd/12",
+            "/api/sandboxes",
+            "/api/sandboxes/sb-1",
+            "/api/proxy/externals",
+            "/api/report",
+            "/api/warm-profiles",
+            "/api/warm-leases",
+            "/api/warm-images",
+            "/api/graph",
+            "/api/graphs/ws",
+            "/mcp",
+            "/mcp/sse",
+            "/api/builds/inv-1/blobs/abcd/12/extra",
+            "/api/builds/../workers",
+        ];
+        for path in denied {
+            let resp = send(Method::GET, path, None).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "anonymous GET {path} must be 401"
+            );
+        }
+
+        assert_eq!(
+            send(Method::GET, "/api/builds", Some("Bearer bogus"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "invalid bearer token must never fall back to anonymous"
+        );
+        assert_eq!(
+            send(Method::GET, "/api/builds", Some("Basic abc"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "non-bearer Authorization header must never fall back to anonymous"
+        );
+
+        let gh_jwt = github_jwt(&github_issuer, "push", "refs/heads/main");
+        let gh_hdr = format!("Bearer {gh_jwt}");
+        for path in [
+            "/api/builds",
+            "/api/blobs/abcd/12",
+            "/api/cas/urls",
+            "/api/sandboxes",
+            "/api/ws",
+            "/mcp",
+        ] {
+            let resp = send(Method::GET, path, Some(&gh_hdr)).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "GitHub JWT on {path} must be 403"
+            );
+        }
+    }
+
+    #[test]
+    fn has_public_bes_is_false_when_http_auth_is_disabled() {
+        let state = AuthState::new(AuthConfig {
+            enabled: false,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec![],
+            readonly_tokens: vec![],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(GitHubOidcConfig {
+                issuer: "https://token.actions.githubusercontent.com".to_string(),
+                audience: GITHUB_AUDIENCE.to_string(),
+                repos: vec![rbe_core::github_oidc::GitHubRepoPolicy {
+                    tenant: "gh-rules-vite".to_string(),
+                    repository_id: "1398659858".to_string(),
+                    repository_owner_id: "13787208".to_string(),
+                    default_branch: "main".to_string(),
+                    allow_release_tags: false,
+                    pr_role: rbe_core::github_oidc::GitHubPrRole::Developer,
+                    allowed_workflow_ref_prefixes: vec![
+                        "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@".to_string(),
+                    ],
+                    disabled: false,
+                    max_cpu_minutes_per_day: None,
+                    max_cas_bytes: None,
+                    public_bes: true,
+                }],
+            }),
+            github_oidc_path: None,
+            public_bes_tenants: vec![Tenant::parse("gh-extra").unwrap()],
+        });
+
+        assert!(
+            !state.has_public_bes(),
+            "PUBLIC_BES UI flag must stay false when HTTP auth is disabled"
+        );
     }
 }

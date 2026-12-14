@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { RefreshCwIcon, TargetIcon } from "lucide-react";
+import { InfoIcon, RefreshCwIcon, TargetIcon } from "lucide-react";
 import { getTargets } from "@/api/bes";
 import StatusBadge from "@/components/StatusBadge";
 import Pager from "@/components/Pager";
@@ -24,6 +24,38 @@ import {
   TableRow,
 } from "@/shadcn/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/shadcn/ui/tabs";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/shadcn/ui/tooltip";
+
+function HeaderHint({
+  label,
+  hint,
+  align = "left",
+}: {
+  label: string;
+  hint: string;
+  align?: "left" | "right";
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <button
+          type="button"
+          className={
+            align === "right"
+              ? "inline-flex items-center justify-end gap-1 hover:text-foreground focus-visible:outline-none"
+              : "inline-flex items-center gap-1 hover:text-foreground focus-visible:outline-none"
+          }
+        >
+          <span>{label}</span>
+          <InfoIcon className="size-3.5 text-muted-foreground" />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs text-left font-normal">
+        {hint}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
 const PAGE_SIZE = 50;
 
@@ -142,8 +174,19 @@ export default function Targets() {
                   <TableHead className="pl-6">Target</TableHead>
                   <TableHead>Latest</TableHead>
                   <TableHead className="text-right">Runs</TableHead>
-                  <TableHead>Passed / failed / cached</TableHead>
-                  <TableHead className="text-right">Actions</TableHead>
+                  <TableHead>
+                    <HeaderHint
+                      label="Passed / failed / cached"
+                      hint="Target-level outcomes across builds. Bazel marks a target as cached only for cached tests; compiled targets with action cache hits still count as passed."
+                    />
+                  </TableHead>
+                  <TableHead className="text-right">
+                    <HeaderHint
+                      label="Actions"
+                      hint="Action-level executions and ActionCache hits recorded across builds of this target."
+                      align="right"
+                    />
+                  </TableHead>
                   <TableHead className="pr-6">Tags</TableHead>
                 </TableRow>
               </TableHeader>

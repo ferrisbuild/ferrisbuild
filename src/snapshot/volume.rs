@@ -821,13 +821,17 @@ pub fn mount_volume(device: &Path, mountpoint: &Path, owner: Option<(u32, u32)>)
     Ok(())
 }
 
+/// Mounts a block device read-only as ext4 without replaying its journal,
+/// as `mount -o ro,noload` does.
+pub fn mount_ro_ext4(device: &Path, mountpoint: &Path) -> Result<()> {
+    mount(device, mountpoint, "ext4", libc::MS_RDONLY, "noload")
+}
+
 /// Binds the image file `file` read-only to a loop device that goes away
 /// with the mount, and mounts its ext4 file system at `mountpoint` without
 /// replaying its journal, as `mount -o loop,ro,noload` does.
 pub fn mount_image(file: &Path, mountpoint: &Path) -> Result<()> {
-    mount_bound(file, true, |device| {
-        mount(device, mountpoint, "ext4", libc::MS_RDONLY, "noload")
-    })
+    mount_bound(file, true, |device| mount_ro_ext4(device, mountpoint))
 }
 
 /// Binds `file` to a loop device, runs `mount_it` on it, and only then

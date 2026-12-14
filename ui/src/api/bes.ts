@@ -16,8 +16,14 @@ import type {
   TargetExecution,
   TestSummary,
   TestExecution,
+  InvoiceReport,
 } from "../types";
-import { authHeader, login } from "../auth/oidc";
+import {
+  authHeader,
+  isAnonymousPublic,
+  login,
+  signsIn,
+} from "../auth/oidc";
 
 const api = axios.create({
   baseURL: "/api",
@@ -35,7 +41,12 @@ api.interceptors.request.use(async (config) => {
 });
 
 api.interceptors.response.use(undefined, (error) => {
-  if (axios.isAxiosError(error) && error.response?.status === 401) {
+  if (
+    axios.isAxiosError(error) &&
+    error.response?.status === 401 &&
+    signsIn &&
+    !isAnonymousPublic()
+  ) {
     void login();
   }
   return Promise.reject(error);
@@ -46,9 +57,23 @@ export async function getStats(): Promise<GlobalStats> {
   return data;
 }
 
+export async function postReport(
+  start: string,
+  end: string,
+): Promise<InvoiceReport> {
+  const { data } = await api.post<InvoiceReport>("/report", {
+    start,
+    end,
+    node_groups: [],
+  });
+  return data;
+}
+
 export interface BuildsQuery {
   limit?: number;
   cursor?: string;
+  tenant?: string;
+  commit?: string;
   branch?: string;
   pr?: string;
   status?: BuildStatus;
@@ -106,10 +131,10 @@ export async function getLog(id: string): Promise<string> {
   return data;
 }
 
-/** Where the UI can read a blob Bazel uploaded to the CAS (action logs). */
-export function blobUrl(ref?: FileReference | null) {
-  if (!ref?.digest || !ref.length) return undefined;
-  return `/api/blobs/${ref.digest}/${ref.length}`;
+/** Where the UI can read a CAS blob referenced by build `buildId` (action logs). */
+export function blobUrl(buildId: string, ref?: FileReference | null) {
+  if (!buildId || !ref?.digest || !ref.length) return undefined;
+  return `/api/builds/${encodeURIComponent(buildId)}/blobs/${ref.digest}/${ref.length}`;
 }
 
 export async function getBlobText(url: string): Promise<string> {

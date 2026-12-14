@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ArrowLeftIcon, SearchXIcon } from "lucide-react";
 import { useLiveBuild } from "@/hooks/useLive";
-import StatusBadge from "@/components/StatusBadge";
+import StatusBadge, { buildStatus } from "@/components/StatusBadge";
 import { BuildOrigin, invocationTitle } from "@/components/BuildMeta";
 import {
   cacheHitRatio,
@@ -78,7 +78,7 @@ function Header({
                 <ArrowLeftIcon />
               </Link>
             </Button>
-            <StatusBadge status={build.status} />
+            <StatusBadge status={buildStatus(build)} />
             <h2 className="truncate text-xl font-semibold">
               {invocationTitle(build)}
             </h2>

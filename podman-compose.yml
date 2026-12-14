@@ -1,6 +1,6 @@
 services:
   server:
-    image: ${FERRIS_SERVER_IMAGE:-docker.io/xangcastle/ferris-server:latest}
+    image: ${FERRIS_SERVER_IMAGE:-ghcr.io/ferrisbuild/ferris-server:latest}
     container_name: ferrisrbe-server
     ports:
       - "9094:9094"
@@ -16,7 +16,7 @@ services:
     restart: unless-stopped
 
   worker:
-    image: ${FERRIS_WORKER_IMAGE:-docker.io/xangcastle/ferris-worker:latest}
+    image: ${FERRIS_WORKER_IMAGE:-ghcr.io/ferrisbuild/ferris-worker:latest}
     container_name: ferrisrbe-worker
     volumes:
       - ferrisrbe-worker-data:/workspace

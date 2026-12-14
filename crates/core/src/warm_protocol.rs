@@ -13,6 +13,36 @@ pub const IMAGE_MANIFEST_VERSION: u32 = 1;
 /// The one output of the `ActionResult` an image's manifest is recorded as.
 pub const IMAGE_MANIFEST_PATH: &str = "manifest.json";
 
+/// `--build_metadata` key naming the generation a job resumed; empty declares
+/// a cold runner and its absence leaves warm use undetermined.
+pub const WARM_IMAGE_METADATA: &str = "FERRIS_WARM_IMAGE";
+
+/// Prefix of the Kubernetes node labels advertising which warm images a node
+/// currently holds (`ferrisrbe.dev/warm-<16-hex>=1`).
+pub const WARM_IMAGE_LABEL_PREFIX: &str = "ferrisrbe.dev/warm-";
+
+/// Short deterministic key (16 lowercase hex digits of SHA-256) identifying a
+/// single warm image name in Kubernetes labels and Job annotations.
+pub fn warm_image_key(image: &str) -> String {
+    let digest = DigestInfo::from_bytes(image.as_bytes());
+    digest.hash[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Formats a Kubernetes node label key from an image key returned by
+/// [`warm_image_key`]: `ferrisrbe.dev/warm-<16-hex>` (21-char name, <= 63).
+pub fn warm_image_label_from_key(key: &str) -> String {
+    format!("{WARM_IMAGE_LABEL_PREFIX}{key}")
+}
+
+/// Kubernetes node label key advertising that a node holds `image`:
+/// `ferrisrbe.dev/warm-<16-hex>` (value `"1"`).
+pub fn warm_image_label(image: &str) -> String {
+    warm_image_label_from_key(&warm_image_key(image))
+}
+
 /// The Action Cache key an image's manifest is recorded under, in the shared
 /// tenant: where `ferris-runner image push` writes it and the leader reads it.
 pub fn image_key(name: &str) -> DigestInfo {
@@ -155,4 +185,28 @@ pub struct Warmed {
     /// Whether the replay falls in the profile it claims: when it does not,
     /// the jobs' clients would not take the server it warmed.
     pub replays: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_image_label_is_deterministic_and_valid_k8s_label_key() {
+        let label = warm_image_label("warm/bf531904c04aed98/42");
+        let (prefix, name) = label.split_once('/').expect("label has prefix/name");
+        assert_eq!(prefix, "ferrisrbe.dev");
+        assert!(prefix.len() <= 253);
+        assert!(name.starts_with("warm-"));
+        assert_eq!(name.len(), 5 + 16);
+        assert!(name.len() <= 63);
+        let key = &name["warm-".len()..];
+        assert!(key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(label, warm_image_label("warm/bf531904c04aed98/42"));
+        assert_eq!(
+            label,
+            warm_image_label_from_key(&warm_image_key("warm/bf531904c04aed98/42"))
+        );
+        assert_ne!(label, warm_image_label("warm/bf531904c04aed98/43"));
+    }
 }

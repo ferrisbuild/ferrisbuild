@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rbe_runner::{Ended, Outcome, Progress, ATTEMPTS};
 use reqwest::{Method, StatusCode};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -15,8 +16,6 @@ use tracing::warn;
 
 use crate::board::{self, Board, JobRow, RevisionRow};
 use crate::config::MattermostSettings;
-use crate::run::{Ended, ATTEMPTS};
-use crate::sandbox::{Outcome, Progress};
 
 /// How long changes gather before the post is edited, so a burst of state
 /// changes costs one request.
@@ -130,7 +129,7 @@ impl Mattermost {
     }
 
     /// The oldest post of the channel that carries `group` and its board:
-    /// the one a ferris-ci that restarted had been editing.
+    /// the one a restarted broker had been editing.
     async fn find(&self, hashtag: &str, group: &str) -> anyhow::Result<Option<(String, Board)>> {
         let channel = self
             .request(
@@ -269,7 +268,7 @@ impl Post {
     }
 
     /// Shows where the run of job `name` is.
-    pub fn progress(&self, name: &str, progress: &Progress) {
+    pub fn progress(&self, name: &str, progress: &Progress<'_>) {
         self.update(name, |job| {
             if !progress.sandbox.is_empty() {
                 job.sandbox = progress.sandbox.to_string();
@@ -302,7 +301,7 @@ impl Post {
                 job.status = match ended.outcome {
                     Outcome::Passed => "passed",
                     Outcome::Failed { .. } => "failed",
-                    Outcome::Error(_) | Outcome::Interrupted => "warning",
+                    Outcome::Error(_) | Outcome::Interrupted | Outcome::Cancelled => "warning",
                 }
                 .into();
                 job.detail = ended.detail().chars().take(MAX_DETAIL).collect();

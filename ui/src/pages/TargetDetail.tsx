@@ -6,11 +6,13 @@ import {
   DatabaseIcon,
   HistoryIcon,
   LockIcon,
+  NetworkIcon,
   RepeatIcon,
   TargetIcon,
 } from "lucide-react";
 import { cn } from "cn";
 import { getTargetHistory } from "@/api/bes";
+import { graphTargetHref } from "@/components/graph/urlState";
 import StatusBadge from "@/components/StatusBadge";
 import TargetInputs from "@/components/TargetInputs";
 import TargetTimeline from "@/components/TargetTimeline";
@@ -162,6 +164,11 @@ export default function TargetDetail() {
             : "History across retained builds"
         }
       >
+        <Button variant="outline" size="sm" asChild>
+          <Link to={graphTargetHref(label)}>
+            <NetworkIcon /> View in graph
+          </Link>
+        </Button>
         <Button variant="outline" size="sm" asChild>
           <Link to="/targets">
             <ArrowLeftIcon /> Targets

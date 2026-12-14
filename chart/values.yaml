@@ -8,7 +8,7 @@ edition: pro
 
 server:
   image:
-    repository: docker.io/xangcastle/ferris-server
+    repository: ghcr.io/ferrisbuild/ferris-server
     tag: latest
     pullPolicy: IfNotPresent
   replicas: 2
@@ -37,7 +37,7 @@ server:
 worker:
   enabled: true
   image:
-    repository: docker.io/xangcastle/ferris-worker
+    repository: ghcr.io/ferrisbuild/ferris-worker
     tag: latest
     pullPolicy: IfNotPresent
   replicas: 1
@@ -65,6 +65,32 @@ worker:
   tolerations: []
   affinity: {}
   imagePullSecrets: []
+
+publicWorker:
+  enabled: false
+  image:
+    repository: ghcr.io/ferrisbuild/ferris-worker
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 0
+  maxConcurrent: 8
+  platform: "os=linux,arch=arm64,pool=public"
+  network: "never"
+  sandbox: "bwrap"
+  cgroups: "required"
+  tokenSecret:
+    name: ""
+    key: token
+  networkPolicy:
+    enabled: true
+  workspace:
+    sizeLimit: ""
+  env: {}
+  extraEnv: []
+  resources: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 s3:
   bucket: ""
@@ -117,8 +143,27 @@ prefetch:
   nodeSelector: ""
   taint: ferris-generation
   centralDir: /var/lib/ferris-central
+  lazyBlocks: false
   env: {}
   resources: {}
+  tolerations: []
+
+nbd:
+  enabled: false
+  centralDir: ""
+  minFree: 80G
+  deadConnTimeoutSecs: 60
+  hydrateConcurrency: 4
+  urlWindow: 64
+  metricsPort: 9102
+  env: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 2Gi
+  nodeSelector: {}
   tolerations: []
 
 sandboxes:
@@ -127,6 +172,9 @@ sandboxes:
   role: ""
   defaultTtlSecs: null
   maxTtlSecs: null
+  runCpu: ""
+  pools: {}
+  quotas: null
   jobUser: podman
   jobHome: /home/podman
   command: []
@@ -143,3 +191,7 @@ sandboxes:
   resources: {}
   nodeSelector: {}
   tolerations: []
+
+graph:
+  maxMemoryMb: 256
+  maxWorkspacesPerTenant: 32

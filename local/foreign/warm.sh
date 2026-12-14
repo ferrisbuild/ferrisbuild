@@ -17,7 +17,7 @@ room
 for tool in snapshot server criu; do [[ -x $bin/$tool ]] || { echo "no $bin/$tool"; exit 1; }; done
 vm mkdir -p "$vm_dir/bin" "$vm_dir/e2e"
 tar -C "$bin" -cf - snapshot server criu | vm_untar "$vm_dir/bin"
-tar -C "$here" -cf - inside.sh inside_commits.sh | vm_untar "$vm_dir/bin"
+tar -C "$here" -cf - inside.sh inside_commits.sh -C ../lazy inside_gate.sh inside_lazy_e2e.sh residency.py working_set.py | vm_untar "$vm_dir/bin"
 vm rm -rf "$vm_dir/e2e"
 vm mkdir -p "$vm_dir/e2e"
 watch_disk() {
@@ -40,4 +40,5 @@ networks_check "$image"
 pod run --rm --init --label "ferris-foreign=$name" --network "$CLOSED_NET" --privileged --security-opt label=disable --memory "$memory" \
   --tmpfs /tmp:size=2g -v /dev:/dev -v "$vm_dir/bin:/opt/ferris:ro" -v "$vm_dir/home:/home/podman" -v "$vm_dir/src:/src:ro" \
   -v "$vm_dir/e2e:/e2e" -e "TARGETS=$targets" -e "USE_BAZEL_VERSION=$version" -e "RESUMES=$resumes" -e "COMMITS=${COMMITS:-3}" \
-  -e "HEAP=$heap" -e "POOL=${FERRIS_FOREIGN_POOL:-12G}" "$image" bash "/opt/ferris/${SCRIPT:-inside.sh}"
+  -e "HEAP=$heap" -e "POOL=${FERRIS_FOREIGN_POOL:-12G}" \
+  -e "GATE_FLAGS=${GATE_FLAGS:-}" -e "GATE_TARGETS=${GATE_TARGETS:-}" -e "GATE_SECOND_ROUND=${GATE_SECOND_ROUND:-}" "$image" bash "/opt/ferris/${SCRIPT:-inside.sh}"

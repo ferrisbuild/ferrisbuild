@@ -1,133 +1,22 @@
 //! A job's run on a revision, over as many attempts as the cluster makes it
-//! take: one the cluster interrupted (its node reclaimed, an eviction) starts
-//! again, one whose command ended does not. The attempts leave no state but
-//! their pods, which a restarted ferris-ci finds by their `run_id`.
+//! take, delegating execution, adoption, and retries to [`rbe_runner`].
 
-use std::time::{Duration, Instant};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
-use serde::Deserialize;
-use serde_json::{json, Value};
+use rbe_runner::{CancelToken, FnObserver, RunSpec};
 
-use crate::board::elapsed;
 use crate::config::{Job, Repo};
-use crate::sandbox::{Client, Interruption, Outcome, Progress, Timeouts, TTL_SLACK};
+use crate::sandbox::{Client, Progress, Timeouts};
 
-/// How many times a run is started at most.
-pub const ATTEMPTS: u32 = 3;
-/// The waits before the second attempt and the third.
-pub const ATTEMPT_WAITS: [Duration; ATTEMPTS as usize - 1] =
-    [Duration::from_secs(15), Duration::from_secs(60)];
-/// The longest Kubernetes label value.
-const MAX_LABEL: usize = 63;
+pub use rbe_runner::{Ended, Retry, ATTEMPTS};
 
-/// Which interrupted runs of a job start again.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Retry {
-    /// Any.
-    #[default]
-    Infra,
-    /// One whose container never started: the command is not idempotent.
-    BeforeStart,
-    /// None.
-    Never,
-}
-
-impl Retry {
-    fn covers(self, interruption: &Interruption) -> bool {
-        match self {
-            Self::Infra => true,
-            Self::BeforeStart => !interruption.started,
-            Self::Never => false,
-        }
-    }
-}
-
-/// An attempt the cluster interrupted, and how long it lasted, the wait for a
-/// node included.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Interrupted {
-    pub interruption: Interruption,
-    pub lasted: Duration,
-}
-
-/// How a run ended, and what it took.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ended {
-    pub outcome: Outcome,
-    /// The attempt that ended it, counted from 1.
-    pub attempt: u32,
-    /// The attempts interrupted on the way; a restarted ferris-ci does not
-    /// know those before the one it followed.
-    pub interrupted: Vec<Interrupted>,
-}
-
-impl Ended {
-    /// The end of a run that was not interrupted.
-    pub fn at_once(outcome: Outcome) -> Self {
-        Self {
-            outcome,
-            attempt: 1,
-            interrupted: Vec::new(),
-        }
-    }
-
-    /// What there is to say of it besides passed or failed: the exit code or
-    /// the error, and its attempts when there was more than one.
-    pub fn detail(&self) -> String {
-        let interruptions = self
-            .interrupted
-            .iter()
-            .map(|i| {
-                let lasted = u64::try_from(i.lasted.as_millis()).unwrap_or(u64::MAX);
-                format!("{} after {}", i.interruption, elapsed(lasted))
-            })
-            .collect::<Vec<_>>()
-            .join("; ");
-        let known = if interruptions.is_empty() {
-            String::new()
-        } else {
-            format!(": {interruptions}")
-        };
-        let which = match self.attempt {
-            2 => "second",
-            _ => "third",
-        };
-        let why = match &self.outcome {
-            Outcome::Passed if self.attempt == 1 => return String::new(),
-            Outcome::Passed => return format!("passed on the {which} attempt{known}"),
-            Outcome::Interrupted if self.attempt == 1 => {
-                return format!("interrupted{known}, not retried")
-            }
-            Outcome::Interrupted => return format!("{} attempts interrupted{known}", self.attempt),
-            Outcome::Failed {
-                exit_code: Some(code),
-                ..
-            } => format!("exit {code}"),
-            Outcome::Failed {
-                reason: Some(reason),
-                ..
-            } => reason.clone(),
-            Outcome::Failed { .. } => "failed".into(),
-            Outcome::Error(e) => e.clone(),
-        };
-        match self.attempt {
-            1 => why,
-            _ => format!("{why}, on the {which} attempt{known}"),
-        }
-    }
-}
-
-/// The run of a job on a revision.
+/// The run of a Radicle job on a revision, adapting [`Repo`] and [`Job`] to
+/// [`rbe_runner::RunSpec`].
 #[derive(Debug, Clone)]
 pub struct Run {
-    /// The sandbox request, without its `run_id`.
-    body: Value,
-    /// What the run is of; its attempts' ids come from it.
-    name: String,
-    retry: Retry,
-    /// What its ids end in before the attempt: the retry it is, if one.
-    suffix: String,
+    spec: RunSpec,
+    run_timeout: Duration,
 }
 
 impl Run {
@@ -141,156 +30,97 @@ impl Run {
         head: &str,
         run_timeout: Duration,
     ) -> Self {
+        Self::with_pool(repo, job, None, rid, patch, head, run_timeout)
+    }
+
+    /// Like [`Self::new`], falling back to `default_pool` when neither `job`
+    /// nor `repo` selects a sandbox pool.
+    pub fn with_pool(
+        repo: &Repo,
+        job: &Job,
+        default_pool: Option<&str>,
+        rid: &str,
+        patch: &str,
+        head: &str,
+        run_timeout: Duration,
+    ) -> Self {
         let short = |s: &str, n: usize| s.chars().take(n).collect::<String>();
+        let pool = job
+            .pool
+            .as_deref()
+            .or(repo.pool.as_deref())
+            .or(default_pool)
+            .map(str::to_string);
         Self {
-            body: json!({
-                "job": job.job,
-                "repo": repo.repo,
-                "ref": head,
-                "command": job.command,
-                "git_url": repo.git_url,
-                "ttl_secs": job
-                    .ttl_secs
-                    .unwrap_or_else(|| (run_timeout + TTL_SLACK).as_secs()),
-            }),
-            name: format!(
-                "ci-{}-{}-{}-{}",
-                short(rid.trim_start_matches("rad:"), 6),
-                short(patch, 7),
-                short(head, 7),
-                job.name
-            ),
-            retry: job.retry,
-            suffix: String::new(),
+            spec: RunSpec {
+                name: format!(
+                    "ci-{}-{}-{}-{}",
+                    short(rid.trim_start_matches("rad:"), 6),
+                    short(patch, 7),
+                    short(head, 7),
+                    job.name
+                ),
+                suffix: String::new(),
+                job: job.job.clone(),
+                repo: repo.repo.clone(),
+                git_ref: head.to_string(),
+                git_url: Some(repo.git_url.clone()),
+                command: job.command.clone(),
+                ttl_secs: job.ttl_secs,
+                pool,
+                resources: job.resources.clone(),
+                env: BTreeMap::new(),
+                secrets: BTreeMap::new(),
+                retry: job.retry,
+            },
+            run_timeout,
         }
     }
 
     /// The same run, asked for again by the comment `id`.
     pub fn again(mut self, id: &str) -> Self {
-        self.suffix = format!("-r{}", id.get(..7).unwrap_or(id));
+        self.spec.suffix = format!("-r{}", id.get(..7).unwrap_or(id));
         self
+    }
+
+    /// The underlying forge-agnostic [`RunSpec`].
+    pub fn spec(&self) -> &RunSpec {
+        &self.spec
     }
 
     /// The `run_id` of its attempt `attempt`, counted from 1.
     pub fn id(&self, attempt: u32) -> String {
-        match attempt {
-            1 => label(&self.name, &self.suffix),
-            n => label(&self.name, &format!("{}-a{n}", self.suffix)),
-        }
+        self.spec.id(attempt)
     }
 
-    pub fn request(&self, attempt: u32) -> Value {
-        let mut request = self.body.clone();
-        request["run_id"] = json!(self.id(attempt));
-        request
+    /// Serializes the `POST /api/sandboxes` payload for `attempt`.
+    pub fn request(&self, attempt: u32) -> serde_json::Value {
+        serde_json::to_value(self.spec.request(attempt, self.run_timeout))
+            .expect("RunRequest always serializes to JSON")
     }
-}
-
-/// `name` and `suffix` as a label value: `name` as it is when it can be one
-/// next to `suffix`, or else what fits of it and a hash of all of it, so two
-/// names never make the same label by losing what tells them apart.
-fn label(name: &str, suffix: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    let whole = name.chars().all(plain) && name.ends_with(|c: char| c.is_ascii_alphanumeric());
-    if whole && name.len() + suffix.len() <= MAX_LABEL {
-        return format!("{name}{suffix}");
-    }
-    let hash = format!("-{:08x}", fnv1a(name.as_bytes()));
-    let mut kept: String = name
-        .chars()
-        .map(|c| if plain(c) { c } else { '-' })
-        .take(MAX_LABEL - hash.len() - suffix.len())
-        .collect();
-    while kept.ends_with(|c: char| !c.is_ascii_alphanumeric()) {
-        kept.pop();
-    }
-    format!("{kept}{hash}{suffix}")
-}
-
-/// FNV-1a: the same in every build, as a restarted ferris-ci computes it again.
-fn fnv1a(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0x811c_9dc5, |hash, byte| {
-        (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193)
-    })
 }
 
 impl Client {
     /// Runs `run` to its end: each attempt once one of the broker's runs is
     /// free and within `timeouts`, another after a wait while the cluster
     /// interrupts it and its job's policy allows it. An attempt an earlier
-    /// ferris-ci started, the latest whose pod is left, is followed instead.
+    /// broker started, the latest whose pod is left, is followed instead.
     /// `progress` hears each new state of an attempt and each new reason it
     /// waits.
     pub async fn run_observed(
         &self,
         run: &Run,
         timeouts: Timeouts,
-        progress: &(dyn Fn(&Progress) + Send + Sync),
+        progress: &(dyn Fn(&Progress<'_>) + Send + Sync),
     ) -> Ended {
-        let mut ended = Ended::at_once(Outcome::Interrupted);
-        ended.outcome = match self.attempts(run, timeouts, progress, &mut ended).await {
-            Ok(outcome) => outcome,
-            Err(e) => Outcome::Error(format!("{e:#}")),
-        };
-        ended
-    }
-
-    async fn attempts(
-        &self,
-        run: &Run,
-        timeouts: Timeouts,
-        progress: &(dyn Fn(&Progress) + Send + Sync),
-        so_far: &mut Ended,
-    ) -> anyhow::Result<Outcome> {
-        let mut permit = self.permit().await;
-        let (mut attempt, mut followed) = self.latest(run).await?;
-        loop {
-            so_far.attempt = attempt;
-            let request = run.request(attempt);
-            let asked = Instant::now();
-            let ended = self
-                .attempt(&request, attempt, followed.take(), timeouts, progress)
-                .await?;
-            let Some(interruption) = ended.interruption else {
-                return Ok(ended.outcome);
-            };
-            so_far.interrupted.push(Interrupted {
-                interruption: interruption.clone(),
-                lasted: asked.elapsed(),
-            });
-            if attempt >= ATTEMPTS || !run.retry.covers(&interruption) {
-                return Ok(ended.outcome);
-            }
-            drop(permit);
-            let wait = self.attempt_waits[attempt as usize - 1];
-            tracing::warn!(
-                "run {}: {interruption}, attempt {} in {wait:?}",
-                run.id(attempt),
-                attempt + 1
-            );
-            attempt += 1;
-            progress(&Progress {
-                sandbox: "",
-                state: "retrying",
-                reason: Some(&interruption.to_string()),
-                node: interruption.node.as_deref(),
-                attempt,
-            });
-            tokio::time::sleep(wait).await;
-            permit = self.permit().await;
-        }
-    }
-
-    /// The latest attempt of `run` whose sandbox the API keeps, and it, or the
-    /// first attempt.
-    async fn latest(&self, run: &Run) -> anyhow::Result<(u32, Option<String>)> {
-        for attempt in (1..=ATTEMPTS).rev() {
-            if let Some(id) = self.existing(&run.id(attempt)).await? {
-                tracing::info!("following {id}, attempt {attempt} of {}", run.id(1));
-                return Ok((attempt, Some(id)));
-            }
-        }
-        Ok((1, None))
+        self.executor()
+            .run(
+                &run.spec,
+                timeouts,
+                CancelToken::new(),
+                &FnObserver(progress),
+            )
+            .await
     }
 }
 
@@ -305,6 +135,10 @@ pub mod tests {
     use axum::http::StatusCode;
     use axum::routing::get;
     use axum::{Json, Router};
+    use rbe_runner::{Interrupted, Interruption, RunResources};
+    use serde_json::{json, Value};
+
+    use crate::sandbox::Outcome;
 
     pub fn job(name: &str) -> Job {
         Job {
@@ -312,6 +146,8 @@ pub mod tests {
             job: "quality:build".into(),
             command: vec!["git".into(), "log".into(), "-1".into()],
             ttl_secs: None,
+            pool: None,
+            resources: None,
             retry: Retry::Infra,
         }
     }
@@ -325,6 +161,7 @@ pub mod tests {
             name: None,
             repo: "https://git.example.com/acme/monorepo".into(),
             git_url: "git://radicle-ci.radicle.svc.cluster.local/z4B9".into(),
+            pool: None,
             jobs: vec![],
         };
         Run::new(
@@ -350,6 +187,7 @@ pub mod tests {
         assert_eq!(body["command"], json!(["git", "log", "-1"]));
         assert_eq!(body["run_id"], "ci-z4B9yQ-4429806-e15f3d8-check");
         assert_eq!(body["ttl_secs"], 4200, "longer than the run timeout");
+        assert!(body.get("pool").is_none());
         let body = run_of(&Job {
             ttl_secs: Some(900),
             ..job("check")
@@ -357,6 +195,65 @@ pub mod tests {
         .request(2);
         assert_eq!(body["ttl_secs"], 900);
         assert_eq!(body["run_id"], "ci-z4B9yQ-4429806-e15f3d8-check-a2");
+    }
+
+    #[test]
+    fn pool_precedence_and_resources_are_forwarded_into_run_request() {
+        let repo = Repo {
+            name: None,
+            repo: "https://git.example.com/acme/monorepo".into(),
+            git_url: "git://radicle-ci.radicle.svc.cluster.local/z4B9".into(),
+            pool: None,
+            jobs: vec![],
+        };
+        let from_default = Run::with_pool(
+            &repo,
+            &job("check"),
+            Some("ephemeral"),
+            "rad:z4B9yQAAPALKvH4CQ7DiQbmbZXXqE",
+            "4429806ad52f54f2af0b4a2518fc66aaab7f7e72",
+            "e15f3d8defb5f1c94f34ae9be7de44b8623a0f06",
+            Duration::from_secs(3600),
+        )
+        .request(1);
+        assert_eq!(from_default["pool"], "ephemeral");
+
+        let repo_pool = Repo {
+            pool: Some("repo-ephemeral".into()),
+            ..repo.clone()
+        };
+        let from_repo = Run::with_pool(
+            &repo_pool,
+            &job("check"),
+            Some("ephemeral"),
+            "rad:z4B9yQAAPALKvH4CQ7DiQbmbZXXqE",
+            "4429806ad52f54f2af0b4a2518fc66aaab7f7e72",
+            "e15f3d8defb5f1c94f34ae9be7de44b8623a0f06",
+            Duration::from_secs(3600),
+        )
+        .request(1);
+        assert_eq!(from_repo["pool"], "repo-ephemeral");
+
+        let custom_job = Job {
+            pool: Some("job-ephemeral".into()),
+            resources: Some(RunResources {
+                cpu: Some("4".into()),
+                memory: Some("12Gi".into()),
+            }),
+            ..job("build")
+        };
+        let from_job = Run::with_pool(
+            &repo_pool,
+            &custom_job,
+            Some("ephemeral"),
+            "rad:z4B9yQAAPALKvH4CQ7DiQbmbZXXqE",
+            "4429806ad52f54f2af0b4a2518fc66aaab7f7e72",
+            "e15f3d8defb5f1c94f34ae9be7de44b8623a0f06",
+            Duration::from_secs(3600),
+        )
+        .request(1);
+        assert_eq!(from_job["pool"], "job-ephemeral");
+        assert_eq!(from_job["resources"], json!({"cpu": "4", "memory": "12Gi"}));
     }
 
     #[test]
@@ -410,6 +307,13 @@ pub mod tests {
     }
 
     async fn cluster(plan: &[&[(u16, Value)]]) -> (Client, Arc<Cluster>) {
+        cluster_with_waits(plan, [Duration::from_millis(10); 2]).await
+    }
+
+    async fn cluster_with_waits(
+        plan: &[&[(u16, Value)]],
+        attempt_waits: [Duration; 2],
+    ) -> (Client, Arc<Cluster>) {
         let cluster = Arc::new(Cluster {
             plan: Mutex::new(plan.iter().map(|polls| polls.to_vec()).collect()),
             ..Default::default()
@@ -455,7 +359,9 @@ pub mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (crate::sandbox::tests::client(url, 1), cluster)
+        let mut cfg = crate::sandbox::tests::test_config(url, 1);
+        cfg.attempt_waits = attempt_waits;
+        (crate::sandbox::tests::client_with(cfg), cluster)
     }
 
     async fn end(client: &Client, run: &Run) -> Outcome {
@@ -465,7 +371,7 @@ pub mod tests {
     async fn ended(
         client: &Client,
         run: &Run,
-        progress: &(dyn Fn(&Progress) + Send + Sync),
+        progress: &(dyn Fn(&Progress<'_>) + Send + Sync),
     ) -> Ended {
         let timeouts = Timeouts {
             queue: Duration::from_secs(10),
@@ -747,8 +653,11 @@ pub mod tests {
     #[tokio::test]
     async fn the_wait_between_attempts_leaves_the_brokers_run_free() {
         let evicted = [ready(), stopping(Some("evicted")), gone()];
-        let (mut client, cluster) = cluster(&[&evicted, &[passed()], &[passed()]]).await;
-        client.attempt_waits = [Duration::from_millis(400); 2];
+        let (client, cluster) = cluster_with_waits(
+            &[&evicted, &[passed()], &[passed()]],
+            [Duration::from_millis(400); 2],
+        )
+        .await;
         let (check, other) = (run("check"), run("other"));
         let late = async {
             tokio::time::sleep(Duration::from_millis(100)).await;

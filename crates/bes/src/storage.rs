@@ -30,9 +30,9 @@ use crate::config::BesConfig;
 use crate::console::Console;
 use crate::live::{LiveBus, LiveEvent};
 use crate::models::{
-    is_failed_probe, BuildInputs, BuildListItem, BuildPage, BuildStatus, BuildSummary, GlobalStats,
-    MnemonicTimeline, Page, TargetActionMetrics, TargetCacheMiss, TargetExecution,
-    TargetExecutionStatus, TargetSummary as TargetSummaryModel, TestExecution,
+    is_failed_probe, BuildInputs, BuildListItem, BuildPage, BuildStatus, BuildStatusCounts,
+    BuildSummary, GlobalStats, MnemonicTimeline, Page, TargetActionMetrics, TargetCacheMiss,
+    TargetExecution, TargetExecutionStatus, TargetSummary as TargetSummaryModel, TestExecution,
     TestSummary as TestSummaryModel,
 };
 use crate::profile::BuildProfile;
@@ -869,6 +869,7 @@ fn summary_from_event_log(path: &Path, invocation_id: &str) -> std::io::Result<B
         }
         if let Some(metadata) = payload.metadata {
             summary.metadata = metadata.metadata;
+            super::redact::metadata(&mut summary.metadata);
         }
         if let Some(finished) = payload.finished {
             summary.status = if finished.overall_success || finished.exit_code == Some(0) {
@@ -1031,6 +1032,27 @@ fn profile_blob_of(event: &Value) -> Option<(String, i64)> {
             let hash = log["digest"].as_str().filter(|h| !h.is_empty())?;
             Some((hash.to_string(), log["length"].as_i64()?))
         })
+}
+
+/// Whether a stored `ActionExecuted` or `BuildToolLogs` event references the
+/// CAS blob `(want_hash, size)`.
+fn event_references_blob(event: &Value, want_hash: &str, size: i64) -> bool {
+    let matches_file = |file: &Value| {
+        file["length"].as_i64() == Some(size)
+            && file["digest"]
+                .as_str()
+                .is_some_and(|d| d.eq_ignore_ascii_case(want_hash))
+    };
+    match event.get("kind").and_then(Value::as_str) {
+        Some("ActionExecuted") => {
+            let action = &event["payload"]["ActionExecuted"];
+            matches_file(&action["stdout"]) || matches_file(&action["stderr"])
+        }
+        Some("BuildToolLogs") => event["payload"]["BuildToolLogs"]["log"]
+            .as_array()
+            .is_some_and(|logs| logs.iter().any(matches_file)),
+        _ => false,
+    }
 }
 
 /// Writes `value` as JSON to `path` with [`write_atomically`].
@@ -1419,7 +1441,7 @@ impl BesStorage {
         self
     }
 
-    /// Exports each finished build's status, duration and critical path.
+    /// Exports each finished Bazel invocation's status, duration, warm image use and critical path.
     pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
         self.metrics = Some(metrics);
         self
@@ -1773,6 +1795,7 @@ impl BesStorage {
                 metrics.record_bes_build(
                     command_label(&state.summary),
                     status,
+                    warm_image_label(&state.summary),
                     Duration::from_millis(state.summary.duration_ms),
                 );
             }
@@ -2147,10 +2170,34 @@ impl BesStorage {
         cursor: Option<&str>,
         filter: impl Fn(&BuildListItem) -> bool,
     ) -> Result<BuildPage> {
+        self.list_builds_page_for_status(limit, cursor, None, filter)
+            .await
+    }
+
+    /// One page of the builds matching `base_filter` and optional `status`,
+    /// newest first, together with [`BuildStatusCounts`] across every build
+    /// matching `base_filter` before applying `status`.
+    pub async fn list_builds_page_for_status(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        status: Option<BuildStatus>,
+        base_filter: impl Fn(&BuildListItem) -> bool,
+    ) -> Result<BuildPage> {
         let limit = limit.clamp(1, MAX_PAGE_SIZE);
         let after = cursor.and_then(parse_cursor);
         let all = self.list_builds().await?;
-        let matching: Vec<BuildListItem> = all.into_iter().filter(|b| filter(b)).collect();
+        let mut status_counts = BuildStatusCounts::default();
+        let mut matching = Vec::new();
+        for build in all {
+            if !base_filter(&build) {
+                continue;
+            }
+            status_counts.record(build.status);
+            if status.is_none_or(|wanted| build.status == wanted) {
+                matching.push(build);
+            }
+        }
         let total = matching.len();
         let start = match &after {
             Some(key) => matching
@@ -2169,6 +2216,7 @@ impl BesStorage {
             builds: page,
             next_cursor,
             total,
+            status_counts,
         })
     }
 
@@ -2312,6 +2360,40 @@ impl BesStorage {
             })
             .await
             .map_err(join_error)??;
+        Ok(found)
+    }
+
+    /// Whether `(hash, size)` is referenced by an `ActionExecuted` (`stdout`
+    /// or `stderr`) or `BuildToolLogs` entry of `invocation_id`.
+    pub async fn build_references_blob(
+        &self,
+        invocation_id: &str,
+        hash: &str,
+        size: i64,
+    ) -> Result<bool> {
+        let want_hash = hash.to_ascii_lowercase();
+        let path = self.config.events_path(invocation_id);
+        let found = tokio::task::spawn_blocking(move || -> std::io::Result<bool> {
+            let mut matched = false;
+            for_each_line_upto(&path, None, |line| {
+                if matched {
+                    return;
+                }
+                let head: EventHead = serde_json::from_str(line).unwrap_or_default();
+                if head.kind != "ActionExecuted" && head.kind != "BuildToolLogs" {
+                    return;
+                }
+                let Ok(event) = serde_json::from_str::<Value>(line) else {
+                    return;
+                };
+                if event_references_blob(&event, &want_hash, size) {
+                    matched = true;
+                }
+            })?;
+            Ok(matched)
+        })
+        .await
+        .map_err(join_error)??;
         Ok(found)
     }
 
@@ -3317,7 +3399,9 @@ impl BesStorage {
         let summary_path = self.config.summary_path(invocation_id);
         if summary_path.exists() {
             let content = fs::read_to_string(&summary_path).await?;
-            return Ok(serde_json::from_str(&content)?);
+            let mut summary: BuildSummary = serde_json::from_str(&content)?;
+            super::redact::metadata(&mut summary.metadata);
+            return Ok(summary);
         }
         let events_path = self.config.events_path(invocation_id);
         if !events_path.exists() {
@@ -3598,7 +3682,8 @@ fn update_summary(
                     .metadata
                     .iter()
                     .map(|(k, v)| (k.clone(), repair_mojibake(v)))
-                    .collect()
+                    .collect();
+                super::redact::metadata(&mut summary.metadata);
             }
             _ => {}
         }
@@ -3662,7 +3747,7 @@ fn handle_finished(summary: &mut BuildSummary, finished: &BuildFinished) {
     if let (Some(start), Some(end)) = (&summary.start_time, &summary.end_time) {
         if let Ok(start_dt) = DateTime::parse_from_rfc3339(start) {
             if let Ok(end_dt) = DateTime::parse_from_rfc3339(end) {
-                summary.duration_ms = (end_dt - start_dt).num_milliseconds() as u64;
+                summary.duration_ms = (end_dt - start_dt).num_milliseconds().max(0) as u64;
             }
         }
     }
@@ -3823,6 +3908,18 @@ fn command_label(summary: &BuildSummary) -> &str {
         "unknown"
     } else {
         &summary.command
+    }
+}
+
+/// Warm resume, runner-declared cold start, or `none` when it did not declare either.
+fn warm_image_label(summary: &BuildSummary) -> &'static str {
+    match summary
+        .metadata
+        .get(rbe_core::warm_protocol::WARM_IMAGE_METADATA)
+    {
+        Some(image) if !image.trim().is_empty() => "warm",
+        Some(_) => "cold",
+        None => "none",
     }
 }
 
@@ -6022,10 +6119,20 @@ mod tests {
         assert!(third.next_cursor.is_none());
 
         let failed = storage
-            .list_builds_page(10, None, |b| b.status == BuildStatus::Failure)
+            .list_builds_page_for_status(10, None, Some(BuildStatus::Failure), |_| true)
             .await
             .unwrap();
         assert_eq!(failed.total, 3);
+        assert_eq!(
+            failed.status_counts,
+            BuildStatusCounts {
+                all: 5,
+                in_progress: 0,
+                success: 2,
+                failure: 3,
+                interrupted: 0,
+            }
+        );
 
         let stats = storage.stats().await.unwrap();
         assert_eq!(stats.total_builds, 5);
@@ -6075,7 +6182,16 @@ mod tests {
                 .store_event(id, started(id, "2026-09-01T10:00:00Z"))
                 .await
                 .unwrap();
-            let metadata = probe.then(|| ("FERRIS_PROBE".to_string(), "digests".to_string()));
+            let mut metadata = BTreeMap::new();
+            if probe {
+                metadata.insert("FERRIS_PROBE".to_string(), "digests".to_string());
+            }
+            if id == "build" {
+                metadata.insert(
+                    rbe_core::warm_protocol::WARM_IMAGE_METADATA.to_string(),
+                    "profile-7".to_string(),
+                );
+            }
             storage
                 .store_event(
                     id,
@@ -6126,6 +6242,37 @@ mod tests {
                 "{status}"
             );
         }
+        assert!(output.lines().any(|line| {
+            line.starts_with("rbe_bes_builds_total{")
+                && line.contains("status=\"failure\"")
+                && line.contains("image=\"warm\"")
+                && line.ends_with(" 1")
+        }));
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| {
+                    line.starts_with("rbe_bes_builds_total{") && line.contains("image=\"none\"")
+                })
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn the_warm_image_label_comes_from_the_generation_the_job_mounted() {
+        let mut summary = BuildSummary::default();
+        assert_eq!(warm_image_label(&summary), "none");
+        summary.metadata.insert(
+            rbe_core::warm_protocol::WARM_IMAGE_METADATA.to_string(),
+            "profile-7".to_string(),
+        );
+        assert_eq!(warm_image_label(&summary), "warm");
+        summary.metadata.insert(
+            rbe_core::warm_protocol::WARM_IMAGE_METADATA.to_string(),
+            String::new(),
+        );
+        assert_eq!(warm_image_label(&summary), "cold");
     }
 
     #[tokio::test]
@@ -6888,5 +7035,25 @@ mod tests {
         assert_eq!(timeline[1].action_count, 1);
         assert_eq!(timeline[1].failed_count, 0);
         assert_eq!(timeline[1].total_duration_ms, 2_000);
+    }
+
+    #[test]
+    fn a_finish_before_the_build_start_clamps_duration_to_zero() {
+        let mut summary = BuildSummary {
+            start_time: Some("2026-11-02T00:00:00Z".to_string()),
+            ..Default::default()
+        };
+        let finished = BuildFinished {
+            overall_success: true,
+            finish_time: Some(prost_types::Timestamp {
+                seconds: DateTime::parse_from_rfc3339("2026-11-01T00:00:00Z")
+                    .unwrap()
+                    .timestamp(),
+                nanos: 0,
+            }),
+            ..Default::default()
+        };
+        handle_finished(&mut summary, &finished);
+        assert_eq!(summary.duration_ms, 0);
     }
 }

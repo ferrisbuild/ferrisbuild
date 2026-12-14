@@ -176,6 +176,12 @@ message ExecutionResult {
 // el servidor responde FAILED_PRECONDITION con violaciones MISSING para que el
 // cliente los vuelva a subir (REAPI Execute).
     repeated Digest missing_blobs = 18;
+
+// Eventos OOM del cgroup de la acción; 0 si no hubo o el worker no reporta cgroups.
+    uint64 oom_kills = 19;
+
+// Pico de memoria en bytes reportado por el cgroup de la acción; 0 si no se midió.
+    uint64 memory_peak_bytes = 20;
 }
 
 message InputStats {

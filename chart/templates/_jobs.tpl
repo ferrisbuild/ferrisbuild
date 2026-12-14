@@ -288,6 +288,10 @@ spec:
           value: {{ .jobUser | quote }}
         - name: FERRIS_CENTRAL_DIR
           value: {{ $.Values.prefetch.centralDir | quote }}
+        {{- if $.Values.prefetch.lazyBlocks }}
+        - name: FERRIS_LAZY_BLOCKS
+          value: "1"
+        {{- end }}
         - name: FERRIS_SCRATCH
           value: /scratch
         {{- with .gitSecret }}

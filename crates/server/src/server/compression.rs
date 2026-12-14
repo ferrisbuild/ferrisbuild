@@ -50,6 +50,7 @@ impl Compressor {
 /// What a ByteStream resource name addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
+    pub instance_name: String,
     pub compressor: Compressor,
     pub hash: String,
     pub size: i64,
@@ -65,6 +66,13 @@ pub fn parse_resource(name: &str) -> Option<Resource> {
     let start = segments
         .iter()
         .position(|s| *s == "blobs" || *s == "compressed-blobs")?;
+    let prefix = &segments[..start];
+    let instance_segments = if prefix.len() >= 2 && prefix[prefix.len() - 2] == "uploads" {
+        &prefix[..prefix.len() - 2]
+    } else {
+        prefix
+    };
+    let instance_name = instance_segments.join("/");
     let (compressor, rest) = if segments[start] == "blobs" {
         (Compressor::Identity, &segments[start + 1..])
     } else {
@@ -75,6 +83,7 @@ pub fn parse_resource(name: &str) -> Option<Resource> {
         return None;
     };
     Some(Resource {
+        instance_name,
         compressor,
         hash: (*hash).to_string(),
         size: size.parse().ok()?,
@@ -198,8 +207,14 @@ impl Iterator for Pieces<'_> {
 mod tests {
     use super::*;
 
-    fn resource(compressor: Compressor, hash: &str, size: i64) -> Option<Resource> {
+    fn resource(
+        instance_name: &str,
+        compressor: Compressor,
+        hash: &str,
+        size: i64,
+    ) -> Option<Resource> {
         Some(Resource {
+            instance_name: instance_name.to_string(),
             compressor,
             hash: hash.to_string(),
             size,
@@ -211,19 +226,31 @@ mod tests {
         use Compressor::*;
         assert_eq!(
             parse_resource("blobs/abc/100"),
-            resource(Identity, "abc", 100)
+            resource("", Identity, "abc", 100)
+        );
+        assert_eq!(
+            parse_resource("gh-rules-vite/blobs/abc/100"),
+            resource("gh-rules-vite", Identity, "abc", 100)
+        );
+        assert_eq!(
+            parse_resource("uploads/u-1/blobs/def/200"),
+            resource("", Identity, "def", 200)
         );
         assert_eq!(
             parse_resource("main/uploads/u-1/blobs/def/200/meta"),
-            resource(Identity, "def", 200)
+            resource("main", Identity, "def", 200)
         );
         assert_eq!(
             parse_resource("compressed-blobs/zstd/abc/100"),
-            resource(Zstd, "abc", 100)
+            resource("", Zstd, "abc", 100)
+        );
+        assert_eq!(
+            parse_resource("gh-rules-vite/compressed-blobs/zstd/abc/100"),
+            resource("gh-rules-vite", Zstd, "abc", 100)
         );
         assert_eq!(
             parse_resource("main/uploads/u-1/compressed-blobs/zstd/def/200"),
-            resource(Zstd, "def", 200)
+            resource("main", Zstd, "def", 200)
         );
         assert_eq!(parse_resource("compressed-blobs/deflate/abc/100"), None);
         assert_eq!(parse_resource("compressed-blobs/zstd/abc"), None);

@@ -20,6 +20,7 @@ const STATUSES: Record<string, { tone: Tone; label: string }> = {
   in_progress: { tone: "running", label: "In progress" },
   success: { tone: "success", label: "Success" },
   failure: { tone: "failure", label: "Failure" },
+  probe: { tone: "neutral", label: "Probe" },
   interrupted: { tone: "warning", label: "Interrupted" },
   cached: { tone: "info", label: "Cached" },
   dependency: { tone: "neutral", label: "Dependency" },
@@ -37,11 +38,37 @@ const STATUSES: Record<string, { tone: Tone; label: string }> = {
   no_status: { tone: "neutral", label: "No status" },
 };
 
+/** `FERRIS_PROBE` build metadata: a build expected to fail, such as the digest pass of a deploy. */
+const PROBE_KEY = "FERRIS_PROBE";
+
+/**
+ * The status to show for a build: a failed build carrying `FERRIS_PROBE`
+ * failed as designed (the server leaves it out of the failures too), so it
+ * shows as a probe, not as a failure.
+ */
+export function buildStatus(build: {
+  status: string;
+  metadata?: Record<string, string>;
+}): string {
+  return build.status === "failure" && build.metadata?.[PROBE_KEY] !== undefined
+    ? "probe"
+    : build.status;
+}
+
+const TITLES: Record<string, string> = {
+  probe:
+    "Failed on purpose: a probe build (FERRIS_PROBE), such as the digest pass of a deploy, which executes nothing.",
+};
+
 export default function StatusBadge({ status }: { status: string }) {
   const known = STATUSES[status.toLowerCase()];
   const tone = known?.tone ?? "neutral";
   return (
-    <Badge variant="outline" className={cn("gap-1.5 font-medium", TONES[tone])}>
+    <Badge
+      variant="outline"
+      className={cn("gap-1.5 font-medium", TONES[tone])}
+      title={TITLES[status.toLowerCase()]}
+    >
       <span className="size-1.5 rounded-full" />
       {known?.label ?? status}
     </Badge>

@@ -31,6 +31,14 @@ pub enum CasError {
     #[error("Invalid data: {0}")]
     InvalidData(String),
 
+    /// The tenant reached its configured CAS byte quota.
+    #[error("CAS quota exceeded for tenant {tenant} ({used_bytes}/{limit_bytes} bytes)")]
+    QuotaExceeded {
+        tenant: String,
+        used_bytes: u64,
+        limit_bytes: u64,
+    },
+
     /// The backend refused or failed the operation for a storage reason,
     /// such as a size limit or a remote error.
     #[error("Storage error: {0}")]

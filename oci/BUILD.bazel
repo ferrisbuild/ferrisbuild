@@ -26,8 +26,8 @@ platform_transition_filegroup(
 tar(
     name = "server.amd64.layer",
     srcs = [
-        ":server.amd64",
         ":ferris-runner.amd64",
+        ":server.amd64",
     ],
     mtree = [
         "./app/ferris-server type=file content=$(execpath :server.amd64)",
@@ -71,8 +71,8 @@ platform_transition_filegroup(
 tar(
     name = "server.arm64.layer",
     srcs = [
-        ":server.arm64",
         ":ferris-runner.arm64",
+        ":server.arm64",
     ],
     mtree = [
         "./app/ferris-server type=file content=$(execpath :server.arm64)",
@@ -111,6 +111,22 @@ oci_image_index(
 )
 
 release_filegroup(
+    name = "server.amd64.image.release",
+    srcs = [":server.amd64.image"],
+    tags = ["manual"],
+    target_platform = "//platforms:linux_amd64",
+    visibility = ["//visibility:public"],
+)
+
+oci_load(
+    name = "server.amd64.image.release.load",
+    image = ":server.amd64.image.release",
+    repo_tags = ["ferrisrbe/server:release-amd64"],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+release_filegroup(
     name = "server.arm64.image.release",
     srcs = [":server.arm64.image"],
     tags = ["manual"],
@@ -118,10 +134,20 @@ release_filegroup(
     visibility = ["//visibility:public"],
 )
 
+oci_image_index(
+    name = "server.image.multiplatform.release",
+    images = [
+        ":server.amd64.image.release",
+        ":server.arm64.image.release",
+    ],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
 oci_push(
-    name = "server.arm64.image.push",
-    image = ":server.arm64.image.release",
-    repository = "docker.io/xangcastle/ferris-server",
+    name = "server.image.push",
+    image = ":server.image.multiplatform.release",
+    repository = "ghcr.io/ferrisbuild/ferris-server",
     tags = ["manual"],
 )
 
@@ -233,6 +259,22 @@ oci_image_index(
 )
 
 release_filegroup(
+    name = "worker.amd64.image.release",
+    srcs = [":worker.amd64.image"],
+    tags = ["manual"],
+    target_platform = "//platforms:linux_amd64",
+    visibility = ["//visibility:public"],
+)
+
+oci_load(
+    name = "worker.amd64.image.release.load",
+    image = ":worker.amd64.image.release",
+    repo_tags = ["ferrisrbe/worker:release-amd64"],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
+release_filegroup(
     name = "worker.arm64.image.release",
     srcs = [":worker.arm64.image"],
     tags = ["manual"],
@@ -240,10 +282,88 @@ release_filegroup(
     visibility = ["//visibility:public"],
 )
 
+oci_image_index(
+    name = "worker.image.multiplatform.release",
+    images = [
+        ":worker.amd64.image.release",
+        ":worker.arm64.image.release",
+    ],
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+)
+
 oci_push(
-    name = "worker.arm64.image.push",
-    image = ":worker.arm64.image.release",
-    repository = "docker.io/xangcastle/ferris-worker",
+    name = "worker.image.push",
+    image = ":worker.image.multiplatform.release",
+    repository = "ghcr.io/ferrisbuild/ferris-worker",
     tags = ["manual"],
 )
 
+tar(
+    name = "runner-client.amd64.layer",
+    srcs = [
+        ":ferris-runner.amd64",
+    ],
+    mtree = [
+        "./app/ferris-runner type=file mode=0755 content=$(execpath :ferris-runner.amd64)",
+    ],
+)
+
+oci_image(
+    name = "runner-client.amd64.image",
+    base = "@rbe_debian_bookworm_slim_linux_amd64",
+    created = ":timestamp_file",
+    entrypoint = ["/app/ferris-runner"],
+    env = {
+        "RUST_LOG": "info",
+    },
+    tars = [":runner-client.amd64.layer"],
+    user = "65534:65534",
+    visibility = ["//visibility:public"],
+)
+
+oci_load(
+    name = "runner-client.amd64.image.load",
+    image = ":runner-client.amd64.image",
+    repo_tags = ["ferrisrbe/runner-client:latest"],
+    visibility = ["//visibility:public"],
+)
+
+tar(
+    name = "runner-client.arm64.layer",
+    srcs = [
+        ":ferris-runner.arm64",
+    ],
+    mtree = [
+        "./app/ferris-runner type=file mode=0755 content=$(execpath :ferris-runner.arm64)",
+    ],
+)
+
+oci_image(
+    name = "runner-client.arm64.image",
+    base = "@rbe_debian_bookworm_slim_linux_arm64_v8",
+    created = ":timestamp_file",
+    entrypoint = ["/app/ferris-runner"],
+    env = {
+        "RUST_LOG": "info",
+    },
+    tars = [":runner-client.arm64.layer"],
+    user = "65534:65534",
+    visibility = ["//visibility:public"],
+)
+
+oci_load(
+    name = "runner-client.arm64.image.load",
+    image = ":runner-client.arm64.image",
+    repo_tags = ["ferrisrbe/runner-client:latest"],
+    visibility = ["//visibility:public"],
+)
+
+oci_image_index(
+    name = "runner-client.image.multiplatform",
+    images = [
+        ":runner-client.amd64.image",
+        ":runner-client.arm64.image",
+    ],
+    visibility = ["//visibility:public"],
+)

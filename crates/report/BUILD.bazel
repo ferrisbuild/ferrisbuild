@@ -1,0 +1,28 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "report",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "rbe_report",
+    edition = "2021",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//:tls_roots",
+        "//crates/core",
+        "@rbe_crates//:chrono",
+        "@rbe_crates//:reqwest",
+        "@rbe_crates//:serde",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "report_test",
+    compile_data = glob(["testdata/**"]),
+    crate = ":report",
+    edition = "2021",
+    deps = [
+        "@rbe_crates//:axum",
+    ],
+)

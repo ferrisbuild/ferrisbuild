@@ -10,18 +10,18 @@
 //! read-only. The type `cache` only mounts the generation, for jobs with no
 //! warm server of their own.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{bail, Context, Result};
 use rbe_core::warm_protocol::WarmImage;
 
-use crate::{bazel_server, image, volume};
+use crate::{bazel_server, image, nbd, volume};
 
 /// The type whose job pods only take the generation's files.
 const CACHE_ONLY: &str = "cache";
@@ -36,6 +36,22 @@ const DEFAULT_MIN_FREE: u64 = 80 << 30;
 /// `xino=off` hands the lower layer's inode numbers to Bazel unchanged, so a
 /// restored server does not reload its packages.
 const OVERLAY_OPTIONS: &str = "xino=off,index=off";
+/// Safety TTL for mount leases in case a pod is killed between acquire and mount.
+const DEFAULT_LEASE_TTL_SECS: u64 = 600;
+/// Wait window for `nbd-daemon` on a freshly joined node during prefetch.
+const DEFAULT_PREFETCH_NBD_WAIT_SECS: u64 = 15;
+/// Maximum time `prefetch` waits for the daemon to hydrate dump extents.
+const DEFAULT_DUMP_WAIT_TIMEOUT_SECS: u64 = 1800;
+
+/// Parses an opt-in boolean environment variable (`1`, `true`, `yes`, `on`).
+fn parse_bool_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 
 /// Where things are, from the environment the runner gives the job pod.
 #[derive(Clone)]
@@ -51,20 +67,42 @@ struct Settings {
     token: String,
     job: String,
     repo: String,
+    /// When set, the Bazel configuration that records the mounted generation.
+    bazelrc: Option<PathBuf>,
+    /// Opt-in lazy NBD block device mode (`FERRIS_LAZY_BLOCKS` or `--lazy`).
+    lazy_blocks: bool,
+    /// Control socket of `ferris-runner nbd-daemon`.
+    nbd_socket: PathBuf,
+    /// Lease TTL passed to `nbd-daemon` while mounting and unpacking.
+    nbd_lease_ttl_secs: u64,
+    /// How long to wait for `nbd_socket` before falling back to eager pull.
+    nbd_wait: Duration,
 }
 
 impl Settings {
     fn from_env() -> Self {
+        Self::from_env_with_default_wait(0)
+    }
+
+    fn from_env_with_default_wait(default_wait_secs: u64) -> Self {
         let path = |name: &str, default: &str| {
             PathBuf::from(rbe_core::env::var(name).unwrap_or_else(|_| default.to_string()))
         };
         let text = |name: &str| rbe_core::env::var(name).unwrap_or_default();
         let lookup = rbe_core::env::non_empty;
+        let central = path("FERRIS_CENTRAL_DIR", "/var/lib/ferris-central");
+        let nbd_socket = nbd::socket_path(&central);
+        let nbd_lease_ttl_secs = lookup("FERRIS_NBD_LEASE_TTL_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_LEASE_TTL_SECS);
+        let nbd_wait_secs = lookup("FERRIS_NBD_CONNECT_WAIT_SECS")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(default_wait_secs);
         Self {
             cache: path("FERRIS_CACHE", "/home/podman/.cache"),
             scratch: path("FERRIS_SCRATCH", "/scratch"),
             metrics: path("FERRIS_METRICS_DIR", "/var/lib/ferris-metrics"),
-            central: path("FERRIS_CENTRAL_DIR", "/var/lib/ferris-central"),
+            central,
             min_free: rbe_core::env::var("FERRIS_CENTRAL_MIN_FREE")
                 .ok()
                 .and_then(|size| volume::parse_size(&size).ok())
@@ -73,6 +111,11 @@ impl Settings {
             token: text("FERRIS_CI_TOKEN"),
             job: renamed(lookup, "JOB_NAME", "CI_JOB_NAME"),
             repo: renamed(lookup, "REPO_URL", "CI_PROJECT_URL"),
+            bazelrc: lookup("FERRIS_JOB_BAZELRC").map(PathBuf::from),
+            lazy_blocks: parse_bool_flag(lookup("FERRIS_LAZY_BLOCKS").as_deref()),
+            nbd_socket,
+            nbd_lease_ttl_secs,
+            nbd_wait: Duration::from_secs(nbd_wait_secs),
         }
     }
 }
@@ -112,16 +155,35 @@ struct Generation {
     /// Whether to resume the job type's server from it: not for the type
     /// `cache`, nor from an image no profile of the job made.
     resume: bool,
+    /// Active NBD lease while the mount and unpack are being set up.
+    lease: Option<nbd::LeaseGuard>,
 }
 
-/// `ferris-runner prefetch <job>...`: takes onto the node, for each CI job, the
+impl Generation {
+    fn release_lease(&mut self) {
+        if let Some(mut lease) = self.lease.take() {
+            lease.release_now();
+        }
+    }
+}
+
+/// `ferris-runner prefetch [--lazy] <job>...`: takes onto the node, for each CI job, the
 /// image `job-warm` would pull for it with its dumps decompressed, so the
-/// job's pods there find both in place. A job no image serves yet is left
-/// out rather than failing the node: the leader keeps a node tainted until a
-/// prefetch succeeds there, and one missing image held every new node empty
-/// for the whole taint grace while jobs queued.
-pub fn prefetch(jobs: &[String]) -> Result<()> {
-    let settings = Settings::from_env();
+/// job's pods there find both in place. In lazy mode (`FERRIS_LAZY_BLOCKS=1` or
+/// `--lazy`), registers the image with `nbd-daemon` and waits only for its CRIU
+/// dump extents before unpacking and exiting, falling back to an eager pull if
+/// no daemon is reachable. A job no image serves yet is left out rather than
+/// failing the node: the leader keeps a node tainted until a prefetch succeeds
+/// there, and one missing image held every new node empty for the whole taint
+/// grace while jobs queued.
+pub fn prefetch(jobs: &[String], force_lazy: bool) -> Result<()> {
+    let mut settings = Settings::from_env_with_default_wait(DEFAULT_PREFETCH_NBD_WAIT_SECS);
+    settings.lazy_blocks |= force_lazy;
+    if settings.lazy_blocks && !settings.nbd_wait.is_zero() {
+        let nbd_client = nbd::Client::new(settings.nbd_socket.clone());
+        let _ = nbd_client.wait_until_available(settings.nbd_wait);
+        settings.nbd_wait = Duration::ZERO;
+    }
     let mut failed = Vec::new();
     for (i, job) in jobs.iter().enumerate() {
         let started = Instant::now();
@@ -130,8 +192,11 @@ pub fn prefetch(jobs: &[String]) -> Result<()> {
             scratch: settings.scratch.join(format!("prefetch-{i}")),
             ..settings.clone()
         };
-        let taken = central_generation(&settings, PREFETCH)
-            .and_then(|generation| volume::unmount(&generation.lower).map(|()| generation.id));
+        let taken = central_generation(&settings, PREFETCH).and_then(|mut generation| {
+            let res = volume::unmount(&generation.lower).map(|()| generation.id.clone());
+            generation.release_lease();
+            res
+        });
         match taken {
             Ok(id) => eprintln!(
                 "ferris: {job} has {id} on the node, in {:.1} s",
@@ -152,67 +217,144 @@ pub fn prefetch(jobs: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub fn run(job_type: &str) -> Result<()> {
-    let settings = Settings::from_env();
+pub fn run(job_type: &str, force_lazy: bool) -> Result<()> {
+    let mut settings = Settings::from_env();
+    settings.lazy_blocks |= force_lazy;
+    run_with_settings(&settings, job_type)
+}
+
+fn run_with_settings(settings: &Settings, job_type: &str) -> Result<()> {
     let started = Instant::now();
-    let outcome = warm(&settings, job_type);
+    let outcome = warm(settings, job_type);
+    if outcome.is_err() {
+        declare_cold(settings.bazelrc.as_deref());
+    }
     if let Err(e) = count_warmup(&settings.metrics, job_type, outcome.is_ok(), started) {
         eprintln!("ferris: could not count the warm-up: {e:#}");
     }
     outcome
 }
 
+fn declare_cold(bazelrc: Option<&Path>) {
+    if let Some(bazelrc) = bazelrc {
+        if let Err(error) = crate::prepare::append_warm_image(bazelrc, "") {
+            eprintln!("ferris: could not record cold-start metadata: {error:#}");
+        }
+    }
+}
+
 fn warm(settings: &Settings, job_type: &str) -> Result<()> {
-    let generation = central_generation(settings, job_type)?;
-    let scratch = &settings.scratch;
-    let upper = scratch.join("upper");
-    let work = scratch.join("work");
-    for dir in [&upper, &work, &scratch.join("criu"), &settings.cache] {
-        std::fs::create_dir_all(dir)?;
-    }
-    let lower_meta = std::fs::metadata(&generation.lower)?;
-    std::os::unix::fs::chown(&upper, Some(lower_meta.uid()), Some(lower_meta.gid()))?;
-    std::fs::set_permissions(&upper, std::fs::Permissions::from_mode(lower_meta.mode()))?;
-    volume::mount(
-        Path::new("overlay"),
-        &settings.cache,
-        "overlay",
-        0,
-        &format!(
-            "lowerdir={},upperdir={},workdir={},{OVERLAY_OPTIONS}",
-            generation.lower.display(),
-            upper.display(),
-            work.display()
-        ),
-    )?;
-    if generation.resume {
-        bazel_server::resume_all(
-            &generation.output_user_root,
-            Some(&scratch.join("criu")),
-            Some(&generation.images),
-            Some(&generation.only),
-            false,
+    let mut generation = central_generation(settings, job_type)?;
+    let outcome = (|| -> Result<()> {
+        let scratch = &settings.scratch;
+        let upper = scratch.join("upper");
+        let work = scratch.join("work");
+        for dir in [&upper, &work, &scratch.join("criu"), &settings.cache] {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lower_meta = std::fs::metadata(&generation.lower)?;
+        std::os::unix::fs::chown(&upper, Some(lower_meta.uid()), Some(lower_meta.gid()))?;
+        std::fs::set_permissions(&upper, std::fs::Permissions::from_mode(lower_meta.mode()))?;
+        volume::mount(
+            Path::new("overlay"),
+            &settings.cache,
+            "overlay",
+            0,
+            &format!(
+                "lowerdir={},upperdir={},workdir={},{OVERLAY_OPTIONS}",
+                generation.lower.display(),
+                upper.display(),
+                work.display()
+            ),
         )?;
+        if generation.resume {
+            bazel_server::resume_all(
+                &generation.output_user_root,
+                Some(&scratch.join("criu")),
+                Some(&generation.images),
+                Some(&generation.only),
+                false,
+            )?;
+        }
+        record_generation_metadata(
+            scratch,
+            settings.bazelrc.as_deref(),
+            generation.resume,
+            &generation.id,
+        )
+    })();
+    if outcome.is_err() {
+        let _ = volume::unmount(&generation.lower);
     }
-    std::fs::write(scratch.join("generation"), format!("{}\n", generation.id))?;
+    generation.release_lease();
+    outcome
+}
+
+fn record_generation_metadata(
+    scratch: &Path,
+    bazelrc: Option<&Path>,
+    resume: bool,
+    image: &str,
+) -> Result<()> {
+    let declared = if resume { image } else { "" };
+    std::fs::write(scratch.join("generation"), format!("{declared}\n"))?;
+    if let Some(bazelrc) = bazelrc {
+        if let Err(error) = crate::prepare::append_warm_image(bazelrc, declared) {
+            eprintln!("ferris: could not record warm-image metadata: {error:#}");
+        }
+    }
     Ok(())
 }
 
+/// Identifier for this pod or process when acquiring a lease from `nbd-daemon`.
+fn lease_holder() -> String {
+    rbe_core::env::non_empty("POD_NAME").unwrap_or_else(|| format!("pid-{}", std::process::id()))
+}
+
+/// Acquires a read-only NBD device from `nbd-daemon` and mounts its ext4
+/// filesystem at `mounted`. In `prefetch` mode, waits only for the CRIU dump
+/// extents to hydrate before mounting.
+fn acquire_lazy_generation(
+    client: &nbd::Client,
+    image_name: &str,
+    settings: &Settings,
+    job_type: &str,
+    mounted: &Path,
+) -> Result<(nbd::LeaseGuard, BTreeMap<String, String>)> {
+    if job_type == PREFETCH {
+        client.register(
+            image_name,
+            true,
+            Some(Duration::from_secs(DEFAULT_DUMP_WAIT_TIMEOUT_SECS)),
+        )?;
+    }
+    let holder = lease_holder();
+    let acquired = client.acquire(image_name, &holder, Some(settings.nbd_lease_ttl_secs))?;
+    let guard = nbd::LeaseGuard::new(client.clone(), acquired.lease_id);
+    let device = nbd::ensure_nbd_node(acquired.index)?;
+    volume::mount_ro_ext4(&device, mounted)?;
+    Ok((guard, acquired.metadata))
+}
+
 /// The published image of the profile that served most of this job's
-/// builds, pulled once per node and mounted read-only here. When no profile
-/// serves the job, the repository's newest image gives it the checkout and
-/// the external repos without a server.
+/// builds, pulled once per node (or attached lazily through `nbd-daemon`)
+/// and mounted read-only here. When no profile serves the job, the
+/// repository's newest image gives it the checkout and the external repos
+/// without a server.
 fn central_generation(settings: &Settings, job_type: &str) -> Result<Generation> {
     let api = settings
         .api
         .as_deref()
         .context("no generation on the node and no FERRIS_API_URL")?;
-    let runtime = tokio::runtime::Runtime::new()?;
-    let found = match runtime.block_on(find_image(settings, api, false))? {
-        Some(found) => found,
-        None => runtime
-            .block_on(find_image(settings, api, true))?
-            .ok_or_else(|| NoImage(settings.job.clone()))?,
+    let mut runtime = Some(tokio::runtime::Runtime::new()?);
+    let found = {
+        let rt = runtime.as_ref().expect("runtime initialized");
+        match rt.block_on(find_image(settings, api, false))? {
+            Some(found) => found,
+            None => rt
+                .block_on(find_image(settings, api, true))?
+                .ok_or_else(|| NoImage(settings.job.clone()))?,
+        }
     };
     if found.fallback {
         eprintln!(
@@ -231,51 +373,127 @@ fn central_generation(settings: &Settings, job_type: &str) -> Result<Generation>
     std::fs::create_dir_all(&settings.central)?;
     std::fs::create_dir_all(&mounted)?;
     let lock = lock(&settings.central.join(format!("{profile}.lock")))?;
-    if !meta_file.exists() {
-        one_pull_at_a_time(&settings.central, || {
-            make_room(&settings.central, &profile, settings.min_free)?;
-            let base = newest_image(&settings.central, &profile, &file)?;
-            let metadata =
-                runtime.block_on(image::pull_named(&image_name, &file, api, base.as_deref()))?;
-            let partial = meta_file.with_extension("partial");
-            std::fs::write(&partial, serde_json::to_vec(&metadata)?)?;
-            Ok(std::fs::rename(&partial, &meta_file)?)
-        })?;
-    }
-    drop(runtime);
-    collect_images(&settings.central, &profile, &file)?;
-    volume::mount_image(&file, &mounted)?;
+    let nbd_client = nbd::Client::new(settings.nbd_socket.clone());
 
-    let metadata: BTreeMap<String, String> = serde_json::from_slice(&std::fs::read(&meta_file)?)?;
-    let field = |key: &str| {
-        metadata
-            .get(key)
-            .cloned()
-            .with_context(|| format!("image {image_name} has no {key}"))
+    let mut lazy_result: Option<(nbd::LeaseGuard, BTreeMap<String, String>)> = None;
+    if settings.lazy_blocks {
+        if !settings.nbd_wait.is_zero() {
+            let _ = nbd_client.wait_until_available(settings.nbd_wait);
+        }
+        match acquire_lazy_generation(&nbd_client, &image_name, settings, job_type, &mounted) {
+            Ok((guard, metadata)) => {
+                drop(runtime.take());
+                let lazy_backing = settings
+                    .central
+                    .join(format!("{}.img", nbd::image_stem(&image_name)));
+                if let Err(e) = make_room_with_nbd(
+                    &settings.central,
+                    &profile,
+                    settings.min_free,
+                    Some(&nbd_client),
+                )
+                .and_then(|()| {
+                    collect_images_with_nbd(
+                        &settings.central,
+                        &profile,
+                        Some(&image_name),
+                        &lazy_backing,
+                        Some(&nbd_client),
+                    )
+                }) {
+                    let _ = volume::unmount(&mounted);
+                    drop(guard);
+                    return Err(e);
+                }
+                lazy_result = Some((guard, metadata));
+            }
+            Err(e) if e.downcast_ref::<nbd::DaemonUnavailable>().is_some() => {
+                eprintln!("ferris: {e}; falling back to eager pull");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    let (lease, metadata) = match lazy_result {
+        Some((guard, metadata)) => (Some(guard), metadata),
+        None => {
+            let rt = runtime.take().expect("runtime alive for eager pull");
+            if !meta_file.exists() {
+                one_pull_at_a_time(&settings.central, || {
+                    make_room_with_nbd(
+                        &settings.central,
+                        &profile,
+                        settings.min_free,
+                        Some(&nbd_client),
+                    )?;
+                    let base = newest_image(&settings.central, &profile, &file)?;
+                    let metadata =
+                        rt.block_on(image::pull_named(&image_name, &file, api, base.as_deref()))?;
+                    let partial = meta_file.with_extension("partial");
+                    std::fs::write(&partial, serde_json::to_vec(&metadata)?)?;
+                    Ok(std::fs::rename(&partial, &meta_file)?)
+                })?;
+            }
+            drop(rt);
+            collect_images_with_nbd(
+                &settings.central,
+                &profile,
+                Some(&image_name),
+                &file,
+                Some(&nbd_client),
+            )?;
+            volume::mount_image(&file, &mounted)?;
+            let metadata: BTreeMap<String, String> =
+                serde_json::from_slice(&std::fs::read(&meta_file)?)?;
+            (None, metadata)
+        }
     };
-    if Path::new(&field("cache")?) != settings.cache {
-        bail!("{image_name} was warmed for another cache directory");
+
+    let prepare_generation = (|| -> Result<Generation> {
+        let field = |key: &str| {
+            metadata
+                .get(key)
+                .cloned()
+                .with_context(|| format!("image {image_name} has no {key}"))
+        };
+        if Path::new(&field("cache")?) != settings.cache {
+            bail!("{image_name} was warmed for another cache directory");
+        }
+        let output_user_root = PathBuf::from(field("output_user_root")?);
+        std::fs::write(
+            settings.scratch.join("workspace"),
+            format!("{}\n", field("workspace")?),
+        )?;
+        if resume {
+            let in_image = output_user_root
+                .strip_prefix(&settings.cache)
+                .with_context(|| format!("{image_name}'s output user root is outside its cache"))?;
+            unpack_once(&settings.central, &mounted.join(in_image), &images)?;
+        }
+        Ok(Generation {
+            id: format!("{}-{}", field("profile")?, field("generation")?),
+            lower: mounted.clone(),
+            images,
+            only: PathBuf::from(field("output_base")?),
+            output_user_root,
+            resume,
+            lease: None,
+        })
+    })();
+
+    match prepare_generation {
+        Ok(mut generation) => {
+            generation.lease = lease;
+            drop(lock);
+            Ok(generation)
+        }
+        Err(e) => {
+            let _ = volume::unmount(&mounted);
+            drop(lease);
+            drop(lock);
+            Err(e)
+        }
     }
-    let output_user_root = PathBuf::from(field("output_user_root")?);
-    std::fs::write(
-        settings.scratch.join("workspace"),
-        format!("{}\n", field("workspace")?),
-    )?;
-    if resume {
-        let in_image = output_user_root
-            .strip_prefix(&settings.cache)
-            .with_context(|| format!("{image_name}'s output user root is outside its cache"))?;
-        unpack_once(&settings.central, &mounted.join(in_image), &images)?;
-    }
-    drop(lock);
-    Ok(Generation {
-        id: format!("{}-{}", field("profile")?, field("generation")?),
-        lower: mounted,
-        images,
-        only: PathBuf::from(field("output_base")?),
-        output_user_root,
-        resume,
-    })
 }
 
 /// Decompresses the server dumps under `output_user_root` into `images`
@@ -360,10 +578,62 @@ fn newest_image(central: &Path, profile: &str, other: &Path) -> Result<Option<Pa
     Ok(newest.map(|(_, path)| path))
 }
 
+fn belongs_to_profile(image_name: &str, profile: &str) -> bool {
+    image_name.starts_with(&format!("warm/{profile}/"))
+}
+
+fn query_nbd_attached(nbd: Option<&nbd::Client>) -> Option<Vec<nbd::ImageStatus>> {
+    let client = nbd?;
+    match client.status() {
+        Ok(images) => Some(images),
+        Err(e) if e.downcast_ref::<nbd::DaemonUnavailable>().is_some() => None,
+        Err(e) => {
+            eprintln!("ferris: querying nbd daemon status: {e:#}");
+            None
+        }
+    }
+}
+
 /// Removes the older images of `profile` that no job pod has mounted, with
 /// their decompressed dumps, so the node keeps one image per profile once
-/// its pods move on.
+/// its pods move on. When an NBD daemon is present, lazy images are
+/// disconnected through its lease and `O_EXCL` checks.
+#[cfg(test)]
 fn collect_images(central: &Path, profile: &str, keep: &Path) -> Result<()> {
+    collect_images_with_nbd(central, profile, None, keep, None)
+}
+
+fn collect_images_with_nbd(
+    central: &Path,
+    profile: &str,
+    keep_image: Option<&str>,
+    keep_file: &Path,
+    nbd: Option<&nbd::Client>,
+) -> Result<()> {
+    let attached = query_nbd_attached(nbd);
+    let mut attached_backing = HashSet::new();
+    if let (Some(client), Some(images)) = (nbd, attached.as_ref()) {
+        for status in images {
+            attached_backing.insert(format!("{}.img", nbd::image_stem(&status.image)));
+            if !belongs_to_profile(&status.image, profile)
+                || Some(status.image.as_str()) == keep_image
+            {
+                continue;
+            }
+            match client.disconnect(&status.image, true) {
+                Ok(nbd::DisconnectOutcome::Disconnected) => {
+                    let eager_stem = status.image.replace('/', "_");
+                    if !central.join(format!("{eager_stem}.img")).exists() {
+                        let _ =
+                            std::fs::remove_file(central.join(format!("{eager_stem}.img.json")));
+                    }
+                }
+                Ok(nbd::DisconnectOutcome::Busy | nbd::DisconnectOutcome::NotFound) => {}
+                Err(e) => eprintln!("ferris: disconnecting old image {}: {e:#}", status.image),
+            }
+        }
+    }
+
     let prefix = format!("warm_{profile}_");
     for entry in std::fs::read_dir(central)? {
         let path = entry?.path();
@@ -371,7 +641,10 @@ fn collect_images(central: &Path, profile: &str, keep: &Path) -> Result<()> {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if !name.starts_with(&prefix) || !name.ends_with(".img") || path == keep {
+        if !name.starts_with(&prefix) || !name.ends_with(".img") || path == keep_file {
+            continue;
+        }
+        if attached_backing.contains(name) || path.with_extension("bitmap").exists() {
             continue;
         }
         if volume::image_in_use(&path)? {
@@ -409,38 +682,99 @@ fn free_bytes(path: &Path) -> Result<u64> {
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
 }
 
+enum EvictCandidate {
+    NbdImage(String),
+    DiskFile(PathBuf),
+}
+
 /// Removes the images of profiles other than `profile` that no pod has
 /// mounted, least recently pulled first, until `min_free` bytes are free.
 /// Each profile's job pods only collect that profile's older images, so a
 /// node that took images of many profiles kept them all until its disk
 /// filled up. Called under `profile`'s lock; an image of another profile
-/// that is being pulled is a `.partial`, never removed here.
+/// that is being pulled is a `.partial`, never removed here. Lazy NBD images
+/// are evicted through the daemon's lease and `O_EXCL` checks.
+#[cfg(test)]
 fn make_room(central: &Path, profile: &str, min_free: u64) -> Result<()> {
+    make_room_with_nbd(central, profile, min_free, None)
+}
+
+fn make_room_with_nbd(
+    central: &Path,
+    profile: &str,
+    min_free: u64,
+    nbd: Option<&nbd::Client>,
+) -> Result<()> {
     if free_bytes(central)? >= min_free {
         return Ok(());
     }
+    let attached = query_nbd_attached(nbd);
+    let mut attached_backing = HashSet::new();
+    let mut candidates: Vec<(SystemTime, EvictCandidate)> = Vec::new();
+    if let Some(images) = attached.as_ref() {
+        for status in images {
+            let backing_name = format!("{}.img", nbd::image_stem(&status.image));
+            let mtime = std::fs::metadata(central.join(&backing_name))
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            attached_backing.insert(backing_name);
+            if !belongs_to_profile(&status.image, profile) {
+                candidates.push((mtime, EvictCandidate::NbdImage(status.image.clone())));
+            }
+        }
+    }
+
     let own = format!("warm_{profile}_");
-    let mut others = Vec::new();
     for entry in std::fs::read_dir(central)? {
         let path = entry?.path();
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or_default();
-        if name.starts_with("warm_") && name.ends_with(".img") && !name.starts_with(&own) {
-            others.push((std::fs::metadata(&path)?.modified()?, path));
+        if !name.starts_with("warm_")
+            || !name.ends_with(".img")
+            || name.starts_with(&own)
+            || attached_backing.contains(name)
+            || path.with_extension("bitmap").exists()
+        {
+            continue;
         }
+        let modified = std::fs::metadata(&path)?.modified()?;
+        candidates.push((modified, EvictCandidate::DiskFile(path)));
     }
-    others.sort();
-    for (_, path) in others {
+    candidates.sort_by_key(|(at, _)| *at);
+
+    for (_, candidate) in candidates {
         if free_bytes(central)? >= min_free {
             break;
         }
-        if volume::image_in_use(&path)? {
-            continue;
+        match candidate {
+            EvictCandidate::NbdImage(image_name) => {
+                let Some(client) = nbd else {
+                    continue;
+                };
+                match client.disconnect(&image_name, true) {
+                    Ok(nbd::DisconnectOutcome::Disconnected) => {
+                        eprintln!("ferris: disconnected {image_name} to make room");
+                        let eager_stem = image_name.replace('/', "_");
+                        if !central.join(format!("{eager_stem}.img")).exists() {
+                            let _ = std::fs::remove_file(
+                                central.join(format!("{eager_stem}.img.json")),
+                            );
+                        }
+                    }
+                    Ok(nbd::DisconnectOutcome::Busy | nbd::DisconnectOutcome::NotFound) => {}
+                    Err(e) => eprintln!("ferris: evicting {image_name} to make room: {e:#}"),
+                }
+            }
+            EvictCandidate::DiskFile(path) => {
+                if volume::image_in_use(&path)? {
+                    continue;
+                }
+                eprintln!("ferris: removing {} to make room", path.display());
+                remove_image(&path)?;
+            }
         }
-        eprintln!("ferris: removing {} to make room", path.display());
-        remove_image(&path)?;
     }
     Ok(())
 }
@@ -666,5 +1000,346 @@ mod tests {
 
         make_room(dir.path(), "build", u64::MAX).unwrap();
         assert_eq!(left(), ["warm_build_1.img", "warm_test_2.partial"]);
+    }
+
+    #[test]
+    fn metadata_distinguishes_resume_declared_cold_and_write_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let bazelrc = dir.path().join("bazelrc");
+        record_generation_metadata(dir.path(), Some(&bazelrc), true, "profile-7").unwrap();
+        record_generation_metadata(dir.path(), Some(&bazelrc), true, "profile-7").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("generation")).unwrap(),
+            "profile-7\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bazelrc).unwrap(),
+            "common '--build_metadata=FERRIS_WARM_IMAGE=profile-7'\n"
+        );
+
+        record_generation_metadata(dir.path(), Some(&bazelrc), false, "fallback-8").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("generation")).unwrap(),
+            "\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bazelrc).unwrap(),
+            "common '--build_metadata=FERRIS_WARM_IMAGE=profile-7'\ncommon '--build_metadata=FERRIS_WARM_IMAGE='\n"
+        );
+
+        let unwritable = dir.path().join("unwritable");
+        std::fs::create_dir(&unwritable).unwrap();
+        record_generation_metadata(dir.path(), Some(&unwritable), true, "profile-9").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("generation")).unwrap(),
+            "profile-9\n"
+        );
+    }
+
+    #[test]
+    fn a_failed_warm_declares_cold_without_replacing_the_original_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bazelrc = dir.path().join("bazelrc");
+        let settings = Settings {
+            cache: dir.path().join("cache"),
+            scratch: dir.path().join("scratch"),
+            metrics: dir.path().join("metrics"),
+            central: dir.path().join("central"),
+            min_free: 0,
+            api: None,
+            token: String::new(),
+            job: "quality:build".to_string(),
+            repo: "https://git.example.com/acme".to_string(),
+            bazelrc: Some(bazelrc.clone()),
+            lazy_blocks: false,
+            nbd_socket: dir.path().join("central/nbd.sock"),
+            nbd_lease_ttl_secs: DEFAULT_LEASE_TTL_SECS,
+            nbd_wait: Duration::ZERO,
+        };
+        let error = run_with_settings(&settings, "build").unwrap_err();
+        assert!(format!("{error:#}").contains("FERRIS_API_URL"));
+        assert_eq!(
+            std::fs::read_to_string(&bazelrc).unwrap(),
+            "common '--build_metadata=FERRIS_WARM_IMAGE='\n"
+        );
+    }
+
+    #[test]
+    fn lazy_flag_defaults_off_and_accepts_opt_in_values() {
+        assert!(!parse_bool_flag(None));
+        assert!(!parse_bool_flag(Some("")));
+        assert!(!parse_bool_flag(Some("0")));
+        assert!(!parse_bool_flag(Some("false")));
+        assert!(!parse_bool_flag(Some("off")));
+        assert!(parse_bool_flag(Some("1")));
+        assert!(parse_bool_flag(Some("true")));
+        assert!(parse_bool_flag(Some("YES")));
+        assert!(parse_bool_flag(Some(" on ")));
+    }
+
+    struct FakeNbdServer {
+        socket: PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+        disconnected: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl FakeNbdServer {
+        fn start(dir: &Path, statuses: Vec<nbd::ImageStatus>, busy: HashSet<String>) -> Self {
+            use std::io::{BufRead, BufReader};
+            use std::os::unix::net::UnixListener;
+            use std::sync::{
+                atomic::{AtomicBool, Ordering as AtomicOrdering},
+                Arc, Mutex,
+            };
+
+            let socket = dir.join("nbd.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = stop.clone();
+            let disconnected = Arc::new(Mutex::new(Vec::new()));
+            let disconnected_bg = disconnected.clone();
+            let central = dir.to_path_buf();
+            let handle = std::thread::spawn(move || {
+                let mut current = statuses;
+                while !stop_bg.load(AtomicOrdering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let mut line = String::new();
+                            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                                continue;
+                            }
+                            let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                            let resp = match req["op"].as_str() {
+                                Some("status") => {
+                                    serde_json::json!({"status": "status", "images": current})
+                                }
+                                Some("disconnect") => {
+                                    let image = req["image"].as_str().unwrap().to_string();
+                                    let remove_files =
+                                        req["remove_files"].as_bool().unwrap_or(false);
+                                    if busy.contains(&image) {
+                                        serde_json::json!({"status": "disconnected", "outcome": "busy"})
+                                    } else {
+                                        current.retain(|s| s.image != image);
+                                        disconnected_bg.lock().unwrap().push(image.clone());
+                                        if remove_files {
+                                            let stem = nbd::image_stem(&image);
+                                            let _ = std::fs::remove_file(
+                                                central.join(format!("{stem}.img")),
+                                            );
+                                            let _ = std::fs::remove_file(
+                                                central.join(format!("{stem}.bitmap")),
+                                            );
+                                            let eager = image.replace('/', "_");
+                                            let _ = std::fs::remove_dir_all(
+                                                central.join(format!("{eager}.images")),
+                                            );
+                                        }
+                                        serde_json::json!({"status": "disconnected", "outcome": "disconnected"})
+                                    }
+                                }
+                                _ => {
+                                    serde_json::json!({"status": "error", "message": "unsupported"})
+                                }
+                            };
+                            let encoded = serde_json::to_string(&resp).unwrap();
+                            let _ = stream.write_all(encoded.as_bytes());
+                            let _ = stream.write_all(b"\n");
+                            let _ = stream.flush();
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                socket,
+                stop,
+                handle: Some(handle),
+                disconnected,
+            }
+        }
+    }
+
+    impl Drop for FakeNbdServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn dummy_status(image: &str, active_leases: usize) -> nbd::ImageStatus {
+        nbd::ImageStatus {
+            image: image.to_string(),
+            device: "/dev/nbd0".to_string(),
+            index: 0,
+            active_leases,
+            dump_ready: true,
+            hydrated_chunks: 1,
+            total_chunks: 4,
+            chunk_bytes: 1 << 20,
+        }
+    }
+
+    #[test]
+    fn collect_and_make_room_respect_nbd_leases_and_protect_bitmap_files_without_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = [
+            "warm/build/1",
+            "warm/build/2",
+            "warm/build/3",
+            "warm/lint/1",
+            "warm/test/1",
+        ];
+        for img in images {
+            let stem = nbd::image_stem(img);
+            File::create(dir.path().join(format!("{stem}.img"))).unwrap();
+            File::create(dir.path().join(format!("{stem}.bitmap"))).unwrap();
+            let eager = img.replace('/', "_");
+            std::fs::create_dir_all(dir.path().join(format!("{eager}.images"))).unwrap();
+        }
+
+        let missing = nbd::Client::new(dir.path().join("absent.sock"));
+        let keep_file = dir
+            .path()
+            .join(format!("{}.img", nbd::image_stem("warm/build/3")));
+        collect_images_with_nbd(
+            dir.path(),
+            "build",
+            Some("warm/build/3"),
+            &keep_file,
+            Some(&missing),
+        )
+        .unwrap();
+        assert!(
+            dir.path()
+                .join(format!("{}.img", nbd::image_stem("warm/build/1")))
+                .exists(),
+            "lazy backing files must not be deleted while daemon is unreachable"
+        );
+
+        let server = FakeNbdServer::start(
+            dir.path(),
+            vec![
+                dummy_status("warm/build/1", 0),
+                dummy_status("warm/build/2", 1),
+                dummy_status("warm/build/3", 1),
+                dummy_status("warm/lint/1", 0),
+                dummy_status("warm/test/1", 1),
+            ],
+            HashSet::from(["warm/build/2".to_string(), "warm/test/1".to_string()]),
+        );
+        let client = nbd::Client::new(server.socket.clone());
+
+        collect_images_with_nbd(
+            dir.path(),
+            "build",
+            Some("warm/build/3"),
+            &keep_file,
+            Some(&client),
+        )
+        .unwrap();
+        assert!(!dir
+            .path()
+            .join(format!("{}.img", nbd::image_stem("warm/build/1")))
+            .exists());
+        assert!(!dir.path().join("warm_build_1.images").exists());
+        assert!(dir
+            .path()
+            .join(format!("{}.img", nbd::image_stem("warm/build/2")))
+            .exists());
+        assert!(dir
+            .path()
+            .join(format!("{}.img", nbd::image_stem("warm/build/3")))
+            .exists());
+
+        make_room_with_nbd(dir.path(), "build", u64::MAX, Some(&client)).unwrap();
+        assert!(!dir
+            .path()
+            .join(format!("{}.img", nbd::image_stem("warm/lint/1")))
+            .exists());
+        assert!(!dir.path().join("warm_lint_1.images").exists());
+        assert!(dir
+            .path()
+            .join(format!("{}.img", nbd::image_stem("warm/test/1")))
+            .exists());
+        assert!(dir
+            .path()
+            .join(format!("{}.img", nbd::image_stem("warm/build/3")))
+            .exists());
+        let disconnected = server.disconnected.lock().unwrap().clone();
+        assert_eq!(disconnected, vec!["warm/build/1", "warm/lint/1"]);
+    }
+
+    #[test]
+    fn belongs_to_profile_and_bitmap_protection_avoid_prefix_collision_and_toctou() {
+        assert!(belongs_to_profile("warm/build/1", "build"));
+        assert!(!belongs_to_profile("warm/build_extra/1", "build"));
+        assert!(belongs_to_profile("warm/build_extra/1", "build_extra"));
+
+        let dir = tempfile::tempdir().unwrap();
+        for img in ["warm/build/1", "warm/build/2", "warm/build_extra/1"] {
+            let stem = nbd::image_stem(img);
+            File::create(dir.path().join(format!("{stem}.img"))).unwrap();
+            File::create(dir.path().join(format!("{stem}.bitmap"))).unwrap();
+        }
+        let unattached_stem = nbd::image_stem("warm/other/9");
+        File::create(dir.path().join(format!("{unattached_stem}.img"))).unwrap();
+        File::create(dir.path().join(format!("{unattached_stem}.bitmap"))).unwrap();
+
+        let server = FakeNbdServer::start(
+            dir.path(),
+            vec![
+                dummy_status("warm/build/1", 0),
+                dummy_status("warm/build/2", 1),
+                dummy_status("warm/build_extra/1", 0),
+            ],
+            HashSet::new(),
+        );
+        let client = nbd::Client::new(server.socket.clone());
+        let keep_file = dir
+            .path()
+            .join(format!("{}.img", nbd::image_stem("warm/build/2")));
+
+        collect_images_with_nbd(
+            dir.path(),
+            "build",
+            Some("warm/build/2"),
+            &keep_file,
+            Some(&client),
+        )
+        .unwrap();
+        assert!(
+            dir.path()
+                .join(format!("{}.img", nbd::image_stem("warm/build_extra/1")))
+                .exists(),
+            "build cleanup must not disconnect warm/build_extra/1"
+        );
+        assert!(
+            dir.path().join(format!("{unattached_stem}.img")).exists(),
+            "unattached bitmap-backed files must not be unlinked outside nbd-daemon"
+        );
+
+        make_room_with_nbd(dir.path(), "build", u64::MAX, Some(&client)).unwrap();
+        assert!(
+            !dir.path()
+                .join(format!("{}.img", nbd::image_stem("warm/build_extra/1")))
+                .exists(),
+            "make_room for build must treat warm/build_extra/1 as another profile"
+        );
+        assert!(
+            dir.path().join(format!("{unattached_stem}.img")).exists(),
+            "make_room must not unlink unattached bitmap-backed files outside nbd-daemon"
+        );
+        let disconnected = server.disconnected.lock().unwrap().clone();
+        assert_eq!(disconnected, vec!["warm/build/1", "warm/build_extra/1"]);
     }
 }

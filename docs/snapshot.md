@@ -63,11 +63,16 @@ package) or unsafe (the process crashes or computes wrong results).
 | 10  | Same contents of the runner image files it maps        | CRIU maps the loader, libc and locale files back by path and compares only sizes                                              | `host_files.rs` records size and SHA-256 of every file mapped from outside the output user root; `resume` refuses any change                                                                             |
 | 11  | None of the producer's environment in the server       | the server keeps the environment of the client that started it, and its dump reaches every job: the producer's tokens with it | replays run with `PATH`, `LANG`, `LC_*`, `TMPDIR`, `TZ` and `FERRIS_REPLAY_ENV`'s names alone; the producer warms cold a resumed server that carries other variables of its own, and refuses to dump one |
 
-A dump is the server's memory, so it holds what the server held:
-Bazel's credential cache keeps the last answer of the credential helper
-for `--credential_helper_cache_duration`, and that answer is the
-producer's FerrisRBE token. Give the producers the same token the jobs get,
-so a job that reads it from its restored server learns nothing it lacked.
+A dump is the server's memory, so replays isolate both Bazel's credential cache
+and its cached BES client: each round passes a per-round
+`--bes_header=x-ferris-round=<round>` so Bazel rebuilds its BES client with the
+current replay's `FERRIS_CI_TOKEN_FILE` (and jobs rebuild theirs without that
+header), and a short `--credential_helper_cache_duration` (`10s`) that differs
+from Bazel's `30m` default so `CredentialModule` clears any cached credentials
+before a job pod uses the restored server. `ferris-runner get` also exits
+non-zero when `FERRIS_CI_TOKEN_FILE` is set and missing or empty, so Bazel never
+caches an empty credential into the dump. Still give the producers a token with
+no broader role than the jobs need.
 
 Dumping and restoring needs root, or `CAP_CHECKPOINT_RESTORE` plus
 `CAP_SYS_ADMIN` (for `map_files` and `ns_last_pid`). Sources that changed
@@ -286,6 +291,16 @@ chunk without a URL, or whose URL fails, comes over ByteStream. S3 has 5 s to
 answer a connection and 30 s between two reads; once it does not, the rest of
 the pull leaves it and reads every chunk from the server, so a node with no way
 to the bucket waits once: 34 s against 98 for one image in kind, and 22 with S3.
+
+`--chunk-bytes <N>` changes the layout a push cuts (64 MiB without it, the
+size of every image pushed before the flag): a power of two between 4 KiB and
+128 MiB, so even an incompressible chunk stays under the 256 MiB blob cap of
+`PUT /api/cas/blobs` once zstd has added its overhead. `pull` reads the size from the manifest and takes `--chunk-bytes`
+only to assert it. A push asks S3 which chunks it lacks in batches of up to
+1000 digests per `POST /api/cas/urls` instead of one request per chunk. A
+producer that pushes a file-backed image also records `dump_extents` in the
+manifest metadata: the chunk ranges each `server/criu` file occupies
+(FIEMAP), so a lazy reader can fetch the dump first.
 
 Two central images of cosmos published on 2026-10-29:
 

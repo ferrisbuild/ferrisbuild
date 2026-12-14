@@ -21,6 +21,7 @@ use rbe_proto::ferris::rbe::worker::{
 };
 
 use crate::server::audit;
+use rbe_core::principal::{Principal, WorkerPool};
 use rbe_core::role::Role;
 use rbe_core::tenant::{request_membership, Membership, Tenant};
 use rbe_core::types::DigestInfo;
@@ -96,6 +97,8 @@ struct Caller {
     peer: String,
     /// The tenant the worker's credential binds it to.
     tenant: Option<Tenant>,
+    /// The execution pool the worker's credential binds it to.
+    pool: WorkerPool,
 }
 
 /// The worker a stream registered: every heartbeat and result the stream
@@ -156,6 +159,13 @@ async fn register(
             last_heartbeat: Instant::now(),
             assignment_tx,
             tenant: caller.tenant.clone(),
+            pool: caller.pool.clone(),
+            memory_bytes: registration
+                .capabilities
+                .as_ref()
+                .and_then(|c| u64::try_from(c.memory_mb).ok())
+                .filter(|&mb| mb > 0)
+                .map(|mb| mb.saturating_mul(1024 * 1024)),
         })
     };
     info!(
@@ -166,6 +176,7 @@ async fn register(
         worker_id,
         labels = ?registration.labels,
         tenant = caller.tenant.as_ref().map_or("", |t| t.as_str()),
+        pool = caller.pool.name(),
         accepted = outcome != Registration::Refused,
     );
     if outcome == Registration::Refused {
@@ -335,6 +346,8 @@ fn internal_result(result: ProtoExecutionResult) -> ExecutionResult {
                 })
                 .collect(),
         }),
+        oom_kills: result.oom_kills,
+        memory_peak_bytes: Some(result.memory_peak_bytes).filter(|&b| b > 0),
     }
 }
 
@@ -370,6 +383,10 @@ impl WorkerService for WorkerServiceImpl {
                 Membership::Of(tenants) => tenants.into_iter().next(),
                 Membership::Unscoped | Membership::Operator => None,
             },
+            pool: request
+                .extensions()
+                .get::<Principal>()
+                .map_or_else(WorkerPool::default_pool, |p| p.worker_pool.clone()),
         };
         let mut inbound = request.into_inner();
         let (outbound, rx) = mpsc::channel::<Result<ServerMessage, Status>>(OUTBOUND_CHANNEL_DEPTH);
@@ -443,6 +460,7 @@ impl WorkerService for WorkerServiceImpl {
                                                     adopted_action(
                                                         assignment,
                                                         caller.tenant.as_ref(),
+                                                        &caller.pool,
                                                     )
                                                 })
                                                 .collect(),
@@ -544,13 +562,15 @@ impl WorkerService for WorkerServiceImpl {
 /// at registration; `None` when its digests do not parse. The action digest
 /// travels as `<hash>-<size>` in `hash` (see [`convert_assignment`]).
 ///
-/// The tenant comes from the worker, so a worker whose credential binds it
-/// to a tenant (`bound`) adopts only that tenant's actions, the same rule
-/// that dispatches work to it: otherwise it could take over another
-/// tenant's operation and record its result in that tenant's Action Cache.
+/// The tenant and execution pool come from the worker's credential: a worker
+/// bound to a tenant adopts only that tenant's actions, and a worker bound to
+/// a non-default pool never adopts shared-namespace actions and stamps its
+/// pool onto the adopted action's requirements so any later requeue stays in
+/// that pool.
 fn adopted_action(
     assignment: ProtoWorkAssignment,
     bound: Option<&Tenant>,
+    pool: &WorkerPool,
 ) -> Option<(String, ExecutableAction)> {
     let digest = |d: &Digest| {
         let (hash, size) = match d.hash.rsplit_once('-') {
@@ -569,6 +589,13 @@ fn adopted_action(
     } else {
         Tenant::parse(&assignment.tenant)?
     };
+    if !pool.is_default() && tenant.is_shared() {
+        warn!(
+            "Not adopting shared-namespace execution {}: worker is bound to pool {}",
+            assignment.execution_id, pool
+        );
+        return None;
+    }
     if let Some(bound) = bound.filter(|bound| **bound != tenant) {
         warn!(
             "Not adopting execution {} of tenant {}: the worker serves {}",
@@ -578,10 +605,14 @@ fn adopted_action(
         );
         return None;
     }
-    let network = match assignment.network() {
-        NetworkAccess::NetworkWorkerDefault => NetworkPolicy::WorkerDefault,
-        NetworkAccess::NetworkOff => NetworkPolicy::Off,
-        NetworkAccess::NetworkOn => NetworkPolicy::On,
+    let network = if !pool.is_default() {
+        NetworkPolicy::Off
+    } else {
+        match assignment.network() {
+            NetworkAccess::NetworkWorkerDefault => NetworkPolicy::WorkerDefault,
+            NetworkAccess::NetworkOff => NetworkPolicy::Off,
+            NetworkAccess::NetworkOn => NetworkPolicy::On,
+        }
     };
     let action = ExecutableAction {
         operation_id: rbe_execution::state_machine::OperationId(0),
@@ -601,6 +632,8 @@ fn adopted_action(
         do_not_cache: assignment.do_not_cache,
         requirements: WorkerRequirements {
             tenant: tenant.clone(),
+            pool: pool.clone(),
+            min_memory_bytes: assignment.memory_bytes,
             ..Default::default()
         },
         network,
@@ -609,6 +642,7 @@ fn adopted_action(
             memory_bytes: assignment.memory_bytes,
         },
         worker_losses: 0,
+        oom_retries: 0,
         execution_priority: 0,
         metadata: None,
         tenant,
@@ -684,7 +718,8 @@ mod tests {
             tenant: Tenant::parse("acme").unwrap(),
         });
 
-        let (execution_id, action) = adopted_action(wire, None).unwrap();
+        let (execution_id, action) =
+            adopted_action(wire, None, &WorkerPool::default_pool()).unwrap();
         assert_eq!(execution_id, "exec-42");
         assert_eq!(action.action_digest, action_digest);
         assert_eq!(action.input_root_digest, Some(input_root));
@@ -713,7 +748,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        assert!(adopted_action(wire, None).is_none());
+        assert!(adopted_action(wire, None, &WorkerPool::default_pool()).is_none());
     }
 
     #[test]
@@ -729,11 +764,23 @@ mod tests {
         };
         let acme = Tenant::parse("acme").unwrap();
 
-        assert!(adopted_action(wire("acme"), Some(&acme)).is_some());
-        assert!(adopted_action(wire("globex"), Some(&acme)).is_none());
-        assert!(adopted_action(wire(""), Some(&acme)).is_none());
-        assert!(adopted_action(wire("globex"), None).is_some());
-        assert!(adopted_action(wire(""), None).is_some());
+        let default_pool = WorkerPool::default_pool();
+        let public_pool = WorkerPool::public();
+        assert!(adopted_action(wire("acme"), Some(&acme), &default_pool).is_some());
+        assert!(adopted_action(wire("globex"), Some(&acme), &default_pool).is_none());
+        assert!(adopted_action(wire(""), Some(&acme), &default_pool).is_none());
+        assert!(adopted_action(wire("globex"), None, &default_pool).is_some());
+        assert!(adopted_action(wire(""), None, &default_pool).is_some());
+        assert!(adopted_action(wire(""), None, &public_pool).is_none());
+        let mut pub_wire = wire("gh-rules-vite");
+        pub_wire.network = NetworkAccess::NetworkOn as i32;
+        let (_, adopted_pub) = adopted_action(pub_wire, None, &public_pool).unwrap();
+        assert_eq!(adopted_pub.requirements.pool, public_pool);
+        assert_eq!(
+            adopted_pub.network,
+            NetworkPolicy::Off,
+            "adopted actions from a non-default pool must be clamped to NetworkPolicy::Off"
+        );
     }
 
     mod stream {
@@ -746,6 +793,7 @@ mod tests {
         };
         use rbe_proto::build::bazel::remote::execution::v2::ExecuteResponse;
         use rbe_proto::ferris::rbe::worker::worker_service_client::WorkerServiceClient;
+        use rbe_proto::ferris::rbe::worker::WorkerCapabilities;
         use tonic::transport::Channel;
 
         /// The exit code of every result the engine recorded, in order.
@@ -1041,6 +1089,63 @@ mod tests {
             }
             assert_eq!(server.state_of("a").as_deref(), Some("draining"));
             assert_eq!(server.stage(1).await, ExecutionStage::Assigned);
+        }
+
+        #[test]
+        fn internal_result_propagates_oom_kills_and_memory_peak_bytes() {
+            let with_oom = internal_result(ProtoExecutionResult {
+                execution_id: "exec-1".into(),
+                oom_kills: 2,
+                memory_peak_bytes: 1_500_000_000,
+                ..Default::default()
+            });
+            assert_eq!(with_oom.oom_kills, 2);
+            assert_eq!(with_oom.memory_peak_bytes, Some(1_500_000_000));
+
+            let legacy = internal_result(ProtoExecutionResult {
+                execution_id: "exec-2".into(),
+                ..Default::default()
+            });
+            assert_eq!(legacy.oom_kills, 0);
+            assert_eq!(legacy.memory_peak_bytes, None);
+        }
+
+        #[tokio::test]
+        async fn registration_stores_positive_memory_mb_and_omits_nonpositive() {
+            let server = Server::start().await;
+            let mut sized = server.open().await;
+            sized
+                .send(worker_message::Payload::Registration(WorkerRegistration {
+                    worker_id: "sized".into(),
+                    capabilities: Some(WorkerCapabilities {
+                        memory_mb: 13_312,
+                        cpu_millicores: 2000,
+                        max_concurrent: 2,
+                    }),
+                    ..Default::default()
+                }))
+                .await;
+            let _ = sized.inbound.message().await.unwrap().unwrap();
+
+            let mut legacy = server.open().await;
+            legacy
+                .send(worker_message::Payload::Registration(WorkerRegistration {
+                    worker_id: "legacy".into(),
+                    capabilities: Some(WorkerCapabilities {
+                        memory_mb: 0,
+                        cpu_millicores: 2000,
+                        max_concurrent: 1,
+                    }),
+                    ..Default::default()
+                }))
+                .await;
+            let _ = legacy.inbound.message().await.unwrap().unwrap();
+
+            let snapshot = server.registry.snapshot();
+            let sized_view = snapshot.iter().find(|w| w.worker_id == "sized").unwrap();
+            let legacy_view = snapshot.iter().find(|w| w.worker_id == "legacy").unwrap();
+            assert_eq!(sized_view.memory_bytes, Some(13_312 * 1024 * 1024));
+            assert_eq!(legacy_view.memory_bytes, None);
         }
     }
 }

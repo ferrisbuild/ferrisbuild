@@ -1,0 +1,87 @@
+{{- if .Values.publicWorker.enabled -}}
+{{- $fullname := include "ferrisrbe.fullname" . -}}
+{{- $worker := dict "root" . "component" "worker-public" -}}
+{{- with .Values.publicWorker -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-worker-public
+  labels:
+    {{- include "ferrisrbe.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: worker-public
+spec:
+  replicas: {{ .replicas }}
+  selector:
+    matchLabels:
+      {{- include "ferrisrbe.selector" $worker | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "ferrisrbe.selector" $worker | nindent 8 }}
+    spec:
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 120
+      {{- with .nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: worker-public
+          image: "{{ .image.repository }}:{{ .image.tag }}"
+          imagePullPolicy: {{ .image.pullPolicy }}
+          env:
+            - name: RUST_LOG
+              value: info
+            - name: FERRIS_SERVER_ENDPOINT
+              value: {{ printf "http://%s:9094" $fullname | quote }}
+            - name: FERRIS_CAS_ENDPOINT
+              value: {{ printf "http://%s-data:9094" $fullname | quote }}
+            - name: FERRIS_MAX_CONCURRENT
+              value: {{ .maxConcurrent | quote }}
+            - name: FERRIS_WORKDIR
+              value: /workspace
+            - name: FERRIS_WORKER_LABELS
+              value: {{ .platform | quote }}
+            - name: FERRIS_WORKER_NETWORK
+              value: {{ .network | quote }}
+            - name: FERRIS_WORKER_SANDBOX
+              value: {{ .sandbox | quote }}
+            - name: FERRIS_WORKER_CGROUPS
+              value: {{ .cgroups | quote }}
+            {{- if $.Values.auth.enabled }}
+            - name: FERRIS_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "publicWorker.tokenSecret.name is required when publicWorker.enabled and auth.enabled are true" .tokenSecret.name }}
+                  key: {{ .tokenSecret.key }}
+            {{- end }}
+            {{- include "ferrisrbe.env" .env | nindent 12 }}
+            {{- with .extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          volumeMounts:
+            - name: workspace
+              mountPath: /workspace
+      volumes:
+        - name: workspace
+          emptyDir:
+            {{- with .workspace.sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- else }}
+            {}
+            {{- end }}
+{{- end }}
+{{- end }}

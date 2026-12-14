@@ -10,6 +10,7 @@ import Tests from "./pages/Tests";
 import TestDetail from "./pages/TestDetail";
 import Workers from "./pages/Workers";
 import Externals from "./pages/Externals";
+import Graph from "./pages/Graph";
 
 export default function App() {
   return (
@@ -25,6 +26,7 @@ export default function App() {
         <Route path="tests/:label" element={<TestDetail />} />
         <Route path="workers" element={<Workers />} />
         <Route path="externals" element={<Externals />} />
+        <Route path="graph" element={<Graph />} />
       </Route>
     </Routes>
   );

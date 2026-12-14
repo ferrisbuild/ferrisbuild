@@ -25,7 +25,7 @@ use tracing::{info, warn};
 
 use rbe_core::role::Role;
 use rbe_execution::scheduler::MultiLevelScheduler;
-use rbe_fleet::WorkerRegistry;
+use rbe_fleet::{WorkerPool, WorkerRegistry};
 use rbe_kube::Kube;
 use rbe_metrics::Metrics;
 
@@ -36,6 +36,9 @@ const DELETION_COST_ANNOTATION: &str = "controller.kubernetes.io/pod-deletion-co
 pub struct AutoscaleConfig {
     pub namespace: String,
     pub deployment: String,
+    /// Execution pool this autoscaler sizes; defaults to the default internal
+    /// pool so public-pool queues and workers never affect the primary pool.
+    pub pool: WorkerPool,
     pub min_workers: usize,
     pub max_workers: usize,
     pub slots_per_worker: usize,
@@ -53,12 +56,18 @@ impl AutoscaleConfig {
             return Ok(None);
         };
         let namespace = rbe_kube::namespace()?;
+        let pool = match rbe_core::env::non_empty("FERRIS_AUTOSCALE_POOL") {
+            Some(name) => WorkerPool::parse(&name)
+                .ok_or_else(|| anyhow::anyhow!("FERRIS_AUTOSCALE_POOL={name:?} is invalid"))?,
+            None => WorkerPool::default_pool(),
+        };
         let number = rbe_core::env::checked_or::<u64>;
         let max_workers = number("FERRIS_AUTOSCALE_MAX_WORKERS", 5)?;
         let scale_down_secs = number("FERRIS_AUTOSCALE_SCALE_DOWN_SECS", 180)?;
         Ok(Some(Self {
             namespace,
             deployment,
+            pool,
             min_workers: number("FERRIS_AUTOSCALE_MIN_WORKERS", 0)? as usize,
             max_workers: max_workers as usize,
             slots_per_worker: number("FERRIS_AUTOSCALE_SLOTS_PER_WORKER", 16)?.max(1) as usize,
@@ -231,8 +240,8 @@ pub(crate) async fn run<F: Fleet>(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
-        let queued = scheduler.queued_len();
-        let load = registry.load();
+        let queued = scheduler.queued_len_for_pool(&config.pool);
+        let load = registry.load_for_pool(&config.pool);
         let target = config.target(queued, load.running);
         metrics.record_autoscale_target(target);
         let replicas = match fleet.replicas().await {
@@ -242,12 +251,13 @@ pub(crate) async fn run<F: Fleet>(
                 continue;
             }
         };
-        let registered = registry.platform_workers();
+        let registered = registry.platform_workers_in_pool(&config.pool);
         if let Err(e) = apply(
             decider.step(&config, target, replicas, registered, Instant::now()),
             replicas,
             &fleet,
             &registry,
+            &config.pool,
             (queued, load.running),
             &mut pending,
         )
@@ -273,6 +283,7 @@ async fn apply<F: Fleet>(
     replicas: usize,
     fleet: &F,
     registry: &WorkerRegistry,
+    pool: &WorkerPool,
     (queued, running): (usize, usize),
     pending: &mut PendingRemoval,
 ) -> anyhow::Result<()> {
@@ -298,7 +309,7 @@ async fn apply<F: Fleet>(
                 Some((_, wanted)) if replicas <= wanted => return Ok(()),
                 Some((worker, _)) if registry.contains(&worker) => worker,
                 _ => {
-                    let Some(worker) = registry.drain_one_idle() else {
+                    let Some(worker) = registry.drain_one_idle_in_pool(pool) else {
                         return Ok(());
                     };
                     if let Err(e) = fleet.remove_next(&worker).await {
@@ -329,6 +340,7 @@ mod tests {
         AutoscaleConfig {
             namespace: "ns".into(),
             deployment: "rbe-worker".into(),
+            pool: WorkerPool::default_pool(),
             min_workers: 0,
             max_workers: 5,
             slots_per_worker: 16,
@@ -458,6 +470,8 @@ mod tests {
                 last_heartbeat: Instant::now(),
                 assignment_tx,
                 tenant: None,
+                pool: WorkerPool::default_pool(),
+                memory_bytes: None,
             });
         }
         registry
@@ -476,11 +490,17 @@ mod tests {
         let registry = registry_of(&["w1"]);
         let mut pending = None;
 
-        assert!(
-            apply(REMOVE_IDLE, 3, &fleet, &registry, (0, 0), &mut pending)
-                .await
-                .is_err()
-        );
+        assert!(apply(
+            REMOVE_IDLE,
+            3,
+            &fleet,
+            &registry,
+            &WorkerPool::default_pool(),
+            (0, 0),
+            &mut pending,
+        )
+        .await
+        .is_err());
 
         assert_eq!(registry.load().workers, 1, "w1 accepts work again");
         assert!(pending.is_none());
@@ -496,20 +516,34 @@ mod tests {
         let registry = registry_of(&["w1", "w2"]);
         let mut pending = None;
 
-        assert!(
-            apply(REMOVE_IDLE, 3, &fleet, &registry, (0, 0), &mut pending)
-                .await
-                .is_err()
-        );
+        assert!(apply(
+            REMOVE_IDLE,
+            3,
+            &fleet,
+            &registry,
+            &WorkerPool::default_pool(),
+            (0, 0),
+            &mut pending,
+        )
+        .await
+        .is_err());
         assert_eq!(pending, Some(("w1".to_string(), 2)));
         assert_eq!(registry.load().workers, 1, "w1 stays drained");
 
         fleet
             .fail_scaling
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        apply(REMOVE_IDLE, 3, &fleet, &registry, (0, 0), &mut pending)
-            .await
-            .unwrap();
+        apply(
+            REMOVE_IDLE,
+            3,
+            &fleet,
+            &registry,
+            &WorkerPool::default_pool(),
+            (0, 0),
+            &mut pending,
+        )
+        .await
+        .unwrap();
         assert_eq!(*fleet.marked.lock(), vec!["w1".to_string()], "w2 untouched");
         assert_eq!(*fleet.scaled.lock(), vec![2]);
         assert_eq!(registry.load().workers, 1, "w2 still serves");
@@ -522,9 +556,17 @@ mod tests {
         let registry = registry_of(&["w1", "w2"]);
         let mut pending = Some(("w1".to_string(), 2));
 
-        apply(REMOVE_IDLE, 2, &fleet, &registry, (0, 0), &mut pending)
-            .await
-            .unwrap();
+        apply(
+            REMOVE_IDLE,
+            2,
+            &fleet,
+            &registry,
+            &WorkerPool::default_pool(),
+            (0, 0),
+            &mut pending,
+        )
+        .await
+        .unwrap();
 
         assert!(fleet.scaled.lock().is_empty());
         assert!(fleet.marked.lock().is_empty());
@@ -541,5 +583,49 @@ mod tests {
             decider.step(&config, 0, 2, 1, start + Duration::from_secs(180)),
             Step::RemoveOne { unregistered: true }
         );
+    }
+
+    #[tokio::test]
+    async fn default_pool_autoscaler_never_counts_or_drains_public_pool_workers() {
+        let fleet = FakeFleet::default();
+        let registry = WorkerRegistry::new();
+        let (assignment_tx, assignments) = tokio::sync::mpsc::channel(1);
+        std::mem::forget(assignments);
+        registry.register(rbe_fleet::WorkerInfo {
+            worker_id: "rbe-worker-public-1".to_string(),
+            worker_type: "default".to_string(),
+            labels: vec!["pool=public".to_string()],
+            state: rbe_fleet::WorkerState::Idle,
+            capacity: 4,
+            running: vec![],
+            last_heartbeat: Instant::now(),
+            assignment_tx,
+            tenant: None,
+            pool: WorkerPool::public(),
+            memory_bytes: None,
+        });
+
+        let pool = WorkerPool::default_pool();
+        assert_eq!(registry.platform_workers_in_pool(&pool), 0);
+        assert_eq!(registry.load_for_pool(&pool).workers, 0);
+
+        let mut pending = None;
+        apply(
+            REMOVE_IDLE,
+            1,
+            &fleet,
+            &registry,
+            &pool,
+            (0, 0),
+            &mut pending,
+        )
+        .await
+        .unwrap();
+        assert!(
+            fleet.marked.lock().is_empty(),
+            "default autoscaler must never mark or drain a public-pool worker"
+        );
+        assert!(fleet.scaled.lock().is_empty());
+        assert_eq!(registry.platform_workers_in_pool(&WorkerPool::public()), 1);
     }
 }

@@ -3,6 +3,7 @@ import { type User, UserManager } from "oidc-client-ts";
 type EnvConfig = {
   OIDC_ISSUER?: string;
   OIDC_CLIENT_ID?: string;
+  PUBLIC_BES?: boolean;
 };
 
 /** What the user menu shows, from the ID token's standard claims. */
@@ -13,6 +14,7 @@ export type Profile = {
 };
 
 const envConfig = (): EnvConfig => {
+  if (typeof document === "undefined") return {};
   const tag = document.getElementById("env-config");
   if (!tag?.textContent) return {};
   try {
@@ -44,8 +46,17 @@ const manager = config.OIDC_ISSUER
 /** Whether the UI signs in at all. */
 export const signsIn = manager !== null;
 
+/** Whether the server exposes read-only public BES routes without sign-in. */
+export const publicBes = config.PUBLIC_BES === true;
+
 let user: User | null = null;
 let renewing: Promise<User | null> | null = null;
+
+/** Whether the current tab has a valid OIDC session. */
+export const isSignedIn = (): boolean => user !== null && !user.expired;
+
+/** Whether the UI is running in anonymous read-only public BES mode. */
+export const isAnonymousPublic = (): boolean => publicBes && !isSignedIn();
 
 export const login = (): Promise<void> =>
   manager
@@ -86,6 +97,7 @@ export const initAuth = async (): Promise<void> => {
   user = await manager.getUser();
   if (user && !user.expired) return;
   if (user?.refresh_token && (await renew())) return;
+  if (publicBes) return;
   await login();
   return new Promise<void>(() => {});
 };
@@ -111,12 +123,15 @@ export const freshToken = async (): Promise<string | undefined> => {
   return user && !user.expired ? user.access_token : undefined;
 };
 
-/** The Authorization header for the API; sends the user to sign in again when the session cannot be renewed. */
+/** The Authorization header for the API; sends the user to sign in again when the session cannot be renewed unless public BES mode is active. */
 export const authHeader = async (): Promise<Record<string, string>> => {
   if (!manager) return {};
+  if (publicBes && !user) return {};
   const token = await freshToken();
   if (!token) {
-    await login();
+    if (!publicBes) {
+      await login();
+    }
     return {};
   }
   return { Authorization: `Bearer ${token}` };

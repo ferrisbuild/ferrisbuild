@@ -13,8 +13,6 @@
 //! (`additionalProperties: false`): unknown arguments are rejected rather
 //! than silently ignored.
 
-mod prometheus;
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -35,8 +33,8 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 
-use prometheus::{parse_duration, PrometheusClient};
 use rbe_bes::config::is_invocation_id;
+use rbe_bes::models::{BuildListItem, BuildStatus};
 use rbe_bes::profile::{
     BuildProfile, CriticalStep, Executor, ExecutorTotal, ProfileAction, ProfileLookup, ProfilePhase,
 };
@@ -49,6 +47,14 @@ use rbe_core::types::DigestInfo;
 use rbe_fleet::WorkerRegistry;
 use rbe_metrics::Metrics;
 use rbe_proxy::PullThroughCache;
+use rbe_report::prometheus::{
+    node_groups_at, parse_duration, savings_at, NodeGroupsError, PrometheusClient,
+};
+use rbe_report::{
+    apply_node_hourly_rates, apply_node_ondemand_hourly_rates, parse_node_hourly_rates,
+    NodeGroupInput, Report, ReportRequest, WindowInput, WorkRecord, WorkUnit,
+    ENV_NODE_HOURLY_RATES, ENV_NODE_ONDEMAND_HOURLY_RATES,
+};
 use rbe_storage::cas::SharedCasBackend;
 
 /// Default page size for the list tools. The bound exists for the caller's
@@ -114,6 +120,56 @@ fn not_found(message: String) -> McpError {
     McpError::invalid_params(message, None)
 }
 
+fn report_record(build: BuildListItem) -> WorkRecord {
+    let status = match build.status {
+        BuildStatus::InProgress => "in_progress",
+        BuildStatus::Success => "success",
+        BuildStatus::Failure => "failure",
+        BuildStatus::Interrupted => "interrupted",
+    };
+    let warm_image = build
+        .metadata
+        .get(rbe_core::warm_protocol::WARM_IMAGE_METADATA)
+        .map(|image| {
+            if image.trim().is_empty() {
+                "cold".to_string()
+            } else {
+                "warm".to_string()
+            }
+        });
+    let job_name = build
+        .metadata
+        .get(rbe_bes::warm::JOB_NAME_KEY)
+        .map(|job| job.trim())
+        .filter(|job| !job.is_empty())
+        .map(str::to_string);
+    WorkRecord {
+        id: build.invocation_id,
+        started_at: build.start_time.unwrap_or_default(),
+        duration_ms: build.duration_ms,
+        status: status.to_string(),
+        tenant: (!build.tenant.is_empty()).then_some(build.tenant),
+        command: (!build.command.is_empty()).then_some(build.command),
+        job_name,
+        warm_image,
+    }
+}
+
+fn report_work_scope(caller: &Membership) -> String {
+    match caller {
+        Membership::Unscoped => "all_visible_tenants".to_string(),
+        Membership::Operator => "platform_all_tenants".to_string(),
+        Membership::Of(tenants) => format!(
+            "tenants:{}",
+            tenants
+                .iter()
+                .map(|tenant| tenant.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    }
+}
+
 /// The MCP server: one tool per read-only view of the build data.
 #[derive(Clone)]
 pub struct BesMcp {
@@ -124,6 +180,11 @@ pub struct BesMcp {
     metrics: Arc<Metrics>,
     /// The cluster's Prometheus, for `rbe_prometheus`; `None` disables it.
     prometheus: Option<PrometheusClient>,
+    /// Configured hourly rates per node group (`FERRIS_NODE_HOURLY_RATES`).
+    node_hourly_rates: BTreeMap<String, f64>,
+    /// Configured reference on-demand hourly rates per node group
+    /// (`FERRIS_NODE_ONDEMAND_HOURLY_RATES`).
+    node_ondemand_hourly_rates: BTreeMap<String, f64>,
     tool_router: ToolRouter<BesMcp>,
 }
 
@@ -143,6 +204,8 @@ impl BesMcp {
             proxy,
             metrics,
             prometheus: None,
+            node_hourly_rates: BTreeMap::new(),
+            node_ondemand_hourly_rates: BTreeMap::new(),
             tool_router: Self::tool_router(),
         }
     }
@@ -176,6 +239,19 @@ impl BesMcp {
         self
     }
 
+    /// Applies `rates` to node groups in reports without an explicit rate or cost.
+    pub fn with_node_hourly_rates(mut self, rates: BTreeMap<String, f64>) -> Self {
+        self.node_hourly_rates = rates;
+        self
+    }
+
+    /// Applies reference on-demand `rates` to node groups in reports without an
+    /// explicit `ondemand_hourly_rate`.
+    pub fn with_node_ondemand_hourly_rates(mut self, rates: BTreeMap<String, f64>) -> Self {
+        self.node_ondemand_hourly_rates = rates;
+        self
+    }
+
     #[tool(
         description = "Global build statistics since `since`, the oldest build the retention kept: total/in-progress/successful/failed builds, and the actions of them. `probe_builds` failed by design (`FERRIS_PROBE` build metadata, as the digest pass of a deploy does) and are not in the failures. `executed_actions` ran on a worker or on the host and `cached_actions` came from a cache; `total_actions` also counts the internal ones (symlinks, file writes), so it is not work done. Read this first to know what to look for before listing builds or targets."
     )]
@@ -186,6 +262,97 @@ impl BesMcp {
             .await
             .map_err(internal)?;
         json_text(&stats)
+    }
+
+    #[tool(
+        description = "Compute a before/after invoice report over retained Bazel invocations: cost per successful minute, node-hours per invocation-hour, cold starts extrapolated to 30 days, and nearest-rank p50/p90 durations. `start` and `end` are RFC 3339, with start inclusive and end exclusive. `node_groups` supplies the observed node_seconds and cold_starts per group; when empty and the caller has platform visibility, the server reads them from Prometheus (tenant-scoped callers omit fleet node groups). hourly_rate overrides prices and cost_dollars reconciles an invoice directly. Without either, configured server rates (FERRIS_NODE_HOURLY_RATES) or instance_type and optional zone select prices; Prometheus-discovered groups without a resolvable price stay unpriced instead of failing. `baseline` is an optional neutral Bazel-invocation window; forge-job baselines are rejected rather than mixing units."
+    )]
+    async fn rbe_report(
+        &self,
+        McpCaller(caller): McpCaller,
+        Parameters(params): Parameters<ReportParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let request = ReportRequest::from(params);
+        let ReportRequest {
+            start,
+            end,
+            node_groups,
+            baseline,
+        } = request;
+        let builds = self.storage.list_builds().await.map_err(internal)?;
+        let records = builds
+            .into_iter()
+            .filter(|build| caller.sees(&build.tenant))
+            .map(report_record)
+            .collect();
+        let mut node_groups = node_groups;
+        let mut node_scope = "caller_provided_node_groups_not_tenant_allocated".to_string();
+        let mut allow_unpriced_node_groups = false;
+        if node_groups.is_empty() {
+            if let Some(client) = &self.prometheus {
+                if caller.sees_platform() {
+                    match node_groups_at(client, &start, &end).await {
+                        Ok(groups) => {
+                            node_groups = groups;
+                            node_scope = "prometheus_node_groups_not_tenant_allocated".to_string();
+                            allow_unpriced_node_groups = true;
+                        }
+                        Err(NodeGroupsError::InvalidWindow(error)) => {
+                            return Err(McpError::invalid_params(error, None));
+                        }
+                        Err(NodeGroupsError::Upstream(error)) => {
+                            return Err(McpError::internal_error(error, None));
+                        }
+                    }
+                } else {
+                    node_scope = "fleet_prometheus_requires_operator".to_string();
+                }
+            }
+        }
+        let mut platform_savings = None;
+        if caller.sees_platform() {
+            apply_node_hourly_rates(&mut node_groups, &self.node_hourly_rates);
+            apply_node_ondemand_hourly_rates(&mut node_groups, &self.node_ondemand_hourly_rates);
+            if let Some(client) = &self.prometheus {
+                match savings_at(client, &start, &end).await {
+                    Ok(savings) => platform_savings = Some(savings),
+                    Err(NodeGroupsError::InvalidWindow(error)) => {
+                        return Err(McpError::invalid_params(error, None));
+                    }
+                    Err(NodeGroupsError::Upstream(error)) => {
+                        tracing::warn!("Failed to query Prometheus for report savings: {error}");
+                    }
+                }
+            }
+        }
+        let actual = WindowInput {
+            unit: WorkUnit::BazelInvocation,
+            source: "bes".to_string(),
+            start,
+            end,
+            records,
+            node_groups,
+            work_scope: report_work_scope(&caller),
+            node_scope,
+            coverage_start: None,
+            coverage_end: None,
+            strict_timestamps: false,
+            allow_unpriced_node_groups,
+            platform_savings,
+            include_savings: true,
+        };
+        let needs_gauges = actual
+            .node_groups
+            .iter()
+            .any(|group| group.cost_dollars.is_none() && group.hourly_rate.is_none());
+        let metrics = if needs_gauges {
+            self.metrics.gather()
+        } else {
+            String::new()
+        };
+        let report = Report::new(actual, baseline, &metrics)
+            .map_err(|error| McpError::invalid_params(error, None))?;
+        json_text(&report)
     }
 
     #[tool(
@@ -564,16 +731,7 @@ impl BesMcp {
         require_platform(&caller)?;
         let gathered = self.metrics.gather();
         match filter.as_deref().map(str::trim).filter(|f| !f.is_empty()) {
-            Some(filter) => {
-                let mut out = String::new();
-                for line in gathered.lines() {
-                    if line.contains('#') || line.contains(filter) {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
-                }
-                text(out)
-            }
+            Some(filter) => text(filter_prometheus_metrics(&gathered, filter)),
             None => text(gathered),
         }
     }
@@ -591,7 +749,7 @@ impl BesMcp {
             return Err(McpError::internal_error(
                 format!(
                     "{} is not set on this server",
-                    prometheus::ENV_PROMETHEUS_URL
+                    rbe_report::prometheus::ENV_PROMETHEUS_URL
                 ),
                 None,
             ));
@@ -633,6 +791,85 @@ impl ServerHandler for BesMcp {
                 .to_string(),
         );
         info
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct NodeGroupSchema {
+    nodegroup: String,
+    node_seconds: f64,
+    cold_starts: u64,
+    hourly_rate: Option<f64>,
+    cost_dollars: Option<f64>,
+    ondemand_hourly_rate: Option<f64>,
+    instance_type: Option<String>,
+    zone: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum WorkUnitSchema {
+    BazelInvocation,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WorkRecordSchema {
+    id: String,
+    started_at: String,
+    duration_ms: u64,
+    status: String,
+    tenant: Option<String>,
+    command: Option<String>,
+    job_name: Option<String>,
+    warm_image: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct WindowSchema {
+    unit: WorkUnitSchema,
+    #[serde(default)]
+    source: String,
+    start: String,
+    end: String,
+    #[serde(default)]
+    records: Vec<WorkRecordSchema>,
+    #[serde(default)]
+    node_groups: Vec<NodeGroupSchema>,
+    #[serde(default)]
+    work_scope: String,
+    #[serde(default)]
+    node_scope: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReportParams {
+    /// RFC 3339 inclusive start of the actual BES window.
+    start: String,
+    /// RFC 3339 exclusive end of the actual BES window.
+    end: String,
+    #[serde(default)]
+    #[schemars(with = "Vec<NodeGroupSchema>")]
+    node_groups: Vec<NodeGroupInput>,
+    #[serde(default)]
+    #[schemars(with = "Option<WindowSchema>")]
+    baseline: Option<WindowInput>,
+}
+
+impl From<ReportParams> for ReportRequest {
+    fn from(params: ReportParams) -> Self {
+        Self {
+            start: params.start,
+            end: params.end,
+            node_groups: params.node_groups,
+            baseline: params.baseline,
+        }
     }
 }
 
@@ -891,6 +1128,15 @@ fn server_config(extra_hosts: Option<Vec<String>>) -> StreamableHttpServerConfig
     config
 }
 
+fn node_rates_from_env(var: &str) -> BTreeMap<String, f64> {
+    let raw = rbe_core::env::var(var).unwrap_or_default();
+    let (rates, invalid) = parse_node_hourly_rates(&raw);
+    if !invalid.is_empty() {
+        tracing::warn!("{var}: ignoring {invalid:?}; entries are nodegroup=rate");
+    }
+    rates
+}
+
 /// The stateless streamable-HTTP router mounted at `/mcp`.
 pub fn router(
     storage: BesStorage,
@@ -900,7 +1146,9 @@ pub fn router(
     metrics: Arc<Metrics>,
 ) -> axum::Router {
     let mcp = BesMcp::new(storage, cas, workers, proxy, metrics)
-        .with_prometheus(PrometheusClient::from_env());
+        .with_prometheus(PrometheusClient::from_env())
+        .with_node_hourly_rates(node_rates_from_env(ENV_NODE_HOURLY_RATES))
+        .with_node_ondemand_hourly_rates(node_rates_from_env(ENV_NODE_ONDEMAND_HOURLY_RATES));
     let config = server_config(allowed_hosts_from_env());
     tracing::info!("MCP allowed hosts: {:?}", config.allowed_hosts);
     mcp_router(mcp, config)
@@ -946,6 +1194,56 @@ fn require_platform(caller: &Membership) -> Result<(), McpError> {
             None,
         ))
     }
+}
+
+/// Filter Prometheus text exposition by substring, keeping `# HELP`/`# TYPE`
+/// headers only for metric families whose headers or samples match `filter`.
+fn filter_prometheus_metrics(gathered: &str, filter: &str) -> String {
+    let mut out = String::new();
+    let mut headers: Vec<&str> = Vec::new();
+    let mut samples: Vec<&str> = Vec::new();
+    let mut header_matches = false;
+    let mut in_samples = false;
+
+    let flush = |out: &mut String,
+                 headers: &mut Vec<&str>,
+                 samples: &mut Vec<&str>,
+                 header_matches: &mut bool| {
+        if *header_matches || !samples.is_empty() {
+            for line in headers.drain(..) {
+                out.push_str(line);
+                out.push('\n');
+            }
+            for line in samples.drain(..) {
+                out.push_str(line);
+                out.push('\n');
+            }
+        } else {
+            headers.clear();
+            samples.clear();
+        }
+        *header_matches = false;
+    };
+
+    for line in gathered.lines() {
+        if line.starts_with('#') {
+            if in_samples || (line.starts_with("# HELP ") && !headers.is_empty()) {
+                flush(&mut out, &mut headers, &mut samples, &mut header_matches);
+                in_samples = false;
+            }
+            if line.contains(filter) {
+                header_matches = true;
+            }
+            headers.push(line);
+        } else {
+            in_samples = true;
+            if line.contains(filter) {
+                samples.push(line);
+            }
+        }
+    }
+    flush(&mut out, &mut headers, &mut samples, &mut header_matches);
+    out
 }
 
 #[cfg(test)]
@@ -1066,6 +1364,258 @@ mod tests {
         .unwrap();
         let mcp = BesMcp::new(storage, None, None, None, Arc::new(Metrics::new()));
         (temp, mcp)
+    }
+
+    #[tokio::test]
+    async fn report_tool_reads_only_the_callers_retained_invocations() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(rbe_bes::config::BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for (id, tenant, duration_ms) in [
+            ("11111111-1111-1111-1111-111111111111", "acme", 60_000),
+            ("22222222-2222-2222-2222-222222222222", "globex", 120_000),
+        ] {
+            let summary = rbe_bes::models::BuildSummary {
+                invocation_id: id.to_string(),
+                start_time: Some("2026-11-01T01:00:00Z".to_string()),
+                duration_ms,
+                status: BuildStatus::Success,
+                tenant: tenant.to_string(),
+                ..Default::default()
+            };
+            let path = storage.config().summary_path(id);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+            storage.import_invocation(id).await.unwrap();
+        }
+        let mcp = BesMcp::new(storage, None, None, None, Arc::new(Metrics::new()));
+
+        let result = mcp
+            .rbe_report(
+                McpCaller(Membership::Of(vec![rbe_core::tenant::Tenant::parse(
+                    "acme",
+                )
+                .unwrap()])),
+                Parameters(ReportParams {
+                    start: "2026-11-01T00:00:00Z".to_string(),
+                    end: "2026-11-02T00:00:00Z".to_string(),
+                    node_groups: vec![NodeGroupInput {
+                        nodegroup: "workers".to_string(),
+                        node_seconds: 3600.0,
+                        cold_starts: 1,
+                        hourly_rate: Some(0.5),
+                        cost_dollars: None,
+                        ondemand_hourly_rate: None,
+                        instance_type: None,
+                        zone: None,
+                    }],
+                    baseline: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let text = result.content[0].as_text().unwrap().text.clone();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["unit"], "bazel_invocation");
+        assert_eq!(report["actual"]["work_count"], 1);
+        assert_eq!(report["actual"]["cost_per_success_minute"], 0.5);
+        assert_eq!(report["actual"]["p50_duration_seconds"], 60.0);
+        assert_eq!(report["actual"]["cold_starts_per_month"], 30.0);
+    }
+
+    #[tokio::test]
+    async fn report_tool_omits_prometheus_fleet_data_for_tenant_scoped_callers() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(rbe_bes::BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let id = "11111111-1111-1111-1111-111111111111";
+        let summary = rbe_bes::models::BuildSummary {
+            invocation_id: id.to_string(),
+            start_time: Some("2026-11-01T01:00:00Z".to_string()),
+            duration_ms: 60_000,
+            status: BuildStatus::Success,
+            tenant: "acme".to_string(),
+            ..Default::default()
+        };
+        let path = storage.config().summary_path(id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+        storage.import_invocation(id).await.unwrap();
+
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_for_handler = hits.clone();
+        let app = axum::Router::new().route(
+            "/api/v1/query",
+            axum::routing::get(move || {
+                let hits = hits_for_handler.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mcp = BesMcp::new(storage, None, None, None, Arc::new(Metrics::new()))
+            .with_prometheus(Some(PrometheusClient::new(&format!("http://{address}"))));
+
+        let result = mcp
+            .rbe_report(
+                McpCaller(Membership::Of(vec![rbe_core::tenant::Tenant::parse(
+                    "acme",
+                )
+                .unwrap()])),
+                Parameters(ReportParams {
+                    start: "2026-11-01T00:00:00Z".to_string(),
+                    end: "2026-11-02T00:00:00Z".to_string(),
+                    node_groups: Vec::new(),
+                    baseline: None,
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let text = result.content[0].as_text().unwrap().text.clone();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["actual"]["work_count"], 1);
+        assert_eq!(
+            report["actual"]["node_scope"],
+            "fleet_prometheus_requires_operator"
+        );
+        assert_eq!(report["actual"]["node_groups"], serde_json::json!([]));
+        assert!(report["actual"]["cost_dollars"].is_null());
+        assert!(report["actual"]["savings"]["warm_builds"].is_object());
+        assert!(report["actual"]["savings"]["action_cache"].is_null());
+        assert!(report["actual"]["savings"]["externals"].is_null());
+        assert!(report["actual"]["savings"]["spot_vs_ondemand"].is_null());
+    }
+
+    #[tokio::test]
+    async fn report_tool_maps_prometheus_failures_to_internal_error_and_keeps_unpriced_groups() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(rbe_bes::BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let failing_app = axum::Router::new().route(
+            "/api/v1/query",
+            axum::routing::get(|| async {
+                axum::Json(serde_json::json!({
+                    "status": "error",
+                    "errorType": "execution",
+                    "error": "backend down"
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let fail_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, failing_app).await.unwrap() });
+        let failing_mcp = BesMcp::new(storage.clone(), None, None, None, Arc::new(Metrics::new()))
+            .with_prometheus(Some(PrometheusClient::new(&format!("http://{fail_addr}"))));
+
+        let bad_window = failing_mcp
+            .rbe_report(
+                McpCaller(Membership::Operator),
+                Parameters(ReportParams {
+                    start: "2026-11-02T00:00:00Z".to_string(),
+                    end: "2026-11-01T00:00:00Z".to_string(),
+                    node_groups: Vec::new(),
+                    baseline: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_window.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+
+        let upstream = failing_mcp
+            .rbe_report(
+                McpCaller(Membership::Operator),
+                Parameters(ReportParams {
+                    start: "2026-11-01T00:00:00Z".to_string(),
+                    end: "2026-11-02T00:00:00Z".to_string(),
+                    node_groups: Vec::new(),
+                    baseline: None,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(upstream.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+
+        let ok_app = axum::Router::new().route(
+            "/api/v1/query",
+            axum::routing::get(
+                |axum::extract::Query(params): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    let query = params["query"].as_str();
+                    let result = if query.contains("node_seconds_total") {
+                        serde_json::json!([{"metric":{"nodegroup":"ci-runners"},"value":[0,"3600"]}])
+                    } else if query.contains("cold_starts_total") {
+                        serde_json::json!([{"metric":{"nodegroup":"ci-runners"},"value":[0,"2"]}])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    axum::Json(serde_json::json!({
+                        "status": "success",
+                        "data": {"resultType": "vector", "result": result}
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, ok_app).await.unwrap() });
+        let unpriced_mcp = BesMcp::new(storage, None, None, None, Arc::new(Metrics::new()))
+            .with_prometheus(Some(PrometheusClient::new(&format!("http://{ok_addr}"))));
+        let result = unpriced_mcp
+            .rbe_report(
+                McpCaller(Membership::Operator),
+                Parameters(ReportParams {
+                    start: "2026-11-01T00:00:00Z".to_string(),
+                    end: "2026-11-02T00:00:00Z".to_string(),
+                    node_groups: Vec::new(),
+                    baseline: None,
+                }),
+            )
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap().text.clone();
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["actual"]["node_hours"], 1.0);
+        assert_eq!(report["actual"]["cold_starts_per_month"], 60.0);
+        assert!(report["actual"]["cost_dollars"].is_null());
+        assert_eq!(
+            report["actual"]["node_groups"][0]["rate_source"],
+            "unpriced"
+        );
+    }
+
+    #[test]
+    fn report_schema_defaults_collections_and_only_offers_bazel_baselines() {
+        let schema = serde_json::to_value(schemars::schema_for!(ReportParams)).unwrap();
+        let text = schema.to_string();
+        assert!(!text.contains("forge_job"));
+        let window = &schema["$defs"]["WindowSchema"];
+        let required = window["required"].as_array().unwrap();
+        assert!(!required.iter().any(|field| field == "records"));
+        assert!(!required.iter().any(|field| field == "node_groups"));
+        assert_eq!(window["properties"]["source"]["type"], "string");
     }
 
     #[tokio::test]
@@ -1510,6 +2060,25 @@ mod tests {
         let text = result.content[0].as_text().unwrap().text.clone();
         assert!(!text.contains("rbe_action_cache"));
         assert!(text.contains("rbe_cas_size_bytes") || text.contains("# HELP"));
+    }
+
+    #[test]
+    fn metrics_filter_keeps_headers_only_for_matching_families() {
+        let gathered = "\
+# HELP rbe_action_cache_saved_execution_seconds_total Saved execution seconds
+# TYPE rbe_action_cache_saved_execution_seconds_total counter
+rbe_action_cache_saved_execution_seconds_total 0
+# HELP rbe_proxy_requests_total Proxy requests
+# TYPE rbe_proxy_requests_total counter
+rbe_proxy_requests_total{outcome=\"miss\"} 2
+rbe_proxy_requests_total{outcome=\"hit\"} 5
+";
+        let by_label = filter_prometheus_metrics(gathered, "outcome=\"hit\"");
+        assert!(!by_label.contains("rbe_action_cache"));
+        assert!(by_label.contains("# HELP rbe_proxy_requests_total"));
+        assert!(by_label.contains("# TYPE rbe_proxy_requests_total"));
+        assert!(by_label.contains("outcome=\"hit\""));
+        assert!(!by_label.contains("outcome=\"miss\""));
     }
 
     #[tokio::test]

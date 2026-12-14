@@ -399,6 +399,9 @@ pub(crate) struct BazelrcSettings {
     /// token; none when the runner already configures one
     /// (`FERRIS_JOB_CREDENTIALS=off`) or there is no token to give.
     pub(crate) credentials: Option<(Vec<String>, PathBuf)>,
+    /// The warm generation `job-warm` mounted, reported even when the
+    /// repository sends the job metadata itself.
+    pub(crate) warm_image: Option<String>,
 }
 
 impl BazelrcSettings {
@@ -435,6 +438,7 @@ impl BazelrcSettings {
         Ok(Self {
             metadata: var("FERRIS_JOB_METADATA").as_deref() != Some("off"),
             credentials,
+            warm_image: None,
         })
     }
 }
@@ -446,6 +450,22 @@ pub(crate) fn endpoint_host(endpoint: &str) -> Option<String> {
         .map_or(endpoint, |(_, rest)| rest);
     let host = rest.split(['/', ':']).next()?;
     (!host.is_empty()).then(|| host.to_string())
+}
+
+/// The generation `job-warm` recorded after mounting it, empty without a resume.
+fn warm_image(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|image| image.trim().to_string())
+}
+
+fn declare_cold_if_missing(scratch: &Path, bazelrc: &Path) {
+    if warm_image(&scratch.join("generation")).is_some() {
+        return;
+    }
+    if let Err(error) = append_warm_image(bazelrc, "") {
+        eprintln!("ferris: could not record cold-start metadata: {error:#}");
+    }
 }
 
 /// `option` as one word of a bazelrc line, which Bazel splits like a shell
@@ -510,6 +530,25 @@ fn append_lines(bazelrc: &Path, lines: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Records the mounted generation once, whether `job-warm` or `prepare` does it.
+pub(crate) fn append_warm_image(bazelrc: &Path, image: &str) -> Result<()> {
+    let line = format!(
+        "common {}",
+        bazelrc_word(&format!(
+            "--build_metadata={}={image}",
+            rbe_core::warm_protocol::WARM_IMAGE_METADATA
+        ))
+    );
+    let present = std::fs::read_to_string(bazelrc)
+        .unwrap_or_default()
+        .lines()
+        .any(|existing| existing == line);
+    if present {
+        return Ok(());
+    }
+    append_lines(bazelrc, &[line])
+}
+
 /// `value` as one word for a POSIX shell.
 fn shell_word(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -534,6 +573,11 @@ fn prepare_in(
         eprintln!("ferris: {reason}: the watcher does not see the change, every Bazel command of this job stats every file");
     }
     append_lines(bazelrc, &bazelrc_lines(job, settings, reason.is_some()))?;
+    if let Some(image) = &settings.warm_image {
+        if let Err(error) = append_warm_image(bazelrc, image) {
+            eprintln!("ferris: could not record warm-image metadata: {error:#}");
+        }
+    }
     eprintln!(
         "ferris: {} at {} in {}",
         job.name,
@@ -569,8 +613,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 bail!("ferris-runner prepare checks out as the job's user, not root");
             }
             let home = var("HOME").context("HOME is not set")?;
+            let scratch = var("FERRIS_SCRATCH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new("/scratch").to_path_buf());
             let workspace = workspace(
-                std::fs::read_to_string("/scratch/workspace").ok(),
+                std::fs::read_to_string(scratch.join("workspace")).ok(),
                 var("FERRIS_WORKSPACE"),
                 &home,
                 &job.repo_url,
@@ -578,7 +625,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             let bazelrc = var("FERRIS_JOB_BAZELRC")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| Path::new(&home).join(".bazelrc"));
-            let settings = BazelrcSettings::from_lookup(var, std::env::current_exe)?;
+            declare_cold_if_missing(&scratch, &bazelrc);
+            let settings = BazelrcSettings {
+                warm_image: warm_image(&scratch.join("generation")),
+                ..BazelrcSettings::from_lookup(var, std::env::current_exe)?
+            };
             print!("{}", prepare_in(&job, &workspace, &bazelrc, &settings)?);
             Ok(())
         }
@@ -658,6 +709,7 @@ path = "outside/any/override"
                 vec!["rbe.example.com".into()],
                 "/usr/local/bin/ferris-runner".into(),
             )),
+            warm_image: None,
         };
         assert_eq!(
             bazelrc_lines(&job, &all, true),
@@ -672,6 +724,40 @@ path = "outside/any/override"
         );
         assert!(bazelrc_lines(&job, &BazelrcSettings::default(), false).is_empty());
         assert_eq!(shell_word("/w/it's"), r#"'/w/it'\''s'"#);
+    }
+
+    #[test]
+    fn a_mounted_warm_image_is_metadata_even_when_the_job_metadata_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let generation = dir.path().join("generation");
+        std::fs::write(&generation, "profile-7\n").unwrap();
+        assert_eq!(warm_image(&generation).as_deref(), Some("profile-7"));
+        let cold = dir.path().join("cold-generation");
+        std::fs::write(&cold, "\n").unwrap();
+        assert_eq!(warm_image(&cold).as_deref(), Some(""));
+        assert_eq!(warm_image(&dir.path().join("missing")), None);
+        let bazelrc = dir.path().join("bazelrc");
+        append_warm_image(&bazelrc, "profile-7").unwrap();
+        append_warm_image(&bazelrc, "profile-7").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&bazelrc).unwrap(),
+            "common '--build_metadata=FERRIS_WARM_IMAGE=profile-7'\n"
+        );
+
+        let missing = dir.path().join("missing-scratch");
+        std::fs::create_dir(&missing).unwrap();
+        let cold_bazelrc = dir.path().join("cold-bazelrc");
+        declare_cold_if_missing(&missing, &cold_bazelrc);
+        declare_cold_if_missing(&missing, &cold_bazelrc);
+        assert_eq!(
+            std::fs::read_to_string(&cold_bazelrc).unwrap(),
+            "common '--build_metadata=FERRIS_WARM_IMAGE='\n"
+        );
+        declare_cold_if_missing(dir.path(), &cold_bazelrc);
+        assert_eq!(
+            std::fs::read_to_string(&cold_bazelrc).unwrap(),
+            "common '--build_metadata=FERRIS_WARM_IMAGE='\n"
+        );
     }
 
     #[test]
@@ -691,6 +777,7 @@ path = "outside/any/override"
                     vec!["rbe.example.com".into()],
                     "/usr/local/bin/ferris-runner".into()
                 )),
+                warm_image: None,
             }
         );
         assert_eq!(
@@ -753,6 +840,7 @@ path = "outside/any/override"
         let metadata = BazelrcSettings {
             metadata: true,
             credentials: None,
+            warm_image: None,
         };
         let shell = prepare_in(&job_at(&origin, &second), &workspace, &bazelrc, &metadata).unwrap();
         assert_eq!(
@@ -776,6 +864,39 @@ path = "outside/any/override"
         assert!(std::fs::read_to_string(&bazelrc)
             .unwrap()
             .ends_with("BRANCH_NAME=main'\ncommon --nowatchfs\n"));
+
+        let warm_bazelrc = dir.path().join("warm-bazelrc");
+        let warm = BazelrcSettings {
+            metadata: false,
+            credentials: None,
+            warm_image: Some("profile-7".to_string()),
+        };
+        prepare_in(
+            &job_at(&origin, &second),
+            &dir.path().join("warm"),
+            &warm_bazelrc,
+            &warm,
+        )
+        .unwrap();
+        let written = std::fs::read_to_string(&warm_bazelrc).unwrap();
+        assert!(written.contains("FERRIS_WARM_IMAGE=profile-7"));
+        assert!(!written.contains("JOB_NAME"));
+
+        let unwritable = dir.path().join("unwritable");
+        std::fs::create_dir(&unwritable).unwrap();
+        prepare_in(&job_at(&origin, &second), &workspace, &unwritable, &warm).unwrap();
+        let required = BazelrcSettings {
+            metadata: true,
+            credentials: None,
+            warm_image: None,
+        };
+        prepare_in(
+            &job_at(&origin, &second),
+            &workspace,
+            &unwritable,
+            &required,
+        )
+        .unwrap_err();
     }
 
     #[test]

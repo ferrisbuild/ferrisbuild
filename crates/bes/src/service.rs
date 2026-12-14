@@ -44,6 +44,9 @@ const MAX_SEGMENT_BYTES: usize = 4 << 20;
 
 type AckSender = mpsc::UnboundedSender<Result<PublishBuildToolEventStreamResponse, Status>>;
 
+/// Live kill switch predicate rejecting disabled tenants.
+type TenantDisabledFn = Arc<dyn Fn(&Tenant) -> bool + Send + Sync>;
+
 /// BES gRPC service.
 #[derive(Clone)]
 pub struct BesService {
@@ -51,6 +54,7 @@ pub struct BesService {
     role: Role,
     journal: Option<Arc<Journal>>,
     flush_every: Duration,
+    tenant_disabled: Option<TenantDisabledFn>,
 }
 
 impl std::fmt::Debug for BesService {
@@ -70,7 +74,14 @@ impl BesService {
             role: Role::standalone(),
             journal: None,
             flush_every: Duration::from_secs(1),
+            tenant_disabled: None,
         }
+    }
+
+    /// Rejects BES streams for any tenant disabled by the live kill switch.
+    pub fn with_tenant_disabled(mut self, check: TenantDisabledFn) -> Self {
+        self.tenant_disabled = Some(check);
+        self
     }
 
     /// Takes streams only while `role` leads, and ends them when it closes.
@@ -118,7 +129,7 @@ impl PublishBuildEvent for BesService {
         request: Request<Streaming<PublishBuildToolEventStreamRequest>>,
     ) -> Result<Response<Self::PublishBuildToolEventStreamStream>, Status> {
         self.role.require_leader()?;
-        let tenancy = StreamTenant::new(request_membership(&request));
+        let tenancy = StreamTenant::new(request_membership(&request), self.tenant_disabled.clone());
         let stream = request.into_inner();
         info!("BES PublishBuildToolEventStream started");
 
@@ -176,13 +187,15 @@ pub(crate) fn journaled_tenant(project_id: &str) -> Tenant {
 pub(crate) struct StreamTenant {
     membership: Membership,
     tenant: Option<Tenant>,
+    tenant_disabled: Option<TenantDisabledFn>,
 }
 
 impl StreamTenant {
-    fn new(membership: Membership) -> Self {
+    fn new(membership: Membership, tenant_disabled: Option<TenantDisabledFn>) -> Self {
         Self {
             membership,
             tenant: None,
+            tenant_disabled,
         }
     }
 
@@ -204,6 +217,15 @@ impl StreamTenant {
                 tenant
             }
         };
+        if self
+            .tenant_disabled
+            .as_ref()
+            .is_some_and(|disabled| disabled(&tenant))
+        {
+            return Err(Status::permission_denied(format!(
+                "tenant {tenant} is disabled by kill switch"
+            )));
+        }
         if watch.invocation_id.as_deref() != Some(invocation_id) {
             if let Err(owner) = storage.claim_tenant(invocation_id, &tenant).await {
                 warn!(

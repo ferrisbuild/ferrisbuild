@@ -1,0 +1,22 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files(
+    [
+        "action.yml",
+        "setup.sh",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "setup_test",
+    srcs = ["setup_test.sh"],
+    data = [
+        "action.yml",
+        "setup.sh",
+    ],
+    env = {
+        "FERRIS_SETUP_ACTION_YML": "$(rootpath action.yml)",
+        "FERRIS_SETUP_SCRIPT": "$(rootpath setup.sh)",
+    },
+)

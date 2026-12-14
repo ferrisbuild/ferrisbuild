@@ -6,9 +6,11 @@ import {
   HammerIcon,
   type LucideIcon,
 } from "lucide-react";
+import { isAnonymousPublic } from "@/auth/oidc";
 import { useLiveBuilds } from "@/hooks/useLive";
 import LiveBuildCard from "@/components/LiveBuildCard";
-import StatusBadge from "@/components/StatusBadge";
+import RoiCard from "@/components/RoiCard";
+import StatusBadge, { buildStatus } from "@/components/StatusBadge";
 import { BuildOrigin, invocationTitle } from "@/components/BuildMeta";
 import {
   cacheHitRatio,
@@ -167,6 +169,7 @@ export default function Dashboard() {
   return (
     <div className="space-y-6">
       {stats && <StatCards stats={stats} running={inProgress.length} />}
+      {!isAnonymousPublic() && <RoiCard />}
 
       <section className="space-y-3">
         <div className="flex items-center gap-2">
@@ -235,7 +238,7 @@ export default function Dashboard() {
                     }
                   >
                     <TableCell className="pl-6">
-                      <StatusBadge status={build.status} />
+                      <StatusBadge status={buildStatus(build)} />
                     </TableCell>
                     <TableCell className="max-w-md">
                       <div className="truncate font-medium">

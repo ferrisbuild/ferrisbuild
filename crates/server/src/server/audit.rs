@@ -49,6 +49,9 @@ mod tests {
             name: "static:0a1b2c3d".to_string(),
             membership: rbe_core::tenant::Membership::Unscoped,
             sandboxes: false,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
         });
         assert_eq!(principal_of(&request), "static:0a1b2c3d");
     }

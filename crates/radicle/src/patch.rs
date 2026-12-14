@@ -3,13 +3,12 @@
 
 use std::path::Path;
 
+use rbe_runner::{Ended, Outcome};
 use serde_json::Value;
 use tokio::process::Command;
 
 use crate::board::fence;
 use crate::config::Job;
-use crate::run::Ended;
-use crate::sandbox::Outcome;
 
 /// A revision of a patch: its id and the commit it proposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,7 +81,7 @@ pub fn author(comment: &Value) -> Option<String> {
 }
 
 /// Whether `revision` already carries the report on its head from `node`:
-/// a restarted ferris-ci, going through the open patches again, does not
+/// a restarted broker, going through the open patches again, does not
 /// comment it twice.
 pub fn reported(patch: &Value, revision: &Revision, node: &str) -> bool {
     let header = report_header(&revision.head);
@@ -182,7 +181,7 @@ pub fn report_under(header: &str, outcomes: &[(&Job, Ended)]) -> String {
         let emoji = match ended.outcome {
             Outcome::Passed => "✅",
             Outcome::Failed { .. } => "❌",
-            Outcome::Error(_) | Outcome::Interrupted => "⚠️",
+            Outcome::Error(_) | Outcome::Interrupted | Outcome::Cancelled => "⚠️",
         };
         let mut line = format!("- {emoji} {} ({})", job.name, job.job);
         let detail = ended.detail().replace('\n', " ");
@@ -232,6 +231,18 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::os::unix::process::ExitStatusExt;
+
+    fn test_job(name: &str) -> Job {
+        Job {
+            name: name.into(),
+            job: "quality:build".into(),
+            command: vec!["true".into()],
+            ttl_secs: None,
+            pool: None,
+            resources: None,
+            retry: Default::default(),
+        }
+    }
 
     #[test]
     fn the_newest_revision_is_the_last_in_the_timeline_whatever_the_timestamps() {
@@ -335,14 +346,7 @@ mod tests {
 
     #[test]
     fn the_report_lists_every_job_and_the_failures_logs() {
-        let job = |name: &str| Job {
-            name: name.into(),
-            job: "quality:build".into(),
-            command: vec!["true".into()],
-            ttl_secs: None,
-            retry: Default::default(),
-        };
-        let (check, build, lint) = (job("check"), job("build"), job("lint"));
+        let (check, build, lint) = (test_job("check"), test_job("build"), test_job("lint"));
         let outcomes = vec![
             (&check, Outcome::Passed),
             (
@@ -384,13 +388,7 @@ mod tests {
 
     #[test]
     fn the_report_says_the_attempts_a_job_took() {
-        let check = Job {
-            name: "check".into(),
-            job: "quality:build".into(),
-            command: vec!["true".into()],
-            ttl_secs: None,
-            retry: Default::default(),
-        };
+        let check = test_job("check");
         let second = Ended {
             attempt: 2,
             ..Ended::at_once(Outcome::Passed)
@@ -410,13 +408,7 @@ mod tests {
 
     #[test]
     fn a_log_with_backticks_cannot_close_the_block_that_quotes_it() {
-        let build = Job {
-            name: "build".into(),
-            job: "quality:build".into(),
-            command: vec!["true".into()],
-            ttl_secs: None,
-            retry: Default::default(),
-        };
+        let build = test_job("build");
         let log = "error:\n```rust\nfn main() {}\n```\nafter";
         let outcomes = [(
             &build,

@@ -6,11 +6,12 @@ instead of analyzing from scratch. This guide installs it with the
 [chart](../chart/README.md) in an EKS cluster you already have. The cache and
 remote execution need no privileges; warm jobs do.
 
-It is arm64 only: the images, the runner binaries and the measurements are
-Graviton's. Each release publishes the server and worker images
-(`docker.io/xangcastle/ferris-server` and `ferris-worker`, the chart's
-defaults) and an archive with `ferris-runner` and the `criu` it was tested
-with, for your runner image; you can also build them from this repository.
+The published server and worker images (`ghcr.io/ferrisbuild/ferris-server`
+and `ferris-worker`, the chart's defaults) are multi-platform (`linux/amd64`
+and `linux/arm64`). Warm CI jobs (the release archive with `ferris-runner` and
+the `criu` it was tested with, for your runner image) and the measurements in
+this guide are `linux/arm64` (Graviton); you can also build the images and
+binaries from this repository.
 
 The server, the worker and `ferris-runner` are configured with `FERRIS_*`
 variables. For one more release each one is also read under its former
@@ -24,7 +25,7 @@ process warns once for each old name it reads.
 
 | For                         | Needs |
 | --------------------------- | ----- |
-| The server and the workers  | arm64 nodes, the EBS CSI driver and a storage class for the server's volumes (the `gp3` one); tested on EKS 1.37 and in kind |
+| The server and the workers  | Linux `amd64` or `arm64` nodes (warm CI jobs require `arm64`), the EBS CSI driver and a storage class for the server's volumes (the `gp3` one); tested on EKS 1.37 and in kind |
 | The cache in S3 (optional)  | A bucket, and a role for the server's service account through the cluster's OIDC provider (below); without it the cache lives on the replicas' disks |
 | Warm CI jobs                | A namespace whose Pod Security level is `privileged`, and nodes whose kernel has dm-thin (Amazon Linux 2023 has it): the producer, the prefetch and the job pods mount `/dev` and a host directory |
 | Sign-in to the UI (optional)| An OpenID Connect issuer ([oidc.md](oidc.md)) |
@@ -77,6 +78,11 @@ bazel run --config=linux-arm64 //oci:worker.arm64.image.load   # ferrisrbe/worke
 podman push ferrisrbe/server:latest <registry>/ferrisrbe/server:<tag>
 podman push ferrisrbe/worker:latest <registry>/ferrisrbe/worker:<tag>
 ```
+
+For `linux/amd64` nodes, use `//oci:server.amd64.image.load` and
+`//oci:worker.amd64.image.load` (or build the multi-platform release indexes
+`//oci:server.image.multiplatform.release` and
+`//oci:worker.image.multiplatform.release`).
 
 For warm jobs, the runner image is the image your CI jobs already run in,
 with two binaries added to its `PATH` (`/usr/local/bin`) and its jobs' user

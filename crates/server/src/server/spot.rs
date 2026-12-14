@@ -403,7 +403,11 @@ impl Exporter {
         };
         let mut counts: BTreeMap<(String, String, String), usize> = BTreeMap::new();
         let mut types: BTreeSet<String> = BTreeSet::new();
+        metrics.clear_node_group_instance_info();
         for group in &groups {
+            for instance_type in &group.instance_types {
+                metrics.set_node_group_instance_type(&group.nodegroup, instance_type);
+            }
             types.extend(group.instance_types.iter().cloned());
             let instances = self
                 .failures

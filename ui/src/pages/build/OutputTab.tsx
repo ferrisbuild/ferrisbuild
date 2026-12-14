@@ -53,15 +53,17 @@ function LogPanel({ log, live }: { log: string; live: boolean }) {
 }
 
 function ActionOutput({
+  buildId,
   label,
   file,
 }: {
+  buildId: string;
   label: string;
   file?: FileReference | null;
 }) {
   const [text, setText] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const url = blobUrl(file);
+  const url = blobUrl(buildId, file);
   if (!url) return null;
   return (
     <div>
@@ -98,7 +100,13 @@ function ActionOutput({
   );
 }
 
-function FailuresPanel({ failures }: { failures: FailedAction[] }) {
+function FailuresPanel({
+  buildId,
+  failures,
+}: {
+  buildId: string;
+  failures: FailedAction[];
+}) {
   if (failures.length === 0)
     return (
       <Card>
@@ -123,8 +131,8 @@ function FailuresPanel({ failures }: { failures: FailedAction[] }) {
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-1 px-4">
-            <ActionOutput label="stderr" file={action.stderr} />
-            <ActionOutput label="stdout" file={action.stdout} />
+            <ActionOutput buildId={buildId} label="stderr" file={action.stderr} />
+            <ActionOutput buildId={buildId} label="stdout" file={action.stdout} />
           </CardContent>
         </Card>
       ))}
@@ -167,7 +175,7 @@ export default function OutputTab({
         <LogPanel log={log} live={live} />
       </TabsContent>
       <TabsContent value="failures">
-        <FailuresPanel failures={failures} />
+        <FailuresPanel buildId={build.invocation_id} failures={failures} />
       </TabsContent>
     </Tabs>
   );

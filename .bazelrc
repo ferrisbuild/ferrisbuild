@@ -7,6 +7,9 @@ test --test_output=errors
 build:linux-arm64 --platforms=//platforms:linux_arm64
 build:linux-arm64 --extra_toolchains=@llvm_toolchains//:all
 
+build:linux-amd64 --platforms=//platforms:linux_amd64
+build:linux-amd64 --extra_toolchains=@llvm_toolchains//:all
+
 build:lint --aspects=@rules_rust//rust:defs.bzl%rust_clippy_aspect,@rules_rust//rust:defs.bzl%rustfmt_aspect
 build:lint --output_groups=clippy_checks,rustfmt_checks
 build:lint --@rules_rust//rust/settings:clippy_flags=-Dwarnings

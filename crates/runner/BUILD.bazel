@@ -1,0 +1,44 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "runner",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "rbe_runner",
+    edition = "2021",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//:tls_roots",
+        "@rbe_crates//:anyhow",
+        "@rbe_crates//:bytes",
+        "@rbe_crates//:chrono",
+        "@rbe_crates//:futures",
+        "@rbe_crates//:reqwest",
+        "@rbe_crates//:serde",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:tokio",
+        "@rbe_crates//:tracing",
+    ],
+)
+
+genquery(
+    name = "runner_deps_graph",
+    expression = "deps(//crates/runner:runner)",
+    scope = ["//crates/runner:runner"],
+)
+
+rust_test(
+    name = "runner_test",
+    crate = ":runner",
+    data = [
+        ":BUILD.bazel",
+        ":runner_deps_graph",
+    ],
+    edition = "2021",
+    env = {
+        "RUNNER_BUILD_FILE": "$(rootpath :BUILD.bazel)",
+        "RUNNER_DEPS_GRAPH": "$(rootpath :runner_deps_graph)",
+    },
+    deps = [
+        "@rbe_crates//:axum",
+    ],
+)

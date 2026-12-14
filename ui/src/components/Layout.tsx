@@ -5,13 +5,22 @@ import {
   GlobeIcon,
   HammerIcon,
   LayoutDashboardIcon,
+  LogInIcon,
   LogOutIcon,
+  NetworkIcon,
   ServerIcon,
   TargetIcon,
   ZapIcon,
 } from "lucide-react";
 import { cn } from "cn";
-import { logout, profile as signedInProfile, signsIn } from "@/auth/oidc";
+import {
+  isAnonymousPublic,
+  isSignedIn,
+  login,
+  logout,
+  profile as signedInProfile,
+  signsIn,
+} from "@/auth/oidc";
 import { useLiveStatus } from "@/hooks/useLive";
 import { ThemeToggle } from "@/components/theme";
 import {
@@ -40,12 +49,13 @@ import {
 } from "@/shadcn/ui/sidebar";
 
 const NAV = [
-  { to: "/", label: "Dashboard", icon: LayoutDashboardIcon, end: true },
-  { to: "/builds", label: "Builds", icon: HammerIcon },
-  { to: "/targets", label: "Targets", icon: TargetIcon },
-  { to: "/tests", label: "Tests", icon: FlaskConicalIcon },
-  { to: "/workers", label: "Workers", icon: ServerIcon },
-  { to: "/externals", label: "Externals", icon: GlobeIcon },
+  { to: "/", label: "Dashboard", icon: LayoutDashboardIcon, end: true, public: true },
+  { to: "/builds", label: "Builds", icon: HammerIcon, public: true },
+  { to: "/targets", label: "Targets", icon: TargetIcon, public: true },
+  { to: "/tests", label: "Tests", icon: FlaskConicalIcon, public: true },
+  { to: "/workers", label: "Workers", icon: ServerIcon, public: false },
+  { to: "/externals", label: "Externals", icon: GlobeIcon, public: false },
+  { to: "/graph", label: "Graph", icon: NetworkIcon, public: false },
 ];
 
 function pageTitle(pathname: string) {
@@ -59,6 +69,7 @@ function pageTitle(pathname: string) {
 
 function LiveIndicator() {
   const status = useLiveStatus();
+  if (isAnonymousPublic()) return null;
   const color =
     status === "live"
       ? "bg-success"
@@ -87,6 +98,25 @@ function LiveIndicator() {
 
 function UserMenu() {
   if (!signsIn) return null;
+  if (!isSignedIn()) {
+    return (
+      <SidebarMenu>
+        <SidebarMenuItem>
+          <SidebarMenuButton size="lg" onClick={() => void login()}>
+            <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-accent text-xs font-semibold">
+              <LogInIcon className="size-4" />
+            </span>
+            <span className="grid flex-1 text-left text-sm leading-tight">
+              <span className="truncate font-medium">Sign in</span>
+              <span className="truncate text-xs text-muted-foreground">
+                Public read-only view
+              </span>
+            </span>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+      </SidebarMenu>
+    );
+  }
   const profile = signedInProfile();
   const name = profile?.name ?? profile?.preferred_username ?? "Signed in";
   const initials = name
@@ -157,7 +187,8 @@ export default function Layout() {
             <SidebarGroupLabel>Platform</SidebarGroupLabel>
             <SidebarGroupContent>
               <SidebarMenu>
-                {NAV.map(({ to, label, icon: Icon, end }) => (
+                {NAV.filter((item) => !isAnonymousPublic() || item.public).map(
+                  ({ to, label, icon: Icon, end }) => (
                   <SidebarMenuItem key={to}>
                     <NavLink to={to} end={end}>
                       {({ isActive }) => (

@@ -258,6 +258,16 @@ impl GrpcCasBackend {
         )))
     }
 
+    /// A lightweight handle sharing the same gRPC channel and credentials but
+    /// addressing REAPI CAS and ByteStream calls to `instance_name`.
+    pub fn with_instance_name(&self, instance_name: impl Into<String>) -> Self {
+        Self {
+            client: self.client.clone(),
+            byte_stream_client: self.byte_stream_client.clone(),
+            instance_name: instance_name.into(),
+        }
+    }
+
     fn find_missing_request(&self, digests: &[DigestInfo]) -> FindMissingBlobsRequest {
         FindMissingBlobsRequest {
             instance_name: self.instance_name.clone(),

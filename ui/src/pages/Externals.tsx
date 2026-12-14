@@ -206,10 +206,10 @@ function ExternalRow({ external }: { external: ProxyExternal }) {
                 {artifact.version && (
                   <Badge
                     variant="secondary"
-                    className="max-w-48 shrink-0 truncate font-mono text-xs"
+                    className="max-w-48 shrink-0 font-mono text-xs"
                     title={artifact.version}
                   >
-                    {artifact.version}
+                    <span className="min-w-0 truncate">{artifact.version}</span>
                   </Badge>
                 )}
               </div>

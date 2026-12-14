@@ -44,6 +44,9 @@ rules:
   - apiGroups: [""]
     resources: [pods/log]
     verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create, patch, delete]
   {{- end }}
   {{- if or .Values.snapshots.enabled .Values.prefetch.enabled }}
   - apiGroups: [batch]

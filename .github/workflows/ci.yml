@@ -33,3 +33,29 @@ jobs:
 
       - name: Lint
         run: bazel build --config=linux-arm64 --config=lint //...
+
+  verify-amd64:
+    name: Verify linux/amd64 worker sandbox and images
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bazel
+        uses: bazelbuild/setup-bazelisk@v3
+
+      - name: Mount Bazel cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/bazel
+          key: ${{ runner.os }}-amd64-bazel-${{ hashFiles('MODULE.bazel.lock', 'ui/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-amd64-bazel-
+
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Test amd64 worker with bubblewrap
+        run: bazel test --config=linux-amd64 --test_env=RBE_PRIVILEGED_TESTS=1 //crates/worker:worker_test
+
+      - name: Build amd64 images
+        run: bazel build --config=linux-amd64 //oci:server.amd64.image //oci:worker.amd64.image

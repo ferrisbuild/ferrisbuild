@@ -140,6 +140,7 @@ pub struct Node {
     pub cordoned: bool,
     pub workers: usize,
     pub age: Duration,
+    pub ready: bool,
 }
 
 /// One step of the node autoscaler.
@@ -261,6 +262,14 @@ fn label_selector(selector: &str) -> String {
         .replace(',', "%2C")
 }
 
+fn node_is_ready(node: &Value) -> bool {
+    node["status"]["conditions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|condition| condition["type"] == "Ready" && condition["status"] == "True")
+}
+
 impl NodePool for KubeNodePool {
     async fn replicas(&self) -> anyhow::Result<usize> {
         match &self.fleet {
@@ -347,6 +356,7 @@ impl NodePool for KubeNodePool {
                                 .to_std()
                                 .unwrap_or_default()
                         }),
+                    ready: node_is_ready(node),
                 })
             })
             .collect();
@@ -494,6 +504,65 @@ pub(crate) fn spawn_for_jobs(jobs: &SnapshotConfig, role: Role, metrics: Arc<Met
     }
 }
 
+fn active_node_count(nodegroup: &Nodegroup, nodes: &[Node]) -> usize {
+    nodes.iter().filter(|node| nodegroup.runs(node)).count()
+}
+
+/// Node usage and the cold start this leader is waiting for.
+#[derive(Default)]
+struct NodeTelemetry {
+    sampled_at: Option<Instant>,
+    sampled_nodes: usize,
+    cold_started_at: Option<Instant>,
+}
+
+impl NodeTelemetry {
+    fn observe(
+        &mut self,
+        metrics: &Metrics,
+        nodegroup: &Nodegroup,
+        name: &str,
+        nodes: &[Node],
+        now: Instant,
+    ) {
+        if let Some(previous) = self.sampled_at {
+            metrics.record_node_group_node_seconds(
+                name,
+                self.sampled_nodes,
+                now.duration_since(previous),
+            );
+        }
+        self.sampled_at = Some(now);
+        self.sampled_nodes = active_node_count(nodegroup, nodes);
+        let ready = nodes.iter().any(|node| node.ready && nodegroup.runs(node));
+        if ready {
+            if let Some(started) = self.cold_started_at.take() {
+                metrics.record_node_group_first_ready(name, now.duration_since(started));
+            }
+        } else if nodegroup.desired == 0 && nodegroup.active {
+            self.cold_started_at = None;
+        }
+    }
+
+    fn scaled_up(
+        &mut self,
+        metrics: &Metrics,
+        nodegroup: &Nodegroup,
+        name: &str,
+        desired: usize,
+        nodes: &[Node],
+        now: Instant,
+    ) {
+        let already_ready = nodes.iter().any(|node| node.ready && nodegroup.runs(node));
+        if nodegroup.desired != 0 || desired == 0 || already_ready || self.cold_started_at.is_some()
+        {
+            return;
+        }
+        self.cold_started_at = Some(now);
+        metrics.record_node_group_cold_start(name);
+    }
+}
+
 /// Sizes the node group while this replica leads.
 pub(crate) async fn run<P: NodePool>(
     config: NodegroupConfig,
@@ -507,12 +576,13 @@ pub(crate) async fn run<P: NodePool>(
         config.cluster, config.nodegroup, config.workers_per_node
     );
     let mut terminated = HashMap::new();
+    let mut telemetry = NodeTelemetry::default();
     let mut interval = tokio::time::interval(INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
         terminated.retain(|_, at: &mut Instant| at.elapsed() < FORGET_TERMINATED);
-        if let Err(e) = tick(&config, &pool, &mut terminated, &metrics).await {
+        if let Err(e) = tick(&config, &pool, &mut terminated, &mut telemetry, &metrics).await {
             warn!("node autoscaler: {e:#}");
         }
     }
@@ -522,6 +592,7 @@ async fn tick<P: NodePool>(
     config: &NodegroupConfig,
     pool: &P,
     terminated: &mut HashMap<String, Instant>,
+    telemetry: &mut NodeTelemetry,
     metrics: &Metrics,
 ) -> anyhow::Result<()> {
     let replicas = pool.replicas().await?;
@@ -538,7 +609,8 @@ async fn tick<P: NodePool>(
     };
     let (nodes, unscheduled) = pool.nodes().await?;
     let nodes = live(nodes);
-    metrics.set_node_group_nodes(&config.nodegroup, nodes.len());
+    metrics.set_node_group_nodes(&config.nodegroup, active_node_count(&group, &nodes));
+    telemetry.observe(metrics, &group, &config.nodegroup, &nodes, Instant::now());
     let needed = config.needed(replicas);
     match node_step(needed, &group, &nodes, unscheduled) {
         NodeStep::Hold => Ok(()),
@@ -547,7 +619,16 @@ async fn tick<P: NodePool>(
                 "node autoscaler: node group {} -> {desired} nodes for {replicas} workers",
                 group.desired
             );
-            pool.grow(&group, desired, max).await
+            pool.grow(&group, desired, max).await?;
+            telemetry.scaled_up(
+                metrics,
+                &group,
+                &config.nodegroup,
+                desired,
+                &nodes,
+                Instant::now(),
+            );
+            Ok(())
         }
         NodeStep::Uncordon(node) => {
             info!("node autoscaler: uncordoning {node}, {needed} nodes needed");
@@ -585,6 +666,7 @@ mod tests {
             cordoned,
             workers,
             age: MIN_NODE_AGE,
+            ready: true,
         }
     }
 
@@ -822,6 +904,183 @@ mod tests {
         }
     }
 
+    #[test]
+    fn telemetry_counts_node_time_and_one_cold_start_until_the_first_ready_node() {
+        let started = Instant::now();
+        let metrics = Metrics::new();
+        let mut telemetry = NodeTelemetry::default();
+        let starting = group(2);
+        let group = group(0);
+        telemetry.observe(&metrics, &group, "ng", &[], started);
+        telemetry.scaled_up(&metrics, &group, "ng", 2, &[], started);
+        telemetry.scaled_up(
+            &metrics,
+            &group,
+            "ng",
+            2,
+            &[],
+            started + Duration::from_secs(1),
+        );
+        let pending = Node {
+            ready: false,
+            ..node("a", false, 0)
+        };
+        telemetry.observe(
+            &metrics,
+            &starting,
+            "ng",
+            &[pending],
+            started + Duration::from_secs(10),
+        );
+        telemetry.observe(
+            &metrics,
+            &starting,
+            "ng",
+            &[node("a", false, 0)],
+            started + Duration::from_secs(20),
+        );
+        telemetry.observe(
+            &metrics,
+            &starting,
+            "ng",
+            &[node("a", false, 0)],
+            started + Duration::from_secs(30),
+        );
+
+        let output = metrics.gather();
+        for line in [
+            r#"rbe_node_group_cold_starts_total{nodegroup="ng"} 1"#,
+            r#"rbe_node_group_node_seconds_total{nodegroup="ng"} 20"#,
+            r#"rbe_node_group_cold_start_duration_seconds_sum{nodegroup="ng"} 20"#,
+            r#"rbe_node_group_cold_start_duration_seconds_count{nodegroup="ng"} 1"#,
+        ] {
+            assert!(output.contains(line), "missing {line}");
+        }
+    }
+
+    #[test]
+    fn an_aborted_cold_start_does_not_block_or_inflate_the_next_one() {
+        let started = Instant::now();
+        let metrics = Metrics::new();
+        let mut telemetry = NodeTelemetry::default();
+        let aborted = group(0);
+        telemetry.scaled_up(&metrics, &aborted, "ng", 1, &[], started);
+        telemetry.observe(
+            &metrics,
+            &aborted,
+            "ng",
+            &[],
+            started + Duration::from_secs(10),
+        );
+        telemetry.scaled_up(
+            &metrics,
+            &aborted,
+            "ng",
+            1,
+            &[],
+            started + Duration::from_secs(20),
+        );
+        telemetry.observe(
+            &metrics,
+            &group(1),
+            "ng",
+            &[node("a", false, 0)],
+            started + Duration::from_secs(30),
+        );
+
+        let output = metrics.gather();
+        for line in [
+            r#"rbe_node_group_cold_starts_total{nodegroup="ng"} 2"#,
+            r#"rbe_node_group_cold_start_duration_seconds_sum{nodegroup="ng"} 10"#,
+            r#"rbe_node_group_cold_start_duration_seconds_count{nodegroup="ng"} 1"#,
+        ] {
+            assert!(output.contains(line), "missing {line}");
+        }
+    }
+
+    #[test]
+    fn active_nodes_define_usage_and_the_first_ready_node() {
+        let started = Instant::now();
+        let metrics = Metrics::new();
+        let mut telemetry = NodeTelemetry::default();
+        let old_ready = node("old", false, 0);
+        let pending = Node {
+            ready: false,
+            ..node("a", false, 0)
+        };
+        assert_eq!(
+            active_node_count(&group(2), &[old_ready.clone(), pending.clone()]),
+            1
+        );
+        telemetry.scaled_up(&metrics, &group(0), "ng", 1, &[], started);
+        telemetry.observe(
+            &metrics,
+            &group(2),
+            "ng",
+            &[old_ready, pending],
+            started + Duration::from_secs(10),
+        );
+        assert!(telemetry.cold_started_at.is_some());
+        telemetry.observe(
+            &metrics,
+            &group(2),
+            "ng",
+            &[node("a", false, 0)],
+            started + Duration::from_secs(20),
+        );
+        assert!(telemetry.cold_started_at.is_none());
+        let output = metrics.gather();
+        for line in [
+            r#"rbe_node_group_cold_starts_total{nodegroup="ng"} 1"#,
+            r#"rbe_node_group_cold_start_duration_seconds_sum{nodegroup="ng"} 20"#,
+            r#"rbe_node_group_cold_start_duration_seconds_count{nodegroup="ng"} 1"#,
+        ] {
+            assert!(output.contains(line), "missing {line}");
+        }
+    }
+
+    #[test]
+    fn an_updating_nodegroup_keeps_the_pending_cold_start() {
+        let started = Instant::now();
+        let metrics = Metrics::new();
+        let mut telemetry = NodeTelemetry::default();
+        telemetry.scaled_up(&metrics, &group(0), "ng", 1, &[], started);
+        let updating = Nodegroup {
+            active: false,
+            ..group(0)
+        };
+        telemetry.observe(
+            &metrics,
+            &updating,
+            "ng",
+            &[],
+            started + Duration::from_secs(10),
+        );
+        assert!(telemetry.cold_started_at.is_some());
+        telemetry.observe(
+            &metrics,
+            &group(0),
+            "ng",
+            &[],
+            started + Duration::from_secs(20),
+        );
+        assert!(telemetry.cold_started_at.is_none());
+    }
+
+    #[test]
+    fn the_ready_condition_requires_an_explicit_true_status() {
+        assert!(!node_is_ready(&serde_json::json!({})));
+        assert!(!node_is_ready(&serde_json::json!({
+            "status": {"conditions": [{"type": "Ready", "status": "False"}]}
+        })));
+        assert!(!node_is_ready(&serde_json::json!({
+            "status": {"conditions": [{"type": "Other", "status": "True"}]}
+        })));
+        assert!(node_is_ready(&serde_json::json!({
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]}
+        })));
+    }
+
     #[tokio::test]
     async fn an_empty_node_is_cordoned_terminated_and_then_ignored() {
         let pool = FakePool {
@@ -830,10 +1089,12 @@ mod tests {
             ..Default::default()
         };
         let mut terminated = HashMap::new();
-        tick(&config(), &pool, &mut terminated, &Metrics::new())
+        let mut telemetry = NodeTelemetry::default();
+        let metrics = Metrics::new();
+        tick(&config(), &pool, &mut terminated, &mut telemetry, &metrics)
             .await
             .unwrap();
-        tick(&config(), &pool, &mut terminated, &Metrics::new())
+        tick(&config(), &pool, &mut terminated, &mut telemetry, &metrics)
             .await
             .unwrap();
         assert_eq!(
@@ -850,9 +1111,15 @@ mod tests {
             worker_lands_on_cordon: true,
             ..Default::default()
         };
-        tick(&config(), &pool, &mut HashMap::new(), &Metrics::new())
-            .await
-            .unwrap();
+        tick(
+            &config(),
+            &pool,
+            &mut HashMap::new(),
+            &mut NodeTelemetry::default(),
+            &Metrics::new(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             *pool.calls.lock().unwrap(),
             ["cordon b true", "cordon b false"]

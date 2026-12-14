@@ -15,12 +15,17 @@
 //! execution. A new leader waits a moment before dispatching, so workers
 //! report first.
 
+use crate::quota::TenantCpuQuota;
 use crate::results::{FinishedOperation, ResultsStore};
 use crate::scheduler::{Adoption, ExecutableAction, MultiLevelScheduler};
+use crate::sizing::{ceil_256mi, recommended_from_peak, ActionSizingCache};
 use crate::state_machine::{
     ExecutionStage, ExecutionStateMachine, OperationId, StateMachineManager,
 };
-use rbe_fleet::{ExecutionResult, PhaseTimestamps, SelectedWorker, WorkAssignment, WorkerRegistry};
+use rbe_fleet::{
+    ExecutionResult, PhaseTimestamps, SelectedWorker, WorkAssignment, WorkerRegistry,
+    WorkerRequirements,
+};
 use rbe_metrics::Metrics;
 use rbe_proto::build::bazel::remote::execution::v2::ExecuteResponse;
 use rbe_proto::google::rpc::Status as RpcStatus;
@@ -52,6 +57,15 @@ const DEFAULT_RESULTS_TTL_SECS: u64 = 3600;
 /// queue; `FERRIS_MAX_WORKER_LOSSES` overrides it. Bounds an action that
 /// crashes every worker that runs it.
 const DEFAULT_MAX_WORKER_LOSSES: u32 = 3;
+
+/// Bounded OOM retries per operation; `FERRIS_MAX_OOM_RETRIES` overrides it.
+const DEFAULT_MAX_OOM_RETRIES: u32 = 1;
+
+/// An unannotated action whose OOM peak stayed below 80% of its worker's
+/// memory likely died from sibling contention rather than exceeding the
+/// worker on its own, and qualifies for one contention retry.
+const CONTENTION_PEAK_NUMERATOR: u128 = 4;
+const CONTENTION_PEAK_DENOMINATOR: u128 = 5;
 
 /// Silence after which a connected worker counts as lost;
 /// `FERRIS_WORKER_HEARTBEAT_TIMEOUT_SECS` overrides it. Workers heartbeat at
@@ -146,11 +160,14 @@ pub struct ExecutionEngine {
     /// report what they run before it dispatches.
     adoption_window: Option<(watch::Receiver<bool>, Duration)>,
     max_worker_losses: u32,
+    max_oom_retries: u32,
+    autosizing: Option<ActionSizingCache>,
     heartbeat_timeout: Duration,
     unwatched_timeout: Duration,
     unserved_timeout: Duration,
     recorder: Arc<dyn ResultRecorder>,
     metrics: Option<Arc<Metrics>>,
+    cpu_quota: Option<Arc<TenantCpuQuota>>,
 }
 
 impl ExecutionEngine {
@@ -177,6 +194,11 @@ impl ExecutionEngine {
                 "FERRIS_MAX_WORKER_LOSSES",
                 DEFAULT_MAX_WORKER_LOSSES,
             ),
+            max_oom_retries: rbe_core::env::parsed_or(
+                "FERRIS_MAX_OOM_RETRIES",
+                DEFAULT_MAX_OOM_RETRIES,
+            ),
+            autosizing: autosizing_enabled_from_env().then(ActionSizingCache::new),
             heartbeat_timeout: rbe_core::env::parsed("FERRIS_WORKER_HEARTBEAT_TIMEOUT_SECS")
                 .filter(|&secs| secs > 0)
                 .map(Duration::from_secs)
@@ -191,7 +213,15 @@ impl ExecutionEngine {
                 .unwrap_or(DEFAULT_UNSERVED_TIMEOUT),
             recorder,
             metrics: None,
+            cpu_quota: None,
         }
+    }
+
+    /// Tracks per-tenant daily CPU consumption against `quota` as executions
+    /// finish.
+    pub fn with_cpu_quota(mut self, quota: Arc<TenantCpuQuota>) -> Self {
+        self.cpu_quota = Some(quota);
+        self
     }
 
     /// Counts the operations cancelled for lack of watchers in `metrics`.
@@ -204,6 +234,18 @@ impl ExecutionEngine {
     /// workers of the previous leader report their executions first.
     pub fn with_adoption_window(mut self, leader: watch::Receiver<bool>, window: Duration) -> Self {
         self.adoption_window = Some((leader, window));
+        self
+    }
+
+    /// Overrides the maximum bounded OOM retries per operation.
+    pub fn with_max_oom_retries(mut self, max_oom_retries: u32) -> Self {
+        self.max_oom_retries = max_oom_retries;
+        self
+    }
+
+    /// Enables or disables in-memory leader autosizing hints.
+    pub fn with_autosizing(mut self, enabled: bool) -> Self {
+        self.autosizing = enabled.then(ActionSizingCache::new);
         self
     }
 
@@ -263,7 +305,8 @@ impl ExecutionEngine {
             let Some((action, state_machine)) = self.scheduler.dequeue() else {
                 break;
             };
-            match self.worker_registry.select_worker(&action.requirements) {
+            let requirements = self.effective_requirements(&action).await;
+            match self.worker_registry.select_worker(&requirements) {
                 Some(worker) => {
                     if self.dispatch(worker, action, state_machine).await {
                         dispatched += 1;
@@ -605,7 +648,7 @@ impl ExecutionEngine {
             );
             return;
         }
-        let action = {
+        let mut action = {
             let mut active = self.active_executions.write().await;
             let owner = active.get(&operation_id).map(|e| e.worker_id.as_str());
             if let Some(reporter) = reporter.filter(|reporter| owner != Some(*reporter)) {
@@ -622,6 +665,93 @@ impl ExecutionEngine {
                 .map(|execution| execution.action)
                 .or(action)
         };
+        let cpu_millicores = action.as_ref().map_or(0, |a| a.limits.cpu_millicores);
+        let cpu_seconds = match &self.cpu_quota {
+            Some(quota) => quota.record(
+                &state_machine.tenant,
+                result.execution_duration,
+                cpu_millicores,
+            ),
+            None => {
+                crate::quota::action_cpu_millis(result.execution_duration, cpu_millicores) as f64
+                    / 1000.0
+            }
+        };
+        if cpu_seconds > 0.0 {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_tenant_cpu_seconds(&state_machine.tenant, cpu_seconds);
+            }
+        }
+        if result.oom_kills > 0 && result.error.is_none() && !result.timed_out {
+            if let Some(oom_action) = action.take() {
+                match self.plan_oom_retry(&oom_action, &result, reporter) {
+                    OomRetryDecision::Requeue {
+                        next_limit,
+                        next_min_memory,
+                    } => {
+                        let mut retried = oom_action;
+                        retried.oom_retries = retried.oom_retries.saturating_add(1);
+                        retried.limits.memory_bytes = next_limit;
+                        retried.requirements.min_memory_bytes =
+                            retried.requirements.min_memory_bytes.max(next_min_memory);
+                        if let Some(sizing) = &self.autosizing {
+                            sizing
+                                .record_oom(&retried, retried.requirements.min_memory_bytes)
+                                .await;
+                        }
+                        if let Some(metrics) = &self.metrics {
+                            let mnemonic = retried
+                                .metadata
+                                .as_ref()
+                                .map_or("", |m| m.action_mnemonic.as_str());
+                            metrics.record_execution_memory(
+                                mnemonic,
+                                result.oom_kills,
+                                result.memory_peak_bytes,
+                            );
+                            metrics.record_execution_oom_retry("requeued");
+                        }
+                        warn!(
+                            "Operation {} hit OOM on {} (kills={}, peak={:?}); re-queueing attempt {} with min_memory={} limit={}",
+                            operation_id,
+                            reporter.unwrap_or(&result.worker_id),
+                            result.oom_kills,
+                            result.memory_peak_bytes,
+                            retried.oom_retries,
+                            retried.requirements.min_memory_bytes,
+                            retried.limits.memory_bytes
+                        );
+                        self.requeue(retried, state_machine).await;
+                        return;
+                    }
+                    OomRetryDecision::Exhausted => {
+                        if let Some(metrics) = &self.metrics {
+                            metrics.record_execution_oom_retry("exhausted");
+                        }
+                        action = Some(oom_action);
+                    }
+                    OomRetryDecision::NoLargerWorker => {
+                        if let Some(metrics) = &self.metrics {
+                            metrics.record_execution_oom_retry("no_larger_worker");
+                        }
+                        action = Some(oom_action);
+                    }
+                    OomRetryDecision::Disabled => {
+                        action = Some(oom_action);
+                    }
+                }
+            }
+        } else if result.error.is_none()
+            && !result.timed_out
+            && result.oom_kills == 0
+            && result.exit_code == 0
+        {
+            if let (Some(sizing), Some(action_ref), Some(peak)) =
+                (&self.autosizing, action.as_ref(), result.memory_peak_bytes)
+            {
+                sizing.record_success(action_ref, peak).await;
+            }
+        }
         let response = self
             .recorder
             .record(action.as_ref(), &state_machine, &result)
@@ -633,6 +763,103 @@ impl ExecutionEngine {
         }
         self.scheduler.complete_action(&state_machine.action_digest);
         info!("Operation {} finished as {}", operation_id, final_stage);
+    }
+
+    /// Computes effective worker requirements for dispatch, elevating only the
+    /// scheduling floor `min_memory_bytes` from [`ActionSizingCache`] and
+    /// capping it at the largest connected compatible worker so learned hints
+    /// never starve an action or provoke `fail_unserved`.
+    async fn effective_requirements(&self, action: &ExecutableAction) -> WorkerRequirements {
+        let mut req = action.requirements.clone();
+        let Some(sizing) = &self.autosizing else {
+            return req;
+        };
+        let Some(hint) = sizing.hint(action).await else {
+            return req;
+        };
+        if hint <= req.min_memory_bytes {
+            return req;
+        }
+        if let Some(max_worker) = self.worker_registry.max_matching_memory_bytes(&req) {
+            let capped = hint.min(max_worker);
+            if capped > req.min_memory_bytes {
+                req.min_memory_bytes = capped;
+            }
+        }
+        req
+    }
+
+    /// Decides whether an OOM-killed execution has real memory headroom to
+    /// justify a bounded retry.
+    fn plan_oom_retry(
+        &self,
+        action: &ExecutableAction,
+        result: &ExecutionResult,
+        reporter: Option<&str>,
+    ) -> OomRetryDecision {
+        if self.max_oom_retries == 0 {
+            return OomRetryDecision::Disabled;
+        }
+        if action.oom_retries >= self.max_oom_retries {
+            return OomRetryDecision::Exhausted;
+        }
+        let max_worker = self
+            .worker_registry
+            .max_matching_memory_bytes(&action.requirements);
+        if action.limits.memory_bytes > 0 {
+            let current = action.limits.memory_bytes;
+            let from_peak = result
+                .memory_peak_bytes
+                .map(|peak| ceil_256mi(peak.saturating_add(peak / 2)))
+                .unwrap_or(0);
+            let desired = current.saturating_mul(2).max(from_peak);
+            let next_limit = match max_worker {
+                Some(max_mem) if max_mem <= current => return OomRetryDecision::NoLargerWorker,
+                Some(max_mem) => desired.min(max_mem),
+                None => desired,
+            };
+            let mut next_req = action.requirements.clone();
+            next_req.min_memory_bytes = next_req.min_memory_bytes.max(next_limit);
+            if !self.worker_registry.can_serve(&next_req) {
+                return OomRetryDecision::NoLargerWorker;
+            }
+            return OomRetryDecision::Requeue {
+                next_limit,
+                next_min_memory: next_req.min_memory_bytes,
+            };
+        }
+
+        let failed_worker_id = reporter.unwrap_or(&result.worker_id);
+        let failed_worker_mem = self.worker_registry.worker_memory_bytes(failed_worker_id);
+        if let (Some(failed_mem), Some(max_mem)) = (failed_worker_mem, max_worker) {
+            if max_mem > failed_mem {
+                let next_min_memory = ceil_256mi(failed_mem.saturating_add(1)).min(max_mem);
+                let mut next_req = action.requirements.clone();
+                next_req.min_memory_bytes = next_req.min_memory_bytes.max(next_min_memory);
+                if self.worker_registry.can_serve(&next_req) {
+                    return OomRetryDecision::Requeue {
+                        next_limit: 0,
+                        next_min_memory: next_req.min_memory_bytes,
+                    };
+                }
+            }
+            if let Some(peak) = result.memory_peak_bytes.filter(|&p| p > 0) {
+                let clearly_below_worker_limit = u128::from(peak) * CONTENTION_PEAK_DENOMINATOR
+                    < u128::from(failed_mem) * CONTENTION_PEAK_NUMERATOR;
+                if clearly_below_worker_limit
+                    && self.worker_registry.can_serve(&action.requirements)
+                {
+                    let floor = recommended_from_peak(peak)
+                        .min(failed_mem)
+                        .max(action.requirements.min_memory_bytes);
+                    return OomRetryDecision::Requeue {
+                        next_limit: 0,
+                        next_min_memory: floor,
+                    };
+                }
+            }
+        }
+        OomRetryDecision::NoLargerWorker
     }
 
     /// Cancels every queued operation no client has followed for
@@ -762,6 +989,28 @@ impl ExecutionEngine {
     }
 }
 
+/// Outcome of checking whether an OOM-killed execution can be retried.
+enum OomRetryDecision {
+    Requeue {
+        next_limit: u64,
+        next_min_memory: u64,
+    },
+    Exhausted,
+    NoLargerWorker,
+    Disabled,
+}
+
+/// Parses `FERRIS_AUTOSIZING` (`on` by default; `off`/`false`/`0` disables it).
+fn autosizing_enabled_from_env() -> bool {
+    match rbe_core::env::var("FERRIS_AUTOSIZING") {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "off" | "false" | "0" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
 /// The failure reported for an operation that lost `losses` workers.
 fn worker_losses_result(operation_id: OperationId, losses: u32) -> ExecutionResult {
     engine_failure(
@@ -791,6 +1040,8 @@ fn engine_failure(operation_id: OperationId, error: String) -> ExecutionResult {
         worker_id: String::new(),
         timestamps: PhaseTimestamps::default(),
         input_stats: None,
+        oom_kills: 0,
+        memory_peak_bytes: None,
     }
 }
 
@@ -893,6 +1144,8 @@ mod tests {
             last_heartbeat: Instant::now(),
             assignment_tx,
             tenant: None,
+            pool: rbe_fleet::WorkerPool::default_pool(),
+            memory_bytes: None,
         });
         assignment_rx
     }
@@ -940,6 +1193,7 @@ mod tests {
             network: NetworkPolicy::default(),
             limits: ResourceLimits::default(),
             worker_losses: 0,
+            oom_retries: 0,
             metadata: None,
             execution_priority: 0,
             tenant: Tenant::shared(),
@@ -968,6 +1222,8 @@ mod tests {
             worker_id: String::new(),
             timestamps: PhaseTimestamps::default(),
             input_stats: None,
+            oom_kills: 0,
+            memory_peak_bytes: None,
         }
     }
 
@@ -1124,6 +1380,8 @@ mod tests {
             last_heartbeat: Instant::now(),
             assignment_tx,
             tenant: Tenant::parse("acme"),
+            pool: rbe_fleet::WorkerPool::default_pool(),
+            memory_bytes: None,
         });
         let mut globex = test_action('b');
         globex.tenant = Tenant::parse("globex").unwrap();
@@ -1593,5 +1851,249 @@ mod tests {
         assert_eq!(engine.fail_unserved().await, 0);
 
         assert_eq!(queued.current_state().await, ExecutionStage::Queued);
+    }
+
+    fn register_with_memory(
+        engine: &ExecutionEngine,
+        worker_id: &str,
+        memory_bytes: Option<u64>,
+    ) -> mpsc::Receiver<WorkAssignment> {
+        let (assignment_tx, assignment_rx) = mpsc::channel(8);
+        engine.worker_registry.register(WorkerInfo {
+            worker_id: worker_id.to_string(),
+            worker_type: "default".to_string(),
+            labels: vec!["os=linux".to_string()],
+            state: rbe_fleet::WorkerState::Idle,
+            capacity: 4,
+            running: vec![],
+            last_heartbeat: Instant::now(),
+            assignment_tx,
+            tenant: None,
+            pool: rbe_fleet::WorkerPool::default_pool(),
+            memory_bytes,
+        });
+        assignment_rx
+    }
+
+    async fn submit_action(
+        engine: &ExecutionEngine,
+        action: ExecutableAction,
+    ) -> Arc<ExecutionStateMachine> {
+        let state_machine = engine
+            .state_manager
+            .create_machine_with_id(action.operation_id, action.key());
+        state_machine
+            .transition_to(ExecutionStage::Queued)
+            .await
+            .unwrap();
+        engine
+            .scheduler
+            .enqueue(action, state_machine.clone())
+            .unwrap();
+        state_machine
+    }
+
+    #[tokio::test]
+    async fn oom_with_explicit_memory_doubles_limit_and_retries_once() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let metrics = Arc::new(Metrics::new());
+        let engine = Arc::new(
+            engine()
+                .with_metrics(metrics.clone())
+                .with_max_oom_retries(1)
+                .with_autosizing(true),
+        );
+        let mut worker = register_with_memory(&engine, "w-big", Some(16 * gib));
+
+        let mut action = test_action('a');
+        action.limits.memory_bytes = 2 * gib;
+        action.requirements.min_memory_bytes = 2 * gib;
+        let sm = submit_action(&engine, action).await;
+
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let first = worker.recv().await.unwrap();
+        assert_eq!(first.limits.memory_bytes, 2 * gib);
+
+        let mut oom = result(&sm, 137, None);
+        oom.worker_id = "w-big".to_string();
+        oom.oom_kills = 1;
+        oom.memory_peak_bytes = Some(2 * gib);
+        report(&engine, "w-big", oom).await;
+
+        assert_eq!(sm.current_state().await, ExecutionStage::Queued);
+        assert!(engine.results_store.get(sm.operation_id).is_none());
+
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let retry = worker.recv().await.unwrap();
+        assert_eq!(retry.limits.memory_bytes, 4 * gib);
+
+        let mut ok = result(&sm, 0, None);
+        ok.worker_id = "w-big".to_string();
+        ok.memory_peak_bytes = Some(3 * gib);
+        report(&engine, "w-big", ok).await;
+
+        assert_eq!(sm.current_state().await, ExecutionStage::Completed);
+        assert_eq!(
+            engine
+                .results_store
+                .get(sm.operation_id)
+                .unwrap()
+                .result
+                .exit_code,
+            0
+        );
+        let prom = metrics.gather();
+        assert!(prom.contains(r#"rbe_execution_oom_retries_total{outcome="requeued"} 1"#));
+    }
+
+    #[tokio::test]
+    async fn oom_without_larger_worker_finishes_without_retrying() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let metrics = Arc::new(Metrics::new());
+        let engine = Arc::new(
+            engine()
+                .with_metrics(metrics.clone())
+                .with_max_oom_retries(1),
+        );
+        let mut worker = register_with_memory(&engine, "w-only", Some(14 * gib));
+
+        let sm = submit_action(&engine, test_action('b')).await;
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let _ = worker.recv().await.unwrap();
+
+        let mut oom = result(&sm, 137, None);
+        oom.worker_id = "w-only".to_string();
+        oom.oom_kills = 1;
+        oom.memory_peak_bytes = Some(13 * gib);
+        oom.stderr = b"oom notice".to_vec();
+        report(&engine, "w-only", oom).await;
+
+        assert_eq!(sm.current_state().await, ExecutionStage::Completed);
+        let finished = engine.results_store.get(sm.operation_id).unwrap();
+        assert_eq!(finished.result.oom_kills, 1);
+        assert_eq!(finished.result.stderr, b"oom notice");
+        let prom = metrics.gather();
+        assert!(prom.contains(r#"rbe_execution_oom_retries_total{outcome="no_larger_worker"} 1"#));
+    }
+
+    #[tokio::test]
+    async fn oom_without_explicit_memory_escalates_to_larger_worker_without_memory_max() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let engine = Arc::new(engine().with_max_oom_retries(1).with_autosizing(true));
+        let mut small = register_with_memory(&engine, "w-small", Some(8 * gib));
+        let mut large = register_with_memory(&engine, "w-large", Some(32 * gib));
+
+        let sm = submit_action(&engine, test_action('c')).await;
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let first = small.recv().await.unwrap();
+        assert_eq!(first.limits.memory_bytes, 0);
+
+        let mut oom = result(&sm, 137, None);
+        oom.worker_id = "w-small".to_string();
+        oom.oom_kills = 1;
+        oom.memory_peak_bytes = Some(8 * gib);
+        report(&engine, "w-small", oom).await;
+
+        assert_eq!(sm.current_state().await, ExecutionStage::Queued);
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let second = large.recv().await.unwrap();
+        assert_eq!(
+            second.limits.memory_bytes, 0,
+            "OOM escalation must not impose memory.max on unannotated actions"
+        );
+    }
+
+    #[tokio::test]
+    async fn oom_contention_retries_once_and_stops_at_max_retries() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let metrics = Arc::new(Metrics::new());
+        let engine = Arc::new(
+            engine()
+                .with_metrics(metrics.clone())
+                .with_max_oom_retries(1),
+        );
+        let mut worker = register_with_memory(&engine, "w-14g", Some(14 * gib));
+
+        let sm = submit_action(&engine, test_action('d')).await;
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let _ = worker.recv().await.unwrap();
+
+        let mut first_oom = result(&sm, 137, None);
+        first_oom.worker_id = "w-14g".to_string();
+        first_oom.oom_kills = 1;
+        first_oom.memory_peak_bytes = Some(4 * gib);
+        report(&engine, "w-14g", first_oom).await;
+        assert_eq!(sm.current_state().await, ExecutionStage::Queued);
+
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let retry = worker.recv().await.unwrap();
+        assert_eq!(retry.limits.memory_bytes, 0);
+
+        let mut second_oom = result(&sm, 137, None);
+        second_oom.worker_id = "w-14g".to_string();
+        second_oom.oom_kills = 1;
+        second_oom.memory_peak_bytes = Some(4 * gib);
+        report(&engine, "w-14g", second_oom).await;
+        assert_eq!(sm.current_state().await, ExecutionStage::Completed);
+
+        let prom = metrics.gather();
+        assert!(prom.contains(r#"rbe_execution_oom_retries_total{outcome="requeued"} 1"#));
+        assert!(prom.contains(r#"rbe_execution_oom_retries_total{outcome="exhausted"} 1"#));
+    }
+
+    #[tokio::test]
+    async fn autosizing_learns_peak_never_sets_memory_max_and_never_triggers_unserved() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let mut engine_val = engine().with_autosizing(true);
+        engine_val.unserved_timeout = Duration::ZERO;
+        let engine = Arc::new(engine_val);
+        let mut small = register_with_memory(&engine, "w-small", Some(8 * gib));
+        let mut large = register_with_memory(&engine, "w-large", Some(32 * gib));
+
+        let metadata = rbe_proto::build::bazel::remote::execution::v2::RequestMetadata {
+            target_id: "//pkg:heavy".to_string(),
+            action_mnemonic: "Rustc".to_string(),
+            ..Default::default()
+        };
+
+        let mut first_action = test_action('e');
+        first_action.metadata = Some(metadata.clone());
+        let sm1 = submit_action(&engine, first_action).await;
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let _ = small.recv().await.unwrap();
+
+        let mut ok1 = result(&sm1, 0, None);
+        ok1.worker_id = "w-small".to_string();
+        ok1.memory_peak_bytes = Some(8 * gib);
+        report(&engine, "w-small", ok1).await;
+        assert_eq!(sm1.current_state().await, ExecutionStage::Completed);
+
+        let mut second_action = test_action('f');
+        second_action.metadata = Some(metadata.clone());
+        let sm2 = submit_action(&engine, second_action).await;
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let routed = large.recv().await.unwrap();
+        assert_eq!(
+            routed.limits.memory_bytes, 0,
+            "autosizing must only raise min_memory_bytes, never memory.max"
+        );
+        let mut ok2 = result(&sm2, 0, None);
+        ok2.worker_id = "w-large".to_string();
+        report(&engine, "w-large", ok2).await;
+
+        engine.worker_registry.unregister("w-large");
+        let mut third_action = test_action('1');
+        third_action.metadata = Some(metadata);
+        let sm3 = submit_action(&engine, third_action).await;
+        let _watch = sm3.watch();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(
+            engine.fail_unserved().await,
+            0,
+            "autosizing hints must never cause fail_unserved when large workers leave"
+        );
+        assert_eq!(engine.dispatch_ready().await, 1);
+        let fallback = small.recv().await.unwrap();
+        assert_eq!(fallback.limits.memory_bytes, 0);
     }
 }

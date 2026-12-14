@@ -342,3 +342,117 @@ decompressed in `images/<id>`, the thin volumes are dm-thin driven directly
   the resume.
 - How often to publish a generation, and what an older generation costs a job
   (the packages and actions that changed since).
+
+## Lazy block device canary (`nbd-daemon`, 1 MiB chunks)
+
+With eager pulls, opening a fresh CI node is bottlenecked by writing 25–45 GB
+of warm ext4 images to the node's gp3 volume at 500 MB/s (160–175 s to open for
+the first job, ~350 s for all images). The lazy block device (`ferris-runner
+nbd-daemon`) serves each warm image read-only over `/dev/nbdX` backed by a
+sparse cache in `FERRIS_CENTRAL_DIR`, hydrates the CRIU dump extents first so
+`prefetch` can lift `ferris-generation` in seconds, and fetches the remaining
+working set on demand while hydrating in the background.
+
+### Chunk size transition (64 MiB → 1 MiB)
+
+`ferris-runner produce` publishes with **1 MiB** chunks by default
+(`--chunk-bytes 1048576` / `FERRIS_CHUNK_BYTES`), chosen from working-set
+traces (with 64 MiB chunks a cold node fetches nearly the whole image, while
+1 MiB cuts cold-node bytes 3–7x and producer upload bytes 4–6x per round):
+
+- **Backward compatibility:** `ImageManifest` records `chunk_bytes`. Eager
+  `ferris-runner image pull` reads both 64 MiB and 1 MiB generations without
+  change (`BaseImage::open` skips reflink reuse when `chunk_bytes` differs and
+  pulls the new layout cleanly).
+- **`push --base` across layouts:** the first 1 MiB producer round per profile
+  sees a 64 MiB base, logs `pushing without the base ...: another layout`, and
+  uploads one full 1 MiB generation; every subsequent 1 MiB round inherits
+  unchanged 1 MiB chunks via FIEMAP reflinks.
+
+### Canary scope and isolation
+
+The canary is restricted to the `ci-ephemeral` node group; `ci-protected` stays
+on eager pulls:
+
+1. **DaemonSet (`.k8s/ferrisrbe/rbe-nbd-daemonset.yaml`):** scheduled only on
+   `workload=ci-ephemeral` (`arm64`), tolerating `ci-ephemeral` and
+   `ferris-generation`. Its privileged `load-nbd` `initContainer` (`hostPID:
+   true`) loads `nbd.ko` via `nsenter --target 1 --mount -- modprobe nbd` on
+   AL2023 nodes without touching AWS launch templates, and waits for `/dev/nbd0`
+   before starting `nbd-daemon`. Not listed in `.k8s/ferrisrbe/kustomization.yaml`
+   during the canary so it is applied and removed explicitly.
+2. **Job pods (`.k8s/gitlab/ephemeral/runner.yaml`):** sets `FERRIS_LAZY_BLOCKS=1`
+   only in the `ephemeral-arm64` runner config (`protected-arm64` is unchanged).
+3. **Prefetch (`.k8s/ferrisrbe/rbe-cache-statefulset.yaml`):** sets
+   `FERRIS_PREFETCH_LAZY_BLOCKS=1` on `rbe-cache`. On `ci-ephemeral`, prefetch
+   Jobs register the image with `nbd-daemon` and wait only for CRIU dump extents.
+   On `ci-protected` (where `rbe-nbd-daemon` is absent), `ferris-runner prefetch`
+   waits once for `nbd.sock` (`FERRIS_NBD_CONNECT_WAIT_SECS`, 15 s default) and
+   falls back to eager `image pull` for every image in the batch.
+
+### Pre-canary baseline (2026-12-02 to 2026-12-09, 64 MiB eager)
+
+Recorded from production Prometheus before enabling the canary (panels live in
+the `Lazy blocks (NBD canary)` row of `ferrisrbe-cache.json`):
+
+| Signal | Series | 7-day baseline |
+| --- | --- | --- |
+| Node cold start (`rbe-snapshot-arm64-g2-1f`) | `rbe_node_group_cold_start_duration_seconds` | p50 **43.9 s**, p90 **113.9 s**, mean **58.4 s** (21 starts) |
+| Node cold start (`rbe-workers-arm64-spot-v4`) | `rbe_node_group_cold_start_duration_seconds` | p50 **45.0 s**, p90 **57.0 s**, mean **45.1 s** (23 starts) |
+| Node cold start (`ci-ephemeral-arm64-spot-v6`) | `gitlab_runner_scaler_node_group_cold_start_duration_seconds` | p50 **90.0 s**, p90 **114.0 s** (1 recorded start) |
+| Job wait + warm-up (`ephemeral-arm64`, `0CrMvarFj`) | `gitlab_runner_job_stage_duration_seconds{stage="prepare_script"}` | p50 **8.6 s**, p90 **159.4 s**, p95 **244.6 s**, mean **40.2 s** (5,930 jobs) |
+| Job wait + warm-up (`protected-arm64`, `xO9r42iTn`) | `gitlab_runner_job_stage_duration_seconds{stage="prepare_script"}` | p50 **7.8 s**, p90 **163.7 s**, p95 **251.7 s**, mean **40.9 s** (1,330 jobs) |
+| Job queue wait (`ephemeral-arm64`) | `gitlab_runner_job_queue_duration_seconds` | p50 **1.4 s**, p90 **3.5 s** |
+| Warm build duration (`image="warm"`, `status="success"`) | `rbe_bes_build_duration_seconds` | p50 **16.4 s**, p90 **214.6 s** (390 builds) |
+| Cold build duration (`image="cold"`, `status="success"`) | `rbe_bes_build_duration_seconds` | p50 **147.0 s**, p90 **284.7 s** (129 builds) |
+| Mean `job-warm` time (`build` / `lint` / `test`) | `ferris_job_warmup_seconds_total / ferris_job_warmups_total` | **9.0 s** / **11.3 s** / **4.6 s** (8 failures / 6,098 warm-ups = 0.13%) |
+| Producer round upload per profile | `rbe_warm_round_bytes_total / rbe_warm_rounds_total` | **0.88–6.93 GB/round** (64 MiB chunks) |
+| S3 CAS tier ops/day | `rbe_cas_tier_op_seconds_count` | `read` 20.4 M/d, `find_missing` 1.56 M/d, `renew` 369 k/d, `upload` 17.8 k/d |
+
+### Activation criteria and rollout order
+
+1. **Wait for 1 MiB images:** after the `gitlab-runner` image deploys, verify at
+   least one producer round per main profile (`build`, `test`, `lint`) has
+   published a 1 MiB generation (`rbe_warm_round_bytes_total` drops to ~1/4–1/6
+   of the 64 MiB baseline on subsequent rounds, and eager jobs continue with
+   `0 packages loaded`).
+2. **Apply the canary DaemonSet** on `ci-ephemeral` (`kubectl apply -f
+   .k8s/ferrisrbe/rbe-nbd-daemonset.yaml`) and verify `rbe-nbd-daemon` pods pass
+   `load-nbd` and `/healthz`, exporting `ferris_nbd_*` metrics to Prometheus.
+3. **Evaluate over 24–48 h of real traffic** in the `Lazy blocks (NBD canary)`
+   row of `ferrisrbe-cache.json`:
+   - `prepare_script` p90/p95 on `ephemeral-arm64` drops well below the
+     159 s / 245 s baseline on cold nodes (target: node open in < 45 s).
+   - `ferris_nbd_eio_total` stays **0**, and no node shows processes stuck in
+     uninterruptible sleep (`D` state) on `/dev/nbd*`.
+   - `rbe_bes_build_duration_seconds{image="warm",status="success"}` p50/p90
+     stays within ~10% of the 16.4 s / 214.6 s baseline (no regression from
+     on-demand chunk faults).
+   - `ferris_job_warmups_total{result="failed"}` does not rise above baseline
+     (0.13%), and `ferris_nbd_disk_full_skips_total` stays low (no node runs
+     short of `FERRIS_CENTRAL_MIN_FREE`).
+   - `rbe_cas_tier_op_seconds_count` / `image_gc` renewal time remains within
+     the budget modeled in `local/lazy/INFORME.md`.
+4. **Promote beyond canary:** only after all criteria above hold, add
+   `rbe-nbd-daemonset.yaml` to `.k8s/ferrisrbe/kustomization.yaml` and decide
+   whether to extend the DaemonSet and `FERRIS_LAZY_BLOCKS=1` to `ci-protected`.
+
+### Rollback procedure
+
+Rollback requires **removing the two environment variables and deleting the
+DaemonSet** (1 MiB images stay valid for eager `pull`, so reverting the producer
+chunk size is not required for an emergency rollback):
+
+1. Remove `FERRIS_LAZY_BLOCKS=1` from `.k8s/gitlab/ephemeral/runner.yaml` (bump
+   `gitlab-runner-ephemeral/config-revision`) and `FERRIS_PREFETCH_LAZY_BLOCKS`
+   from `.k8s/ferrisrbe/rbe-cache-statefulset.yaml` (or unset both live while
+   the revert MR merges). New job pods and prefetch Jobs immediately switch back
+   to eager `image pull`.
+2. Delete the canary DaemonSet: `kubectl -n gitlab delete daemonset rbe-nbd-daemon`.
+   `SIGTERM` triggers a clean drain (`terminationGracePeriodSeconds: 60`),
+   disconnecting idle `/dev/nbdX` devices without disrupting running jobs whose
+   mounts remain active until pod exit.
+3. Optional: if 1 MiB chunk GC/S3 overhead ever becomes an issue, pass
+   `--chunk-bytes 67108864` (or `FERRIS_CHUNK_BYTES=67108864`) in
+   `.k8s/ferrisrbe/rbe-snapshot-job.yaml`; the next producer round transitions
+   back to 64 MiB cleanly without base reuse.

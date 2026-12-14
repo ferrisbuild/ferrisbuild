@@ -1,5 +1,5 @@
 import type { LiveEvent, LiveTopic } from "../types";
-import { freshToken } from "../auth/oidc";
+import { freshToken, isAnonymousPublic } from "../auth/oidc";
 
 type Handler = (event: LiveEvent) => void;
 type StatusHandler = (status: LiveStatus) => void;
@@ -36,6 +36,11 @@ class LiveClient {
     this.statusHandlers.forEach((fn) => fn(status));
   }
 
+  /**
+   * Called when the current socket dies or the token fetch fails. A socket
+   * closed on purpose (no subscriptions left) is detached first, so its late
+   * `close` never clears a newer socket nor counts as a reconnect.
+   */
   private scheduleReconnect() {
     this.socket = null;
     this.connecting = false;
@@ -46,13 +51,25 @@ class LiveClient {
   }
 
   private connect() {
-    if (this.socket || this.connecting || this.handlers.size === 0) return;
+    if (
+      isAnonymousPublic() ||
+      this.socket ||
+      this.connecting ||
+      this.handlers.size === 0
+    ) {
+      return;
+    }
     this.connecting = true;
     this.url()
       .then((url) => {
+        if (this.handlers.size === 0) {
+          this.connecting = false;
+          return;
+        }
         const socket = new WebSocket(url);
         this.socket = socket;
         socket.onopen = () => {
+          if (this.socket !== socket) return;
           this.connecting = false;
           const wasReconnect = this.backoff > 500;
           this.backoff = 500;
@@ -61,13 +78,16 @@ class LiveClient {
           if (wasReconnect) this.dispatch({ type: "resync" });
         };
         socket.onmessage = (msg) => {
+          if (this.socket !== socket) return;
           try {
             this.dispatch(JSON.parse(msg.data as string) as LiveEvent);
           } catch {
             /* ignore malformed frames */
           }
         };
-        socket.onclose = () => this.scheduleReconnect();
+        socket.onclose = () => {
+          if (this.socket === socket) this.scheduleReconnect();
+        };
         socket.onerror = () => socket.close();
       })
       .catch(() => this.scheduleReconnect());
@@ -100,10 +120,19 @@ class LiveClient {
       if (current.fns.size === 0) {
         this.handlers.delete(key);
         this.send({ unsubscribe: topic });
-        if (this.handlers.size === 0 && this.socket) {
+        if (this.handlers.size === 0) {
           if (this.timer) clearTimeout(this.timer);
-          this.socket.close();
-          this.socket = null;
+          this.timer = null;
+          const socket = this.socket;
+          if (socket) {
+            this.socket = null;
+            this.connecting = false;
+            socket.onopen = null;
+            socket.onmessage = null;
+            socket.onclose = null;
+            socket.onerror = null;
+            socket.close();
+          }
         }
       }
     };

@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { HammerIcon, InboxIcon, Loader2Icon } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { HammerIcon, InboxIcon, Loader2Icon, XIcon } from "lucide-react";
 import { useLiveBuilds } from "@/hooks/useLive";
-import StatusBadge from "@/components/StatusBadge";
+import StatusBadge, { buildStatus } from "@/components/StatusBadge";
 import { BuildOrigin, invocationTitle } from "@/components/BuildMeta";
 import { EmptyState, PageHeader, SearchInput } from "@/components/page";
 import {
@@ -12,6 +12,7 @@ import {
   timeAgo,
 } from "@/lib/format";
 import type { BuildStatus } from "@/types";
+import { Badge } from "@/shadcn/ui/badge";
 import { Button } from "@/shadcn/ui/button";
 import { Card, CardContent } from "@/shadcn/ui/card";
 import { Skeleton } from "@/shadcn/ui/skeleton";
@@ -36,39 +37,81 @@ const FILTERS: { key: Filter; label: string }[] = [
 ];
 
 export default function Builds() {
-  const { builds, total, hasMore, loadMore, loadingMore, loading, error } =
-    useLiveBuilds(50);
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tenantFilter = searchParams.get("tenant") || undefined;
+  const commitFilter = searchParams.get("commit") || undefined;
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
+  const {
+    builds,
+    total,
+    statusCounts,
+    hasMore,
+    loadMore,
+    loadingMore,
+    loading,
+    error,
+  } = useLiveBuilds(50, filter === "all" ? undefined : filter, {
+    tenant: tenantFilter,
+    commit: commitFilter,
+  });
 
-  const counts = useMemo(() => {
-    const byStatus: Record<string, number> = { all: builds.length };
-    for (const b of builds) byStatus[b.status] = (byStatus[b.status] ?? 0) + 1;
-    return byStatus;
-  }, [builds]);
+  const retainedTotal = statusCounts?.all ?? total;
+  const trimmedQuery = query.trim();
 
   const visible = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = trimmedQuery.toLowerCase();
+    if (!q) return builds;
     return builds.filter(
       (b) =>
-        (filter === "all" || b.status === filter) &&
-        (!q ||
-          b.invocation_id.toLowerCase().includes(q) ||
-          invocationTitle(b).toLowerCase().includes(q) ||
-          Object.values(b.metadata ?? {}).some((v) =>
-            v.toLowerCase().includes(q),
-          )),
+        b.invocation_id.toLowerCase().includes(q) ||
+        invocationTitle(b).toLowerCase().includes(q) ||
+        Object.values(b.metadata ?? {}).some((v) =>
+          v.toLowerCase().includes(q),
+        ),
     );
-  }, [builds, filter, query]);
+  }, [builds, trimmedQuery]);
+
+  const filterLabel =
+    FILTERS.find((item) => item.key === filter)?.label.toLowerCase() ?? "all";
 
   return (
     <div className="space-y-6">
       <PageHeader
         icon={HammerIcon}
         title="Builds"
-        description={`Every invocation that streamed to this BES · ${total.toLocaleString()} retained`}
+        description={`Every invocation that streamed to this BES · ${retainedTotal.toLocaleString()} retained`}
       />
+
+      {(tenantFilter || commitFilter) && (
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {tenantFilter && (
+            <Badge variant="secondary" className="font-mono">
+              tenant: {tenantFilter}
+            </Badge>
+          )}
+          {commitFilter && (
+            <Badge variant="secondary" className="font-mono">
+              commit: {commitFilter.slice(0, 12)}
+            </Badge>
+          )}
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-6 px-2 text-xs"
+            onClick={() => {
+              const next = new URLSearchParams(searchParams);
+              next.delete("tenant");
+              next.delete("commit");
+              setSearchParams(next);
+            }}
+          >
+            <XIcon className="size-3" />
+            Clear filters
+          </Button>
+        </div>
+      )}
 
       <Card className="gap-0 py-0">
         <div className="flex flex-col gap-3 border-b px-6 py-4 lg:flex-row lg:items-center lg:justify-between">
@@ -78,7 +121,9 @@ export default function Builds() {
                 <TabsTrigger key={key} value={key}>
                   {label}
                   <span className="text-muted-foreground tabular-nums">
-                    {counts[key] ?? 0}
+                    {(
+                      statusCounts?.[key] ?? (filter === key ? total : 0)
+                    ).toLocaleString()}
                   </span>
                 </TabsTrigger>
               ))}
@@ -102,9 +147,11 @@ export default function Builds() {
             <p className="px-6 py-6 text-sm text-destructive">{error}</p>
           ) : visible.length === 0 ? (
             <EmptyState icon={InboxIcon} title="No builds here">
-              {builds.length === 0
+              {retainedTotal === 0
                 ? "Point Bazel at this server with --bes_backend and builds show up live."
-                : "Nothing in the loaded builds matches this filter."}
+                : trimmedQuery
+                  ? `Nothing in the ${builds.length.toLocaleString()} loaded builds matches "${trimmedQuery}".`
+                  : `No ${filterLabel} builds in retained history.`}
             </EmptyState>
           ) : (
             <Table>
@@ -131,7 +178,7 @@ export default function Builds() {
                     }
                   >
                     <TableCell className="pl-6">
-                      <StatusBadge status={build.status} />
+                      <StatusBadge status={buildStatus(build)} />
                     </TableCell>
                     <TableCell className="max-w-sm">
                       <div className="truncate font-medium">
@@ -164,21 +211,24 @@ export default function Builds() {
             </Table>
           )}
         </CardContent>
-        {hasMore && !loading && (
+        {(hasMore || Boolean(trimmedQuery)) && !loading && (
           <div className="flex items-center justify-between border-t px-6 py-3 text-sm text-muted-foreground">
             <span className="tabular-nums">
-              {builds.length.toLocaleString()} of {total.toLocaleString()}{" "}
-              loaded
+              {trimmedQuery
+                ? `${visible.length.toLocaleString()} matches in ${builds.length.toLocaleString()} loaded of ${total.toLocaleString()} ${filter === "all" ? "retained" : filterLabel}`
+                : `${builds.length.toLocaleString()} of ${total.toLocaleString()} ${filter === "all" ? "retained" : filterLabel} loaded`}
             </span>
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={loadMore}
-              disabled={loadingMore}
-            >
-              {loadingMore && <Loader2Icon className="animate-spin" />}
-              Load more
-            </Button>
+            {hasMore && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={loadMore}
+                disabled={loadingMore}
+              >
+                {loadingMore && <Loader2Icon className="animate-spin" />}
+                Load more
+              </Button>
+            )}
           </div>
         )}
       </Card>

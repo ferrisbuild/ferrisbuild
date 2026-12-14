@@ -1,5 +1,103 @@
 # GitHub Actions
 
+FerrisRBE ships two composite GitHub Actions:
+
+- `github/setup`: configures opt-in Bazel Build Event Service (BES), remote cache, and remote execution on GitHub-hosted runners using short-lived GitHub Actions OIDC tokens with zero stored secrets.
+- `github/prepare`: checks out a repository onto a warm ARC runner (restoring a CRIU warm Bazel server generation).
+
+## Public repositories with `github/setup` (OIDC, zero secrets)
+
+Add a `try-import` line to the repository's `.bazelrc`:
+
+```text
+try-import %workspace%/.bazelrc.ferris
+```
+
+Each repository chooses which FerrisRBE features to enable through three boolean inputs (`"true"` or `"false"`):
+
+- `bes` (default `"true"`): writes `--bes_backend`, `--bes_instance_name`, `--bes_results_url`, and `--build_metadata`, appends the filtered link to `$GITHUB_STEP_SUMMARY` (when `write-summary: true`), and sets `outputs.builds-url`.
+- `remote-cache` (default `"false"`): writes `--remote_cache` and `--remote_instance_name`.
+- `remote-execution` (default `"false"`): writes `--remote_executor`; requires `remote-cache: true` (setting `remote-execution: true` without `remote-cache: true` fails with `::error::`).
+
+`--credential_helper` and `--credential_helper_cache_duration` are written whenever at least one of the three inputs is `"true"`. Setting all three to `"false"` writes an empty `.bazelrc.ferris` with `outputs.enabled=false` without requesting an OIDC token or downloading `ferris-cli`.
+
+### Example: BES only (default)
+
+```yaml
+name: Bazel (FerrisRBE BES)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ferrisbuild/ferrisrbe/github/setup@<version>
+        with:
+          tenant: gh-example-repo
+          version: <release-tag>
+          sha256: <archive-sha256>
+      - run: bazel test //...
+```
+
+By default `grpc-endpoint` is `grpcs://app.ferris.build`, `bes-url` defaults to `https://app.ferris.build`, and the OIDC audience defaults to `https://app.ferris.build`. Self-hosted deployments can override `grpc-endpoint`, `bes-url`, and `audience`.
+
+### Example: Remote cache + BES
+
+```yaml
+      - uses: ferrisbuild/ferrisrbe/github/setup@<version>
+        with:
+          tenant: gh-example-repo
+          version: <release-tag>
+          sha256: <archive-sha256>
+          remote-cache: true
+```
+
+### Example: Remote cache + remote execution + BES
+
+```yaml
+      - uses: ferrisbuild/ferrisrbe/github/setup@<version>
+        with:
+          tenant: gh-example-repo
+          version: <release-tag>
+          sha256: <archive-sha256>
+          bes: true
+          remote-cache: true
+          remote-execution: true
+```
+
+### How authentication works
+
+1. `github/setup` verifies the downloaded `ferris-cli` archive against `inputs.sha256` (or the release's `SHA256SUMS`) and installs a small credential-helper wrapper in `$RUNNER_TEMP/ferris-bin/`.
+2. Bazel invokes the wrapper (`ferris-cli credential-helper get --github-oidc --audience <aud>`), which requests a short-lived RS256 JWT from `ACTIONS_ID_TOKEN_REQUEST_URL` using `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, caches it in `$RUNNER_TEMP` with mode `0600`, renews it proactively 60 seconds before `exp`, and returns a Bazel 8/9 credential helper JSON payload with an RFC 3339 `expires` field.
+3. `ferris-server` verifies the JWT signature against GitHub's JWKS, checks `iss`, `aud`, `nbf`, `exp`, numeric `repository_id` and `repository_owner_id`, `event_name`, `ref`, and `job_workflow_ref`, and scopes the caller strictly to its tenant's Action Cache and CAS namespaces.
+4. When `bes` is `"true"`, every Bazel invocation prints its direct `--bes_results_url` link in the job logs, `outputs.builds-url` is populated, and `github/setup` appends a filtered link (`<bes-url>/builds?tenant=<tenant>&commit=<sha>`) to `$GITHUB_STEP_SUMMARY` so jobs that invoke `bazel` multiple times surface all of their builds in one place. When `bes` is `"false"`, no BES flags, `builds-url`, or Job Summary entries are emitted.
+
+### Trust levels and fork pull requests
+
+- **`push` / `workflow_dispatch` on the default branch (`Role::Client`):** reads and writes the tenant's Action Cache, reads and writes the tenant's isolated CAS, executes on the isolated public worker pool, and publishes BES.
+- **Same-repository `pull_request` (`Role::Developer` by default):** reads the tenant's Action Cache, uses remote execution and BES, and cannot call `UpdateActionResult` (so unreviewed PRs cannot poison the default branch's Action Cache).
+- **Fork `pull_request`:** GitHub Actions does not expose `ACTIONS_ID_TOKEN_REQUEST_URL` to fork pull requests. `github/setup` detects this, writes an empty `.bazelrc.ferris`, sets `outputs.enabled=false`, and exits `0` so the job runs cleanly on the GitHub-hosted runner without failing or touching secrets.
+
+### Security rules
+
+- **Never use `pull_request_target`:** both `github/setup` and `ferris-server` reject `pull_request_target` unconditionally (`PERMISSION_DENIED`). Untrusted fork code must never receive an OIDC token minted for the base repository.
+- **Never run warm or self-hosted ARC runners on `pull_request` or `pull_request_target` of a public repository:** keep warm runners (`github/prepare` below) strictly in a separate workflow triggered only by `on: push: branches: [main]` (and optionally `workflow_dispatch`), isolated from untrusted PR code.
+- **Action stdout/stderr in public BES:** when a tenant's BES view is published read-only, build logs and action stdout/stderr are public just like GitHub Actions logs. Never print secrets or tokens from build or test actions.
+
+---
+
+## Warm runners with `github/prepare` (ARC)
+
 A job on a warm runner (GitHub Actions Runner Controller, with the FerrisRBE
 runner image) uses `github/prepare` in place of `actions/checkout`.
 It is referenced remotely, by repository and version, because the job has no
@@ -10,7 +108,7 @@ jobs:
   build:
     runs-on: ferris-arm64
     steps:
-      - uses: xangcastle/ferrisrbe/github/prepare@<version>
+      - uses: ferrisbuild/ferrisrbe/github/prepare@<version>
         with:
           job-type: build
       - run: bazel build //...
@@ -41,3 +139,20 @@ workspace is the runner's `$GITHUB_WORKSPACE`, for example
 `/home/runner/_work/<repo>/<repo>`. When the warm-up names another path, the
 step fails, because a silent cold start would be worse. The variables the
 action reads are described in `ferris-runner --help`, under `prepare`.
+
+## Public read-only BES and log redaction
+
+When a repository in `FERRIS_GITHUB_OIDC_CONFIG` sets `"public_bes": true` (or
+its tenant is listed in `FERRIS_PUBLIC_BES_TENANTS`), anonymous visitors may
+browse that tenant's builds, targets, tests, timelines, inputs, profiles, and
+referenced action stdout/stderr blobs in read-only mode without signing in.
+Live WebSockets (`/api/ws`), worker listings, sandboxes, reports, MCP, and
+global CAS/blob endpoints remain authenticated.
+
+FerrisRBE redacts secret environment variables and URL userinfo in command
+lines, options, and `WorkspaceStatus` events (including GitHub Actions runtime
+variables such as `ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_RUNTIME_URL`, and
+`ACTIONS_CACHE_URL`). However, action `stdout` and `stderr` blobs published to
+a public tenant's BES are visible to anyone — just like public GitHub Actions
+job logs — so build and test actions in public repositories must never print
+secrets to stdout or stderr.

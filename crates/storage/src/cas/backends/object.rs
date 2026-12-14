@@ -147,6 +147,16 @@ impl ObjectStoreBackend {
         &self.prefix
     }
 
+    /// A backend on the same bucket and signer rooted at `<prefix><subprefix>/`.
+    pub fn child(&self, subprefix: &str) -> Self {
+        let mut child = Self::new(
+            self.store.clone(),
+            format!("{}{}", self.prefix, subprefix.trim_matches('/')),
+        );
+        child.signer = self.signer.clone();
+        child
+    }
+
     /// The Action Cache under the same prefix and client.
     pub fn action_cache(&self) -> ObjectActionCache {
         ObjectActionCache::new(self.store.clone(), self.prefix.clone())

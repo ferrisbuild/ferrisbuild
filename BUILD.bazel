@@ -86,9 +86,12 @@ rust_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":tls_roots",
+        "//crates/graph",
+        "//crates/report",
         "@rbe_crates//:anyhow",
         "@rbe_crates//:axum",
         "@rbe_crates//:base64",
+        "@rbe_crates//:chrono",
         "@rbe_crates//:futures",
         "@rbe_crates//:reqwest",
         "@rbe_crates//:serde",
@@ -123,8 +126,13 @@ rust_test(
 rust_test(
     name = "cli_test",
     crate = ":ferris-cli",
+    data = ["//github/setup:setup.sh"],
     edition = "2021",
+    env = {
+        "FERRIS_SETUP_SCRIPT": "$(rootpath //github/setup:setup.sh)",
+    },
     deps = [
+        "@rbe_crates//:axum",
         "@rbe_crates//:tempfile",
     ],
 )
@@ -139,17 +147,22 @@ rust_binary(
         ":tls_roots",
         "//crates/core",
         "//crates/proto",
+        "//crates/radicle",
+        "//crates/runner",
         "//crates/storage",
         "@rbe_crates//:anyhow",
+        "@rbe_crates//:axum",
         "@rbe_crates//:bytes",
         "@rbe_crates//:chrono",
         "@rbe_crates//:futures",
         "@rbe_crates//:libc",
+        "@rbe_crates//:prometheus",
         "@rbe_crates//:reqwest",
         "@rbe_crates//:serde",
         "@rbe_crates//:serde_json",
         "@rbe_crates//:tokio",
         "@rbe_crates//:tonic",
+        "@rbe_crates//:tracing-subscriber",
         "@rbe_crates//:zstd",
     ],
 )
@@ -166,19 +179,14 @@ rust_test(
 
 rust_binary(
     name = "ci",
-    srcs = glob(["src/ci/**/*.rs"]),
+    srcs = ["src/ci/main.rs"],
     crate_root = "src/ci/main.rs",
     edition = "2021",
     visibility = ["//visibility:public"],
     deps = [
-        ":tls_roots",
+        "//crates/radicle",
         "@rbe_crates//:anyhow",
-        "@rbe_crates//:futures",
-        "@rbe_crates//:reqwest",
-        "@rbe_crates//:serde",
-        "@rbe_crates//:serde_json",
         "@rbe_crates//:tokio",
-        "@rbe_crates//:tracing",
         "@rbe_crates//:tracing-subscriber",
     ],
 )
@@ -187,7 +195,9 @@ rust_test(
     name = "ci_test",
     crate = ":ci",
     edition = "2021",
-    deps = ["@rbe_crates//:axum"],
+    deps = [
+        "//crates/runner",
+    ],
 )
 
 rust_test(
@@ -233,6 +243,64 @@ rust_test(
         "@rbe_crates//:tokio",
         "@rbe_crates//:tonic",
         "@rbe_crates//:zstd",
+    ],
+)
+
+rust_test(
+    name = "graph_e2e_test",
+    srcs = ["tests/graph_e2e.rs"],
+    data = [
+        ":ferris-cli",
+        ":ferris-server",
+    ],
+    edition = "2021",
+    env = {
+        "RBE_CLI_BIN": "$(rootpath :ferris-cli)",
+        "RBE_SERVER_BIN": "$(rootpath :ferris-server)",
+        "RUST_COVERAGE_OBJECTS": "$(rootpath :ferris-cli) $(rootpath :ferris-server)",
+    },
+    tags = ["requires-network"],
+    deps = [
+        "@rbe_crates//:axum",
+        "@rbe_crates//:reqwest",
+        "@rbe_crates//:serde",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:tempfile",
+        "@rbe_crates//:tokio",
+    ],
+)
+
+rust_test(
+    name = "github_oidc_e2e_test",
+    srcs = ["tests/github_oidc_e2e.rs"],
+    data = [
+        ":ferris-cli",
+        ":ferris-server",
+        ":ferris-worker",
+        "//github/setup:setup.sh",
+    ],
+    edition = "2021",
+    env = {
+        "FERRIS_SETUP_SCRIPT": "$(rootpath //github/setup:setup.sh)",
+        "RBE_CLI_BIN": "$(rootpath :ferris-cli)",
+        "RBE_SERVER_BIN": "$(rootpath :ferris-server)",
+        "RBE_WORKER_BIN": "$(rootpath :ferris-worker)",
+        "RUST_COVERAGE_OBJECTS": "$(rootpath :ferris-server)",
+    },
+    tags = ["requires-network"],
+    deps = [
+        "//crates/core",
+        "//crates/proto",
+        "@rbe_crates//:axum",
+        "@rbe_crates//:jsonwebtoken",
+        "@rbe_crates//:prost",
+        "@rbe_crates//:prost-types",
+        "@rbe_crates//:reqwest",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:tempfile",
+        "@rbe_crates//:tokio",
+        "@rbe_crates//:tokio-stream",
+        "@rbe_crates//:tonic",
     ],
 )
 

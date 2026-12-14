@@ -9,9 +9,11 @@ rust_library(
     deps = [
         "//crates/core",
         "//crates/fleet",
+        "//crates/graph",
         "//crates/metrics",
         "//crates/proto",
         "//crates/proxy",
+        "//crates/report",
         "//crates/sandbox",
         "//crates/storage",
         "@rbe_crates//:anyhow",
@@ -54,5 +56,6 @@ rust_test(
         "@rbe_crates//:libc",
         "@rbe_crates//:tempfile",
         "@rbe_crates//:tower",
+        "@rbe_crates//:zstd",
     ],
 )

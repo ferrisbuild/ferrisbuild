@@ -161,12 +161,11 @@ pub fn jobs_for<'a>(
 mod tests {
     use super::*;
 
+    use rbe_runner::{Ended, Outcome};
     use serde_json::json;
 
     use crate::patch::report_under;
     use crate::run::tests::job;
-    use crate::run::Ended;
-    use crate::sandbox::Outcome;
 
     const HEAD: &str = "3a19cfd60289b3e8";
     const NODE: &str = "z6MkNode";

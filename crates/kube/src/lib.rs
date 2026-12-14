@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use bytes::Bytes;
 use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
@@ -46,6 +47,7 @@ fn read_template(path: &Path, kind: &str, container: &str) -> anyhow::Result<Val
 /// Minimal in-cluster Kubernetes API client.
 pub struct Kube {
     http: reqwest::Client,
+    stream_http: reqwest::Client,
     base: String,
     token: PathBuf,
 }
@@ -55,9 +57,14 @@ impl Kube {
         let host = std::env::var("KUBERNETES_SERVICE_HOST")?;
         let port = std::env::var("KUBERNETES_SERVICE_PORT").unwrap_or_else(|_| "443".into());
         let ca = std::fs::read(format!("{SERVICE_ACCOUNT_DIR}/ca.crt"))?;
+        let cert = reqwest::Certificate::from_pem(&ca)?;
         let http = reqwest::Client::builder()
-            .add_root_certificate(reqwest::Certificate::from_pem(&ca)?)
+            .add_root_certificate(cert.clone())
             .timeout(Duration::from_secs(5))
+            .build()?;
+        let stream_http = reqwest::Client::builder()
+            .add_root_certificate(cert)
+            .connect_timeout(Duration::from_secs(5))
             .build()?;
         let host = if host.contains(':') {
             format!("[{host}]")
@@ -66,6 +73,7 @@ impl Kube {
         };
         Ok(Self {
             http,
+            stream_http,
             base: format!("https://{host}:{port}"),
             token: PathBuf::from(format!("{SERVICE_ACCOUNT_DIR}/token")),
         })
@@ -74,11 +82,42 @@ impl Kube {
     /// A client of the API server at `base` that sends the token in the
     /// file `token`.
     pub fn at(base: String, token: PathBuf) -> Self {
+        let stream_http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap_or_default();
         Self {
             http: reqwest::Client::new(),
+            stream_http,
             base,
             token,
         }
+    }
+
+    /// `GET path` for an endpoint that answers raw bytes, such as a pod's log snapshot.
+    pub async fn bytes(&self, path: &str) -> anyhow::Result<(StatusCode, Bytes)> {
+        let token = tokio::fs::read_to_string(&self.token).await?;
+        let response = self
+            .http
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(token.trim())
+            .send()
+            .await?;
+        let status = response.status();
+        Ok((status, response.bytes().await?))
+    }
+
+    /// `GET path` for a long-lived text stream such as `pods/{id}/log?follow=true`,
+    /// using a client with only a connect timeout and no total body timeout.
+    pub async fn stream_text(&self, path: &str) -> anyhow::Result<reqwest::Response> {
+        let token = tokio::fs::read_to_string(&self.token).await?;
+        let response = self
+            .stream_http
+            .get(format!("{}{path}", self.base))
+            .bearer_auth(token.trim())
+            .send()
+            .await?;
+        Ok(response)
     }
 
     /// The projected token rotates, so it is read on every call.
@@ -115,7 +154,7 @@ impl Kube {
             .send()
             .await?;
         let status = response.status();
-        Ok((status, response.text().await.unwrap_or_default()))
+        Ok((status, response.text().await?))
     }
 }
 
@@ -146,5 +185,71 @@ mod tests {
 
         let (_dir, empty) = template(r#"{"spec":{"containers":[]}}"#);
         assert!(read_pod_template(&empty).is_err());
+    }
+
+    #[tokio::test]
+    async fn stream_text_survives_past_the_unary_timeout_and_bytes_keeps_raw_output() {
+        use axum::body::Body;
+        use axum::http::HeaderMap;
+        use axum::routing::get;
+        use axum::Router;
+        use futures::StreamExt;
+
+        let app = Router::new()
+            .route(
+                "/stream",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get("authorization").and_then(|v| v.to_str().ok()),
+                        Some("Bearer kube-token")
+                    );
+                    let stream = async_stream();
+                    Body::from_stream(stream)
+                }),
+            )
+            .route("/raw", get(|| async { vec![0xff_u8, b'a', b'b'] }));
+
+        fn async_stream() -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send {
+            futures::stream::unfold(0_u8, |step| async move {
+                match step {
+                    0 => Some((Ok(Bytes::from_static(b"chunk-1\n")), 1)),
+                    1 => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        Some((Ok(Bytes::from_static(b"chunk-2\n")), 2))
+                    }
+                    _ => None,
+                }
+            })
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "kube-token\n").unwrap();
+
+        let mut kube = Kube::at(base, token);
+        kube.http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(80))
+            .build()
+            .unwrap();
+
+        assert!(kube.text("/stream").await.is_err());
+
+        let response = kube.stream_text("/stream").await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let chunks: Vec<Bytes> = response
+            .bytes_stream()
+            .map(|item| item.unwrap())
+            .collect()
+            .await;
+        let combined: Vec<u8> = chunks.into_iter().flat_map(|c| c.to_vec()).collect();
+        assert_eq!(combined, b"chunk-1\nchunk-2\n");
+
+        let (status, raw) = kube.bytes("/raw").await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(&raw[..], &[0xff, b'a', b'b']);
     }
 }

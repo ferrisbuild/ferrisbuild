@@ -23,6 +23,7 @@ export interface BuildSummary {
   errors: string[];
   pattern: string[];
   metadata: Record<string, string>;
+  tenant?: string;
 }
 
 export interface Page<T> {
@@ -32,10 +33,19 @@ export interface Page<T> {
   loading?: boolean;
 }
 
+export interface BuildStatusCounts {
+  all: number;
+  in_progress: number;
+  success: number;
+  failure: number;
+  interrupted: number;
+}
+
 export interface BuildPage {
   builds: BuildSummary[];
   next_cursor?: string | null;
   total: number;
+  status_counts?: BuildStatusCounts;
 }
 
 export interface GlobalStats {
@@ -50,6 +60,101 @@ export interface GlobalStats {
   executed_actions?: number;
   cached_actions?: number;
   failed_actions: number;
+}
+
+export interface SkippedRecords {
+  total: number;
+  outside_window: number;
+  invalid_start_time: number;
+  non_terminal_status: number;
+}
+
+export interface NodeGroupReport {
+  nodegroup: string;
+  node_seconds: number;
+  node_hours: number;
+  cold_starts: number;
+  cold_starts_per_month: number;
+  hourly_rate?: number | null;
+  rate_source: string;
+  cost_dollars?: number | null;
+}
+
+export interface ActionCacheSavings {
+  unit: string;
+  saved_execution_hours?: number | null;
+  measured_hits?: number | null;
+  total_hits?: number | null;
+  unavailable_reason?: string | null;
+}
+
+export interface WarmBuildSavings {
+  unit: string;
+  saved_wall_hours?: number | null;
+  covered_warm_builds: number;
+  total_warm_builds: number;
+  comparable_jobs: number;
+  min_cold_samples: number;
+  unavailable_reason?: string | null;
+}
+
+export interface ExternalsSavings {
+  served_from_cache?: number | null;
+  coalesced?: number | null;
+  misses?: number | null;
+  saved_bytes?: number | null;
+  upstream_bytes?: number | null;
+  unavailable_reason?: string | null;
+}
+
+export interface SpotSavings {
+  savings_dollars?: number | null;
+  savings_percent?: number | null;
+  ondemand_cost_dollars?: number | null;
+  spot_cost_dollars?: number | null;
+  covered_node_hours: number;
+  total_node_hours: number;
+  unavailable_reason?: string | null;
+}
+
+export interface SavingsReport {
+  action_cache?: ActionCacheSavings | null;
+  warm_builds?: WarmBuildSavings | null;
+  externals?: ExternalsSavings | null;
+  spot_vs_ondemand?: SpotSavings | null;
+}
+
+export interface WindowReport {
+  source: string;
+  start: string;
+  end: string;
+  window_seconds: number;
+  work_scope: string;
+  node_scope: string;
+  in_progress_count: number;
+  skipped_records: SkippedRecords;
+  work_count: number;
+  successful_work_count: number;
+  total_minutes: number;
+  successful_minutes: number;
+  p50_duration_seconds?: number | null;
+  p90_duration_seconds?: number | null;
+  node_groups: NodeGroupReport[];
+  node_hours?: number | null;
+  cost_dollars?: number | null;
+  cost_per_success_minute?: number | null;
+  node_hours_per_work_hour?: number | null;
+  cold_starts?: number | null;
+  cold_starts_per_month?: number | null;
+  savings?: SavingsReport | null;
+}
+
+export interface InvoiceReport {
+  schema_version: number;
+  unit: "bazel_invocation" | "forge_job";
+  actual: WindowReport;
+  baseline?: WindowReport | null;
+  comparison?: unknown;
 }
 
 export interface BuildEvent {

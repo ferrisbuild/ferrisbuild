@@ -1,0 +1,5 @@
+server:
+  env:
+    FERRIS_BES_MAX_RETENTION_DAYS: "90"
+    FERRIS_BES_MAX_SIZE_GB: "120"
+    FERRIS_NODE_HOURLY_RATES: "ci-runners=0.2575,rbe-workers=0.312"

@@ -205,9 +205,12 @@ impl PullThroughCache {
                 self.metrics.record_proxy_coalesced();
                 let meta = singleflight::wait(rx)
                     .await
-                    .map_err(|e| ProxyError::Storage(e.to_string()))?;
+                    .map_err(|failure| follower_error(url, failure))?;
+                let size = meta.size;
                 self.index.record_download(&key);
-                self.open_committed(&key, meta, true).await
+                let served = self.open_committed(&key, meta, true).await?;
+                self.metrics.record_proxy_cache_hit_bytes(size);
+                Ok(served)
             }
         }
     }
@@ -245,6 +248,7 @@ impl PullThroughCache {
             Lookup::Fresh(meta) => {
                 if self.store.open_blob(&key).await?.is_some() {
                     self.metrics.record_proxy_hit(class.as_str());
+                    self.metrics.record_proxy_cache_hit_bytes(meta.size);
                     self.index.record_download(&key);
                     return Ok(meta);
                 }
@@ -255,6 +259,7 @@ impl PullThroughCache {
                 let pinned = expected.is_some_and(|hex| hex.eq_ignore_ascii_case(&meta.sha256_hex));
                 if pinned && self.store.open_blob(&key).await?.is_some() {
                     self.metrics.record_proxy_hit(class.as_str());
+                    self.metrics.record_proxy_cache_hit_bytes(meta.size);
                     self.index.record_download(&key);
                     return Ok(meta);
                 }
@@ -278,7 +283,8 @@ impl PullThroughCache {
                 self.metrics.record_proxy_coalesced();
                 let meta = singleflight::wait(rx)
                     .await
-                    .map_err(|e| ProxyError::Storage(e.to_string()))?;
+                    .map_err(|failure| follower_error(url, failure))?;
+                self.metrics.record_proxy_cache_hit_bytes(meta.size);
                 self.index.record_download(&key);
                 Ok(meta)
             }
@@ -304,6 +310,7 @@ impl PullThroughCache {
         }
         warn!(key, error = %error, "origin failed; serving the stale copy");
         self.metrics.record_proxy_hit("stale");
+        self.metrics.record_proxy_cache_hit_bytes(stale.size);
         Ok(stale)
     }
 
@@ -326,6 +333,7 @@ impl PullThroughCache {
         match self.store.open_blob(key).await {
             Ok(Some(file)) => {
                 self.metrics.record_proxy_hit(class.as_str());
+                self.metrics.record_proxy_cache_hit_bytes(meta.size);
                 self.index.record_download(key);
                 Some(Served::FromDisk {
                     meta,
@@ -363,6 +371,7 @@ impl PullThroughCache {
         }
         self.metrics
             .record_proxy_hit(classifier::classify(url).as_str());
+        self.metrics.record_proxy_cache_hit_bytes(meta.size);
         self.index.record_download(&key);
         Ok(Some(meta))
     }
@@ -390,7 +399,7 @@ impl PullThroughCache {
                     return self.open_committed(&key, meta, false).await;
                 }
                 Err(e) => {
-                    guard.fail(e.to_string());
+                    guard.fail(e.status_code(), e.to_string());
                     return Err(e);
                 }
             },
@@ -553,7 +562,7 @@ impl PullThroughCache {
             }
             Err(e) => {
                 warn!(key, error = %e, "upstream fetch failed");
-                guard.fail(e.to_string());
+                guard.fail(e.status_code(), e.to_string());
                 Err(e)
             }
         }
@@ -681,6 +690,23 @@ fn ecosystem_totals(items: &[ProxyEntrySnapshot]) -> Vec<EcosystemTotal> {
     let mut totals: Vec<EcosystemTotal> = totals.into_values().collect();
     totals.sort_by(|a, b| b.artifacts.cmp(&a.artifacts));
     totals
+}
+
+/// Rebuild a coalesced follower's error from the leader's failure status and
+/// message so followers surface the same HTTP status code as the leader.
+fn follower_error(url: &str, failure: singleflight::FetchFailure) -> ProxyError {
+    match failure.status {
+        400..=499 => ProxyError::UpstreamStatus {
+            status: failure.status,
+            url: url.to_string(),
+        },
+        502 => ProxyError::Upstream {
+            url: url.to_string(),
+            source: Box::new(std::io::Error::other(failure.message.to_string())),
+        },
+        504 => ProxyError::UpstreamTimeout(url.to_string()),
+        _ => ProxyError::Storage(failure.message.to_string()),
+    }
 }
 
 /// Whether `error` means the origin did not answer: a status of 500 or more, a
@@ -927,5 +953,265 @@ mod tests {
             .resolve(url, None, Some(&other), &HeaderMap::new())
             .await
             .is_ok_and(|m| m.sha256_hex == stale.sha256_hex));
+    }
+
+    #[tokio::test]
+    async fn cache_hit_bytes_counts_disk_resolve_cached_and_stale_but_not_misses() {
+        let (_d, cache) = cache_with_ttl(86_400).await;
+        let payload = "0123456789";
+        let url = origin(200, payload).await;
+
+        assert_eq!(
+            body_of(cache.get(&url).await.unwrap()).await,
+            payload.as_bytes()
+        );
+        let after_miss = cache.metrics.gather();
+        assert!(
+            after_miss.contains("rbe_proxy_upstream_bytes_total 10"),
+            "{after_miss}"
+        );
+        assert!(
+            after_miss.contains("rbe_proxy_cache_hit_bytes_total 0"),
+            "{after_miss}"
+        );
+
+        assert_eq!(
+            body_of(cache.get(&url).await.unwrap()).await,
+            payload.as_bytes()
+        );
+        cache
+            .resolve(&url, None, None, &HeaderMap::new())
+            .await
+            .unwrap();
+        assert!(cache.cached(&url, None).await.unwrap().is_some());
+
+        let stale_url = origin(503, "down").await;
+        put_stale(&cache, &stale_url, b"stale!").await;
+        assert_eq!(
+            body_of(cache.get(&stale_url).await.unwrap()).await,
+            b"stale!"
+        );
+
+        let after_hits = cache.metrics.gather();
+        assert!(
+            after_hits.contains("rbe_proxy_cache_hit_bytes_total 36"),
+            "{after_hits}"
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_coalesced_followers_record_cache_hit_bytes() {
+        use tokio::sync::Notify;
+
+        let (_d, cache) = cache_with_ttl(86_400).await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let started_handler = started.clone();
+        let release_handler = release.clone();
+        let app = Router::new().route(
+            "/{*path}",
+            get(move || {
+                let started = started_handler.clone();
+                let release = release_handler.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    "coalesced-body"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}/pkg-1.0.tar.gz");
+
+        let leader_cache = cache.clone();
+        let leader_url = url.clone();
+        let leader = tokio::spawn(async move {
+            leader_cache
+                .resolve(&leader_url, None, None, &HeaderMap::new())
+                .await
+                .unwrap()
+        });
+        started.notified().await;
+
+        let follower_cache = cache.clone();
+        let follower_url = url.clone();
+        let follower = tokio::spawn(async move {
+            follower_cache
+                .resolve(&follower_url, None, None, &HeaderMap::new())
+                .await
+                .unwrap()
+        });
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        release.notify_one();
+
+        let (leader_meta, follower_meta) = tokio::join!(leader, follower);
+        assert_eq!(leader_meta.unwrap().size, 14);
+        assert_eq!(follower_meta.unwrap().size, 14);
+
+        let exported = cache.metrics.gather();
+        assert!(
+            exported.contains("rbe_proxy_upstream_bytes_total 14"),
+            "{exported}"
+        );
+        assert!(
+            exported.contains("rbe_proxy_singleflight_coalesced_total 1"),
+            "{exported}"
+        );
+        assert!(
+            exported.contains("rbe_proxy_cache_hit_bytes_total 14"),
+            "{exported}"
+        );
+    }
+
+    async fn wait_for_coalesced(cache: &PullThroughCache) {
+        for _ in 0..200 {
+            if cache
+                .metrics
+                .gather()
+                .contains("rbe_proxy_singleflight_coalesced_total 1")
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("follower never coalesced onto the leader");
+    }
+
+    async fn gated_origin(
+        status: u16,
+    ) -> (
+        String,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Notify>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let hits_handler = hits.clone();
+        let started_handler = started.clone();
+        let release_handler = release.clone();
+        let app = Router::new().route(
+            "/{*path}",
+            get(move || {
+                let hits = hits_handler.clone();
+                let started = started_handler.clone();
+                let release = release_handler.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    release.notified().await;
+                    (axum::http::StatusCode::from_u16(status).unwrap(), "error")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (
+            format!("http://{addr}/sumdb/sum.golang.org/supported"),
+            hits,
+            started,
+            release,
+        )
+    }
+
+    async fn run_coalesced_get_failure(origin_status: u16, expected_status: u16) {
+        use std::sync::atomic::Ordering;
+
+        let (_d, cache) = cache_with_ttl(86_400).await;
+        let (url, hits, started, release) = gated_origin(origin_status).await;
+
+        let leader_cache = cache.clone();
+        let leader_url = url.clone();
+        let leader = tokio::spawn(async move {
+            leader_cache
+                .get(&leader_url)
+                .await
+                .err()
+                .expect("leader should fail")
+        });
+        started.notified().await;
+
+        let follower_cache = cache.clone();
+        let follower_url = url.clone();
+        let follower = tokio::spawn(async move {
+            follower_cache
+                .get(&follower_url)
+                .await
+                .err()
+                .expect("follower should fail")
+        });
+        wait_for_coalesced(&cache).await;
+        release.notify_one();
+
+        let (leader_err, follower_err) = tokio::join!(leader, follower);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(leader_err.unwrap().status_code(), expected_status);
+        assert_eq!(follower_err.unwrap().status_code(), expected_status);
+        assert!(matches!(
+            cache.index.get(&ProxyStore::cache_key(&url)).await,
+            Lookup::Miss
+        ));
+    }
+
+    async fn run_coalesced_resolve_failure(origin_status: u16, expected_status: u16) {
+        use std::sync::atomic::Ordering;
+
+        let (_d, cache) = cache_with_ttl(86_400).await;
+        let (url, hits, started, release) = gated_origin(origin_status).await;
+
+        let leader_cache = cache.clone();
+        let leader_url = url.clone();
+        let leader = tokio::spawn(async move {
+            leader_cache
+                .resolve(&leader_url, None, None, &HeaderMap::new())
+                .await
+                .unwrap_err()
+        });
+        started.notified().await;
+
+        let follower_cache = cache.clone();
+        let follower_url = url.clone();
+        let follower = tokio::spawn(async move {
+            follower_cache
+                .resolve(&follower_url, None, None, &HeaderMap::new())
+                .await
+                .unwrap_err()
+        });
+        wait_for_coalesced(&cache).await;
+        release.notify_one();
+
+        let (leader_err, follower_err) = tokio::join!(leader, follower);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(leader_err.unwrap().status_code(), expected_status);
+        assert_eq!(follower_err.unwrap().status_code(), expected_status);
+    }
+
+    #[tokio::test]
+    async fn coalesced_followers_preserve_upstream_not_found_status() {
+        run_coalesced_get_failure(404, 404).await;
+        run_coalesced_resolve_failure(404, 404).await;
+    }
+
+    #[tokio::test]
+    async fn coalesced_followers_preserve_upstream_gone_status() {
+        run_coalesced_get_failure(410, 410).await;
+    }
+
+    #[tokio::test]
+    async fn coalesced_followers_map_upstream_server_error_to_bad_gateway() {
+        run_coalesced_get_failure(503, 502).await;
+        run_coalesced_resolve_failure(503, 502).await;
     }
 }

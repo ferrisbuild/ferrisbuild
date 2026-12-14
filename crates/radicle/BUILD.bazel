@@ -1,0 +1,44 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "radicle",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "rbe_radicle",
+    edition = "2021",
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//:tls_roots",
+        "//crates/runner",
+        "@rbe_crates//:anyhow",
+        "@rbe_crates//:futures",
+        "@rbe_crates//:reqwest",
+        "@rbe_crates//:serde",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:tokio",
+        "@rbe_crates//:tracing",
+    ],
+)
+
+genquery(
+    name = "radicle_deps_graph",
+    expression = "deps(//crates/radicle:radicle)",
+    scope = ["//crates/radicle"],
+)
+
+rust_test(
+    name = "radicle_test",
+    crate = ":radicle",
+    data = [
+        ":BUILD.bazel",
+        ":radicle_deps_graph",
+    ],
+    edition = "2021",
+    env = {
+        "RADICLE_BUILD_FILE": "$(rootpath :BUILD.bazel)",
+        "RADICLE_DEPS_GRAPH": "$(rootpath :radicle_deps_graph)",
+    },
+    deps = [
+        "@rbe_crates//:axum",
+        "@rbe_crates//:tempfile",
+    ],
+)

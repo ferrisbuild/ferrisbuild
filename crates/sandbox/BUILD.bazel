@@ -9,13 +9,17 @@ rust_library(
     deps = [
         "//crates/core",
         "//crates/kube",
+        "//crates/metrics",
         "@rbe_crates//:anyhow",
+        "@rbe_crates//:bytes",
         "@rbe_crates//:chrono",
+        "@rbe_crates//:futures",
         "@rbe_crates//:reqwest",
         "@rbe_crates//:serde",
         "@rbe_crates//:serde_json",
         "@rbe_crates//:tokio",
         "@rbe_crates//:tracing",
+        "@rbe_crates//:uuid",
     ],
 )
 
@@ -42,7 +46,6 @@ rust_test(
     edition = "2021",
     deps = [
         "@rbe_crates//:axum",
-        "@rbe_crates//:futures",
         "@rbe_crates//:tempfile",
     ],
 )
