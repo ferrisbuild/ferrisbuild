@@ -290,6 +290,7 @@ rust_test(
     tags = ["requires-network"],
     deps = [
         "//crates/core",
+        "//crates/graph",
         "//crates/proto",
         "@rbe_crates//:axum",
         "@rbe_crates//:jsonwebtoken",
@@ -301,6 +302,33 @@ rust_test(
         "@rbe_crates//:tokio",
         "@rbe_crates//:tokio-stream",
         "@rbe_crates//:tonic",
+    ],
+)
+
+rust_test(
+    name = "warm_helper_e2e_test",
+    srcs = ["tests/warm_helper_e2e.rs"],
+    data = [
+        ":ferris-runner",
+        ":ferris-server",
+    ],
+    edition = "2021",
+    env = {
+        "RBE_SERVER_BIN": "$(rootpath :ferris-server)",
+        "RBE_SNAPSHOT_BIN": "$(rootpath :ferris-runner)",
+    },
+    tags = ["requires-network"],
+    deps = [
+        "//crates/bes",
+        "//crates/core",
+        "//crates/proto",
+        "@rbe_crates//:axum",
+        "@rbe_crates//:chrono",
+        "@rbe_crates//:prost-types",
+        "@rbe_crates//:reqwest",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:tempfile",
+        "@rbe_crates//:tokio",
     ],
 )
 

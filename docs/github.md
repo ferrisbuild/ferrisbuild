@@ -15,8 +15,8 @@ try-import %workspace%/.bazelrc.ferris
 
 Each repository chooses which FerrisRBE features to enable through three boolean inputs (`"true"` or `"false"`):
 
-- `bes` (default `"true"`): writes `--bes_backend`, `--bes_instance_name`, `--bes_results_url`, and `--build_metadata`, appends the filtered link to `$GITHUB_STEP_SUMMARY` (when `write-summary: true`), and sets `outputs.builds-url`.
-- `remote-cache` (default `"false"`): writes `--remote_cache` and `--remote_instance_name`.
+- `bes` (default `"true"`): writes `--bes_backend`, `--bes_instance_name`, `--bes_results_url`, `--bes_upload_mode=nowait_for_upload_complete`, and `--build_metadata` (using `github.event.pull_request.head.sha` as `COMMIT_SHA` on `pull_request` events), appends the filtered link to `$GITHUB_STEP_SUMMARY` (when `write-summary: true`), and sets `outputs.builds-url`.
+- `remote-cache` (default `"false"`): writes `--remote_cache`, `--remote_instance_name`, `--remote_download_minimal` (overridable via `remote-download-outputs: minimal|toplevel|all`), `--remote_cache_compression`, and `--jobs=64` (overridable via `jobs`, or `""` to keep Bazel's default). On 4-vCPU GitHub-hosted runners these defaults avoid serializing hundreds of uncompressed cache checks and intermediate downloads over 4 lanes while keeping local CPU-bound execution capped at host CPUs.
 - `remote-execution` (default `"false"`): writes `--remote_executor`; requires `remote-cache: true` (setting `remote-execution: true` without `remote-cache: true` fails with `::error::`).
 
 `--credential_helper` and `--credential_helper_cache_duration` are written whenever at least one of the three inputs is `"true"`. Setting all three to `"false"` writes an empty `.bazelrc.ferris` with `outputs.enabled=false` without requesting an OIDC token or downloading `ferris-cli`.
@@ -144,10 +144,18 @@ action reads are described in `ferris-runner --help`, under `prepare`.
 
 When a repository in `FERRIS_GITHUB_OIDC_CONFIG` sets `"public_bes": true` (or
 its tenant is listed in `FERRIS_PUBLIC_BES_TENANTS`), anonymous visitors may
-browse that tenant's builds, targets, tests, timelines, inputs, profiles, and
-referenced action stdout/stderr blobs in read-only mode without signing in.
-Live WebSockets (`/api/ws`), worker listings, sandboxes, reports, MCP, and
-global CAS/blob endpoints remain authenticated.
+browse that tenant's builds, targets, tests, dependency graphs (`/graph`,
+`/api/graphs*`), timelines, inputs, profiles, and referenced action
+stdout/stderr blobs in read-only mode without signing in.
+Live WebSockets (`/api/ws`), worker listings, sandboxes, reports, MCP, graph
+deletion (`DELETE /api/graphs/{workspace}`), and global CAS/blob endpoints
+remain unavailable to anonymous visitors and GitHub OIDC tokens. Default-branch (`push` / `workflow_dispatch` on `refs/heads/<default_branch>`)
+GitHub Actions OIDC tokens for `public_bes: true` repositories may publish
+snapshots strictly to their own tenant via `PUT /api/graphs/{workspace}`
+(`ferris-cli graph publish --github-oidc`), while pull-request tokens (even
+when `pr_role: "client"` is configured), release-tag pushes (`refs/tags/*` even
+when `allow_release_tags: true`), `public_bes: false` repositories, and every
+other HTTP route remain rejected with `403 Forbidden`.
 
 FerrisRBE redacts secret environment variables and URL userinfo in command
 lines, options, and `WorkspaceStatus` events (including GitHub Actions runtime

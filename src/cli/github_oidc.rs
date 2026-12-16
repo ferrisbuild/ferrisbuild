@@ -624,6 +624,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        let os = match std::env::consts::OS {
+            "linux" => "linux",
+            "macos" => "darwin",
+            other => panic!("unexpected os {other}"),
+        };
         let arch = match std::env::consts::ARCH {
             "aarch64" => "arm64",
             "x86_64" => "amd64",
@@ -631,7 +636,7 @@ mod tests {
         };
         let fixtures = dir.path().join("fixtures");
         std::fs::create_dir_all(&fixtures).unwrap();
-        let archive_name = format!("ferrisrbe-0.9.0-linux-{arch}.tar.gz");
+        let archive_name = format!("ferrisrbe-0.9.0-{os}-{arch}.tar.gz");
         let archive_path = fixtures.join(&archive_name);
         let tar_status = std::process::Command::new("tar")
             .args([

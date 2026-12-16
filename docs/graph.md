@@ -81,6 +81,8 @@ ferris-cli graph publish --dry-run
 | `--no-git` | `false` | Skip `git log` extraction |
 | `--no-modules` | `false` | Skip `bazel mod graph` extraction |
 | `--dry-run` | `false` | Extract, compress, and print metrics without uploading |
+| `--github-oidc` | `false` | Authenticate with a GitHub Actions OIDC JWT (default branch of `public_bes: true` repos) |
+| `--audience <url>` | `FERRIS_GITHUB_AUDIENCE` or `--api-url` origin | OIDC audience claim when `--github-oidc` is enabled |
 
 ## CI integration
 
@@ -101,13 +103,21 @@ publish-dependency-graph:
     - ferris-cli graph publish --workspace my-repo
 ```
 
-### GitHub Actions example
+### GitHub Actions example (OIDC, zero stored secrets)
+
+For repositories configured with `"public_bes": true` in
+`FERRIS_GITHUB_OIDC_CONFIG`, default-branch workflows may publish their own
+tenant's snapshot directly with `--github-oidc`:
 
 ```yaml
 name: Publish dependency graph
 on:
   push:
     branches: [main]
+
+permissions:
+  contents: read
+  id-token: write
 
 jobs:
   publish-graph:
@@ -117,11 +127,11 @@ jobs:
         with:
           fetch-depth: 0
       - name: Publish graph snapshot
-        env:
-          FERRIS_API_URL: ${{ vars.FERRIS_API_URL }}
-          FERRIS_TOKEN: ${{ secrets.FERRIS_TOKEN }}
-        run: ferris-cli graph publish --workspace my-repo
+        run: ferris-cli graph publish --api-url https://app.ferris.build --github-oidc
 ```
+
+For private or self-hosted instances using static tokens, export `FERRIS_TOKEN`
+(or `FERRIS_TOKEN_ENV`) instead of passing `--github-oidc`.
 
 Shallow clones (`fetch-depth: 1`) work, but 6-month commit churn will reflect
 only the fetched history.
@@ -148,12 +158,27 @@ All endpoints live under `/api/graphs` on the server HTTP listener:
   callers and operators may pass `?tenant=<name>` (or `?tenant=_shared` to
   target the shared namespace explicitly without colliding with a tenant
   literally named `shared`).
+  - When public BES tenants (`public_bes: true`) are configured, anonymous
+    `GET`/`HEAD` requests to `/api/graphs` and
+    `/api/graphs/{workspace}/{status,roots,children,parents,hotspots}` receive
+    a read-only `Principal` scoped strictly to those tenants; shared and
+    non-public tenants remain invisible (`404` / empty list), URL credentials
+    in snapshot warnings or errors are redacted, and internal storage error
+    messages are withheld from read-only callers.
 - **Writes (`PUT` / `DELETE`):**
   - `Role::Worker` credentials are rejected with `401 Unauthorized`.
   - Read-only tokens (`FERRIS_AUTH_READONLY_TOKENS`) are rejected with
     `403 Forbidden`.
   - Static client tokens (`Role::Client`) and OIDC developers
     (`Role::Developer`) resolve their target tenant via `Membership::resolve`.
+  - GitHub Actions OIDC JWTs are accepted **only** for
+    `PUT /api/graphs/{workspace}` when the token was minted for a `push` or
+    `workflow_dispatch` event directly on the configured `default_branch` of a
+    repository with `public_bes: true`; the target tenant is locked to that
+    repository's tenant. Pull-request JWTs (even when `pr_role: "client"` is
+    configured), release-tag pushes (`refs/tags/*` even when
+    `allow_release_tags: true`), `public_bes: false` repositories, `DELETE`,
+    and all other HTTP routes return `403 Forbidden`.
   - When `FERRIS_AUTH_ENABLED=false`, reads and writes operate in the shared
     namespace.
 

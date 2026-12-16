@@ -12,6 +12,7 @@
 //!   depth behind `auth_middleware`), and resolves the target tenant through
 //!   [`Membership::resolve`].
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::{
@@ -27,10 +28,11 @@ use serde::{Deserialize, Serialize};
 use tonic::Code;
 use tracing::error;
 
-use crate::api::{BesApiState, Caller};
+use crate::api::BesApiState;
 use crate::graph_store::{
     GraphLookup, GraphMeta, GraphStore, GraphStoreError, WorkspaceState, WorkspaceStatus,
 };
+use crate::redact;
 use rbe_core::principal::{Principal, Role};
 use rbe_core::tenant::{Membership, Tenant};
 use rbe_graph::{
@@ -40,6 +42,35 @@ use rbe_graph::{
 
 /// Optional SHA-256 checksum header verified against the compressed `zstd` body on `PUT`.
 pub const GRAPH_SHA256_HEADER: &str = "x-graph-sha256";
+
+const PUBLIC_GRAPH_LOAD_ERROR: &str = "failed to load graph snapshot";
+
+/// Extractor authorizing read-only graph endpoints (`GET`).
+///
+/// Captures both tenant [`Membership`] and whether the caller is read-only
+/// (including anonymous public BES visitors) so internal storage error details
+/// are sanitized before leaving the server.
+pub(crate) struct GraphReader {
+    membership: Membership,
+    readonly: bool,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for GraphReader {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let Some(principal) = parts.extensions.get::<Principal>() else {
+            return Ok(Self {
+                membership: Membership::Unscoped,
+                readonly: false,
+            });
+        };
+        Ok(Self {
+            membership: principal.membership.clone(),
+            readonly: principal.readonly,
+        })
+    }
+}
 
 /// Extractor authorizing mutating graph endpoints (`PUT` / `DELETE`).
 ///
@@ -274,7 +305,38 @@ fn parse_hotspot_sort(raw: Option<&str>) -> Result<HotspotSort, Response> {
     }
 }
 
-fn loading_response(meta: GraphMeta) -> Response {
+fn redact_optional_url_credentials(text: &mut Option<String>) {
+    if let Some(value) = text.as_mut() {
+        if let Cow::Owned(redacted) = redact::url_credentials(value) {
+            *value = redacted;
+        }
+    }
+}
+
+fn redact_meta(meta: &mut GraphMeta) {
+    redact_optional_url_credentials(&mut meta.summary.meta.warning);
+    redact_optional_url_credentials(&mut meta.summary.meta.modules_error);
+}
+
+fn sanitize_error_message(message: String, readonly: bool) -> String {
+    if readonly {
+        PUBLIC_GRAPH_LOAD_ERROR.to_string()
+    } else {
+        redact::url_credentials(&message).into_owned()
+    }
+}
+
+fn redact_status(status: &mut WorkspaceStatus, readonly: bool) {
+    if let Some(meta) = status.meta.as_mut() {
+        redact_meta(meta);
+    }
+    if let Some(error) = status.error.take() {
+        status.error = Some(sanitize_error_message(error, readonly));
+    }
+}
+
+fn loading_response(mut meta: GraphMeta) -> Response {
+    redact_meta(&mut meta);
     let body = GraphUnavailableResponse {
         state: WorkspaceState::Loading,
         tenant: meta.tenant.clone(),
@@ -290,13 +352,14 @@ fn loading_response(meta: GraphMeta) -> Response {
         .into_response()
 }
 
-fn error_state_response(meta: GraphMeta, message: String) -> Response {
+fn error_state_response(mut meta: GraphMeta, message: String, readonly: bool) -> Response {
+    redact_meta(&mut meta);
     let body = GraphUnavailableResponse {
         state: WorkspaceState::Error,
         tenant: meta.tenant.clone(),
         workspace: meta.workspace.clone(),
         meta,
-        error: Some(message),
+        error: Some(sanitize_error_message(message, readonly)),
     };
     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
@@ -313,9 +376,10 @@ fn map_query_error(err: GraphError) -> Response {
 
 async fn list_graphs_handler(
     State(state): State<Arc<BesApiState>>,
-    Caller(caller): Caller,
+    reader: GraphReader,
     Query(query): Query<TenantQuery>,
 ) -> Response {
+    let caller = &reader.membership;
     let store = match require_store(&state) {
         Ok(store) => store,
         Err(resp) => return resp,
@@ -343,7 +407,7 @@ async fn list_graphs_handler(
         None
     };
 
-    let workspaces = store.list_matching(|tenant| {
+    let mut workspaces = store.list_matching(|tenant| {
         if !caller.sees(tenant) {
             return false;
         }
@@ -352,6 +416,9 @@ async fn list_graphs_handler(
             None => true,
         }
     });
+    for status in &mut workspaces {
+        redact_status(status, reader.readonly);
+    }
     Json(GraphListResponse { workspaces }).into_response()
 }
 
@@ -508,7 +575,7 @@ async fn delete_graph_handler(
 
 async fn graph_status_handler(
     State(state): State<Arc<BesApiState>>,
-    Caller(caller): Caller,
+    reader: GraphReader,
     Path(workspace): Path<String>,
     Query(query): Query<TenantQuery>,
 ) -> Response {
@@ -519,18 +586,24 @@ async fn graph_status_handler(
     if let Err(err) = validate_workspace_name(&workspace) {
         return (StatusCode::BAD_REQUEST, err.to_string()).into_response();
     }
-    let tenant = match resolve_read_tenant(&caller, store, &workspace, query.tenant.as_deref()) {
+    let tenant = match resolve_read_tenant(
+        &reader.membership,
+        store,
+        &workspace,
+        query.tenant.as_deref(),
+    ) {
         Ok(tenant) => tenant,
         Err(resp) => return resp,
     };
-    let status = store.status_or_load(&tenant, &workspace);
+    let mut status = store.status_or_load(&tenant, &workspace);
+    redact_status(&mut status, reader.readonly);
     sync_metrics(&state, store);
     Json(status).into_response()
 }
 
 async fn graph_roots_handler(
     State(state): State<Arc<BesApiState>>,
-    Caller(caller): Caller,
+    reader: GraphReader,
     Path(workspace): Path<String>,
     Query(params): Query<RootsParams>,
 ) -> Response {
@@ -545,14 +618,21 @@ async fn graph_roots_handler(
         Ok(kind) => kind,
         Err(resp) => return resp,
     };
-    let tenant = match resolve_read_tenant(&caller, store, &workspace, params.tenant.as_deref()) {
+    let tenant = match resolve_read_tenant(
+        &reader.membership,
+        store,
+        &workspace,
+        params.tenant.as_deref(),
+    ) {
         Ok(tenant) => tenant,
         Err(resp) => return resp,
     };
     match store.get_or_load(&tenant, &workspace) {
         GraphLookup::NotFound => StatusCode::NOT_FOUND.into_response(),
         GraphLookup::Loading { meta } => loading_response(meta),
-        GraphLookup::Error { meta, message } => error_state_response(meta, message),
+        GraphLookup::Error { meta, message } => {
+            error_state_response(meta, message, reader.readonly)
+        }
         GraphLookup::Ready { index, .. } => {
             let req = RootsQuery {
                 graph,
@@ -572,25 +652,25 @@ async fn graph_roots_handler(
 
 async fn graph_children_handler(
     State(state): State<Arc<BesApiState>>,
-    Caller(caller): Caller,
+    reader: GraphReader,
     Path(workspace): Path<String>,
     Query(params): Query<NeighborsParams>,
 ) -> Response {
-    graph_neighbors_handler(state, caller, workspace, params, false).await
+    graph_neighbors_handler(state, reader, workspace, params, false).await
 }
 
 async fn graph_parents_handler(
     State(state): State<Arc<BesApiState>>,
-    Caller(caller): Caller,
+    reader: GraphReader,
     Path(workspace): Path<String>,
     Query(params): Query<NeighborsParams>,
 ) -> Response {
-    graph_neighbors_handler(state, caller, workspace, params, true).await
+    graph_neighbors_handler(state, reader, workspace, params, true).await
 }
 
 async fn graph_neighbors_handler(
     state: Arc<BesApiState>,
-    caller: Membership,
+    reader: GraphReader,
     workspace: String,
     params: NeighborsParams,
     parents: bool,
@@ -618,14 +698,21 @@ async fn graph_neighbors_handler(
         Ok(kind) => kind,
         Err(resp) => return resp,
     };
-    let tenant = match resolve_read_tenant(&caller, store, &workspace, params.tenant.as_deref()) {
+    let tenant = match resolve_read_tenant(
+        &reader.membership,
+        store,
+        &workspace,
+        params.tenant.as_deref(),
+    ) {
         Ok(tenant) => tenant,
         Err(resp) => return resp,
     };
     match store.get_or_load(&tenant, &workspace) {
         GraphLookup::NotFound => StatusCode::NOT_FOUND.into_response(),
         GraphLookup::Loading { meta } => loading_response(meta),
-        GraphLookup::Error { meta, message } => error_state_response(meta, message),
+        GraphLookup::Error { meta, message } => {
+            error_state_response(meta, message, reader.readonly)
+        }
         GraphLookup::Ready { index, .. } => {
             let req = NeighborsQuery {
                 label: label.to_string(),
@@ -649,7 +736,7 @@ async fn graph_neighbors_handler(
 
 async fn graph_hotspots_handler(
     State(state): State<Arc<BesApiState>>,
-    Caller(caller): Caller,
+    reader: GraphReader,
     Path(workspace): Path<String>,
     Query(params): Query<HotspotsParams>,
 ) -> Response {
@@ -668,14 +755,21 @@ async fn graph_hotspots_handler(
         Ok(sort) => sort,
         Err(resp) => return resp,
     };
-    let tenant = match resolve_read_tenant(&caller, store, &workspace, params.tenant.as_deref()) {
+    let tenant = match resolve_read_tenant(
+        &reader.membership,
+        store,
+        &workspace,
+        params.tenant.as_deref(),
+    ) {
         Ok(tenant) => tenant,
         Err(resp) => return resp,
     };
     match store.get_or_load(&tenant, &workspace) {
         GraphLookup::NotFound => StatusCode::NOT_FOUND.into_response(),
         GraphLookup::Loading { meta } => loading_response(meta),
-        GraphLookup::Error { meta, message } => error_state_response(meta, message),
+        GraphLookup::Error { meta, message } => {
+            error_state_response(meta, message, reader.readonly)
+        }
         GraphLookup::Ready { index, .. } => {
             let req = HotspotsQuery {
                 of,
@@ -1336,6 +1430,270 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn public_anonymous_principal_isolates_tenants_redacts_urls_and_hides_storage_errors() {
+        let (dir, router, store, _metrics) = test_api_with_store(None).await;
+
+        let parsed = parse_bazel_query(Cursor::new(
+            r#"{"type":"SOURCE_FILE","sourceFile":{"name":"//lib:core.rs"}}
+{"type":"RULE","rule":{"name":"//lib:core","ruleClass":"rust_library","ruleInput":["//lib:core.rs"]}}
+{"type":"RULE","rule":{"name":"//app:bin","ruleClass":"rust_binary","ruleInput":["//lib:core"]}}
+"#,
+        ))
+        .unwrap();
+        let meta = SnapshotMeta {
+            workspace: "rules-vite".to_string(),
+            commit: Some("abc1234".to_string()),
+            branch: Some("main".to_string()),
+            generated_at: "2026-12-14T00:00:00Z".to_string(),
+            git_available: false,
+            warning: Some(
+                "partial query fetching https://ci-bot:super-secret-pass@git.internal/org/repo.git"
+                    .to_string(),
+            ),
+            modules_error: Some(
+                "mod graph failed against https://token-only-secret@bcr.internal/modules"
+                    .to_string(),
+            ),
+            bazel_query_ms: 10,
+            git_log_ms: 0,
+            mod_graph_ms: 2,
+        };
+        let pub_snap = build_snapshot(parsed, Vec::new(), None, meta).unwrap();
+        let pub_encoded = encode_zstd(&pub_snap).unwrap();
+
+        let (shared_bytes, shared_sha) = sample_snapshot_zstd("internal-mono", 2);
+        let (priv_bytes, priv_sha) = sample_snapshot_zstd("private-repo", 1);
+
+        let public_tenant = Tenant::parse("gh-rules-vite").unwrap();
+        let private_tenant = Tenant::parse("gh-private").unwrap();
+        let operator = make_principal(Role::Developer, Membership::Operator, false);
+        let anonymous = Principal {
+            role: Role::ReadOnly,
+            name: "public:anonymous".to_string(),
+            membership: Membership::Of(vec![public_tenant.clone()]),
+            sandboxes: false,
+            readonly: true,
+            issuer: rbe_core::principal::IssuerKind::Primary,
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+        };
+
+        assert_eq!(
+            send(
+                &router,
+                Method::PUT,
+                "/api/graphs/rules-vite?tenant=gh-rules-vite",
+                pub_encoded.bytes.clone(),
+                Some(operator.clone()),
+                Some(&pub_encoded.sha256),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                &router,
+                Method::PUT,
+                "/api/graphs/internal-mono",
+                shared_bytes,
+                Some(operator.clone()),
+                Some(&shared_sha),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(
+                &router,
+                Method::PUT,
+                "/api/graphs/private-repo?tenant=gh-private",
+                priv_bytes,
+                Some(operator.clone()),
+                Some(&priv_sha),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        let list_resp = send(
+            &router,
+            Method::GET,
+            "/api/graphs",
+            Vec::new(),
+            Some(anonymous.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = axum::body::to_bytes(list_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let list_text = String::from_utf8_lossy(&list_bytes);
+        assert!(
+            !list_text.contains("super-secret-pass") && !list_text.contains("token-only-secret"),
+            "credentials leaked in /api/graphs: {list_text}"
+        );
+        assert!(list_text.contains("ci-bot:<redacted>@git.internal"));
+        assert!(list_text.contains("<redacted>@bcr.internal"));
+        let list: GraphListResponse = serde_json::from_slice(&list_bytes).unwrap();
+        assert_eq!(list.workspaces.len(), 1);
+        assert_eq!(list.workspaces[0].tenant, "gh-rules-vite");
+        assert_eq!(list.workspaces[0].workspace, "rules-vite");
+
+        for blocked_filter in [
+            "/api/graphs?tenant=_shared",
+            "/api/graphs?tenant=gh-private",
+        ] {
+            let resp = send(
+                &router,
+                Method::GET,
+                blocked_filter,
+                Vec::new(),
+                Some(anonymous.clone()),
+                None,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let filtered: GraphListResponse = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(
+                filtered.workspaces.is_empty(),
+                "anonymous {blocked_filter} must return empty list"
+            );
+        }
+
+        for not_found_uri in [
+            "/api/graphs/internal-mono/roots",
+            "/api/graphs/internal-mono/roots?tenant=_shared",
+            "/api/graphs/internal-mono/status?tenant=_shared",
+            "/api/graphs/internal-mono/children?label=//lib:core",
+            "/api/graphs/internal-mono/parents?label=//lib:core",
+            "/api/graphs/internal-mono/hotspots",
+            "/api/graphs/private-repo/roots",
+            "/api/graphs/private-repo/roots?tenant=gh-private",
+            "/api/graphs/private-repo/status?tenant=gh-private",
+        ] {
+            let resp = send(
+                &router,
+                Method::GET,
+                not_found_uri,
+                Vec::new(),
+                Some(anonymous.clone()),
+                None,
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "anonymous {not_found_uri} must return 404"
+            );
+        }
+
+        assert_eq!(
+            send(
+                &router,
+                Method::PUT,
+                "/api/graphs/rules-vite?tenant=gh-rules-vite",
+                pub_encoded.bytes,
+                Some(anonymous.clone()),
+                Some(&pub_encoded.sha256),
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                &router,
+                Method::DELETE,
+                "/api/graphs/rules-vite?tenant=gh-rules-vite",
+                Vec::new(),
+                Some(anonymous.clone()),
+                None,
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let snap_path = dir
+            .path()
+            .join("graphs")
+            .join("gh-rules-vite")
+            .join("rules-vite")
+            .join("latest.snap.zst");
+        std::fs::remove_file(&snap_path).unwrap();
+
+        let store2 = GraphStore::new(
+            GraphStoreConfig {
+                root_dir: dir.path().join("graphs"),
+                max_memory_bytes: 256 * 1024 * 1024,
+                max_workspaces_per_tenant: 32,
+                max_concurrent_builds: 2,
+            },
+            None,
+        );
+        store2.sync_from_disk().await.unwrap();
+        let bes_cfg2 = BesConfig {
+            data_dir: dir.path().join("bes2"),
+            max_retention_days: None,
+            max_size_bytes: None,
+            retention_interval: std::time::Duration::from_secs(3600),
+        };
+        let storage2 = BesStorage::new(bes_cfg2.clone()).await.unwrap();
+        let router2 = BesApi::new(storage2, bes_cfg2)
+            .with_graph_store(Arc::clone(&store2))
+            .router();
+
+        let notify = store2.reload_notifier();
+        let notified = notify.notified();
+        let first = send(
+            &router2,
+            Method::GET,
+            "/api/graphs/rules-vite/roots",
+            Vec::new(),
+            Some(anonymous.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+        notified.await;
+
+        let err_status = send(
+            &router2,
+            Method::GET,
+            "/api/graphs/rules-vite/status",
+            Vec::new(),
+            Some(anonymous.clone()),
+            None,
+        )
+        .await;
+        assert_eq!(err_status.status(), StatusCode::OK);
+        let err_bytes = axum::body::to_bytes(err_status.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let err_text = String::from_utf8_lossy(&err_bytes);
+        assert!(
+            !err_text.contains(dir.path().to_str().unwrap()),
+            "local filesystem path leaked to anonymous caller: {err_text}"
+        );
+        let parsed_status: WorkspaceStatus = serde_json::from_slice(&err_bytes).unwrap();
+        assert_eq!(parsed_status.state, WorkspaceState::Error);
+        assert_eq!(
+            parsed_status.error.as_deref(),
+            Some("failed to load graph snapshot")
+        );
+
+        let _ = (store, private_tenant);
     }
 
     #[tokio::test]

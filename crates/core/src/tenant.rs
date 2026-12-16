@@ -57,6 +57,18 @@ impl Tenant {
         valid.then(|| Self(Arc::from(name)))
     }
 
+    /// Parses `name` as [`Tenant::shared`] only when `name` is empty, or as a
+    /// named tenant via [`Self::parse`]; returns `None` for any non-empty
+    /// invalid tenant name so callers fail closed instead of falling back to
+    /// the shared namespace.
+    pub fn parse_optional(name: &str) -> Option<Self> {
+        if name.is_empty() {
+            Some(Self::shared())
+        } else {
+            Self::parse(name)
+        }
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

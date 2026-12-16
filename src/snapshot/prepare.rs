@@ -590,6 +590,13 @@ fn prepare_in(
     ))
 }
 
+fn generation_checkout_dir(scratch: &Path) -> Option<String> {
+    std::fs::read_to_string(scratch.join("repo_root"))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::fs::read_to_string(scratch.join("workspace")).ok())
+}
+
 /// `ferris-runner prepare`: the job checked out and its bazelrc written; prints
 /// the shell commands the job's shell evaluates (`eval "$(ferris-runner prepare)"`).
 /// `ferris-runner prepare --print`: the job this environment describes.
@@ -617,7 +624,7 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| Path::new("/scratch").to_path_buf());
             let workspace = workspace(
-                std::fs::read_to_string(scratch.join("workspace")).ok(),
+                generation_checkout_dir(&scratch),
                 var("FERRIS_WORKSPACE"),
                 &home,
                 &job.repo_url,
@@ -640,8 +647,11 @@ pub(crate) fn run(args: &[String]) -> Result<()> {
             Ok(())
         }
         [command] if command == "checkout" => {
+            let scratch = var("FERRIS_SCRATCH")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| Path::new("/scratch").to_path_buf());
             let workspace = workspace(
-                std::fs::read_to_string("/scratch/workspace").ok(),
+                generation_checkout_dir(&scratch),
                 var("FERRIS_WORKSPACE"),
                 &var("HOME").context("HOME is not set")?,
                 &job.repo_url,
@@ -1208,5 +1218,33 @@ path = "outside/any/override"
 
         let error = Job::detect(env(&[("JOB_NAME", "build")])).unwrap_err();
         assert!(error.to_string().contains("REPO_URL"), "{error}");
+    }
+
+    #[test]
+    fn generation_checkout_dir_prefers_repo_root_over_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("workspace"),
+            "/home/runner/_work/app/app/e2e/web\n",
+        )
+        .unwrap();
+        assert_eq!(
+            generation_checkout_dir(dir.path()).as_deref(),
+            Some("/home/runner/_work/app/app/e2e/web\n")
+        );
+        std::fs::write(dir.path().join("repo_root"), "/home/runner/_work/app/app\n").unwrap();
+        assert_eq!(
+            generation_checkout_dir(dir.path()).as_deref(),
+            Some("/home/runner/_work/app/app\n")
+        );
+        assert_eq!(
+            workspace(
+                generation_checkout_dir(dir.path()),
+                Some("/fallback".to_string()),
+                "/home/runner",
+                "https://github.com/example/app",
+            ),
+            PathBuf::from("/home/runner/_work/app/app")
+        );
     }
 }

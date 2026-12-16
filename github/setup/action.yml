@@ -29,9 +29,17 @@ inputs:
     required: false
     default: "true"
   remote-cache:
-    description: Enable --remote_cache and --remote_instance_name ("true" or "false").
+    description: Enable --remote_cache, --remote_instance_name, --remote_download_minimal (configurable via remote-download-outputs), --remote_cache_compression, and --jobs ("true" or "false").
     required: false
     default: "false"
+  remote-download-outputs:
+    description: Remote cache download mode when remote-cache is true ("minimal", "toplevel", or "all").
+    required: false
+    default: minimal
+  jobs:
+    description: Bazel --jobs value when remote-cache is true (positive integer, or empty to leave Bazel's default).
+    required: false
+    default: "64"
   remote-execution:
     description: Enable --remote_executor ("true" or "false"); requires remote-cache to be true.
     required: false
@@ -68,6 +76,10 @@ inputs:
     description: Append the filtered BES builds link to GITHUB_STEP_SUMMARY when bes is true.
     required: false
     default: "true"
+  job-name:
+    description: Override JOB_NAME build metadata (defaults to GITHUB_JOB; align with github/prepare in matrix jobs).
+    required: false
+    default: ""
 outputs:
   enabled:
     description: Whether FerrisRBE OIDC credentials were configured ("true" or "false").
@@ -89,6 +101,8 @@ runs:
         FERRIS_SETUP_BES_URL: ${{ inputs.bes-url }}
         FERRIS_SETUP_BES: ${{ inputs.bes }}
         FERRIS_SETUP_REMOTE_CACHE: ${{ inputs.remote-cache }}
+        FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS: ${{ inputs.remote-download-outputs }}
+        FERRIS_SETUP_JOBS: ${{ inputs.jobs }}
         FERRIS_SETUP_REMOTE_EXEC: ${{ inputs.remote-execution }}
         FERRIS_SETUP_AUDIENCE: ${{ inputs.audience }}
         FERRIS_SETUP_VERSION: ${{ inputs.version }}
@@ -98,4 +112,6 @@ runs:
         FERRIS_SETUP_BAZELRC: ${{ inputs.bazelrc }}
         FERRIS_SETUP_CACHE_DURATION: ${{ inputs.credential-cache-duration }}
         FERRIS_SETUP_WRITE_SUMMARY: ${{ inputs.write-summary }}
+        FERRIS_SETUP_JOB_NAME: ${{ inputs.job-name }}
+        FERRIS_SETUP_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: exec bash "${GITHUB_ACTION_PATH}/setup.sh"

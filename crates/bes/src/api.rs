@@ -34,7 +34,7 @@ use crate::models::{BuildListItem, BuildStatus, HealthResponse, TargetExecutionS
 use crate::profile::ProfileLookup;
 use crate::storage::{BesStorage, DEFAULT_PAGE_SIZE};
 use crate::warm::{warm_profiles, WarmQuery};
-use rbe_core::principal::Principal;
+use rbe_core::principal::{Principal, Role};
 use rbe_core::tenant::{Membership, Tenant};
 use rbe_core::types::DigestInfo;
 use rbe_core::warm_protocol::warm_image_label;
@@ -49,6 +49,10 @@ use rbe_report::{
 use rbe_sandbox::sandbox::{LogFollow, Reach, SandboxError, SandboxRequest, Sandboxes};
 use rbe_storage::cas::backends::ObjectStoreBackend;
 use rbe_storage::cas::{CasBackend, CasStore, SharedCasBackend};
+
+/// Predicate reporting whether `tenant` is currently blocked by the live
+/// kill switch.
+pub type TenantDisabledFn = Arc<dyn Fn(&Tenant) -> bool + Send + Sync>;
 
 /// Shared state of the BES API handlers.
 #[derive(Clone)]
@@ -81,6 +85,9 @@ pub struct BesApiState {
     pub sandboxes: Option<Arc<Sandboxes>>,
     /// Backs /api/graphs/*.
     pub graph_store: Option<Arc<GraphStore>>,
+    /// Live per-tenant kill switch enforced on warm endpoints and tenant CAS
+    /// blob routes.
+    pub tenant_disabled: Option<TenantDisabledFn>,
 }
 
 /// BES REST API server.
@@ -108,8 +115,17 @@ impl BesApi {
                 leases: Arc::default(),
                 sandboxes: None,
                 graph_store: None,
+                tenant_disabled: None,
             }),
         }
+    }
+
+    /// Configures a live per-tenant kill switch for warm image and tenant CAS
+    /// endpoints.
+    pub fn with_tenant_disabled(mut self, disabled: TenantDisabledFn) -> Self {
+        let state = Arc::make_mut(&mut self.state);
+        state.tenant_disabled = Some(disabled);
+        self
     }
 
     /// Supplies the current spot and on-demand price gauges to reports.
@@ -580,6 +596,27 @@ async fn warm_profiles_handler(
     )
 }
 
+fn is_tenant_disabled(state: &BesApiState, tenant: &Tenant) -> bool {
+    state
+        .tenant_disabled
+        .as_ref()
+        .is_some_and(|check| check(tenant))
+}
+
+fn is_readonly_caller(principal: Option<&Principal>) -> bool {
+    principal.is_some_and(|p| p.readonly || p.role == Role::ReadOnly)
+}
+
+fn single_named_tenant(principal: Option<&Principal>) -> Option<&Tenant> {
+    let Membership::Of(tenants) = &principal?.membership else {
+        return None;
+    };
+    match tenants.as_slice() {
+        [tenant] if !tenant.is_shared() => Some(tenant),
+        _ => None,
+    }
+}
+
 /// Leases a warm profile the caller may see to one of its producers
 /// ([`crate::lease`]).
 async fn warm_lease_handler(
@@ -588,6 +625,14 @@ async fn warm_lease_handler(
     principal: Option<axum::Extension<Principal>>,
     Json(request): Json<LeaseRequest>,
 ) -> impl IntoResponse {
+    if is_readonly_caller(principal.as_ref().map(|p| &p.0)) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if let Some(tenant) = single_named_tenant(principal.as_ref().map(|p| &p.0)) {
+        if is_tenant_disabled(&state, tenant) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     if request.producer.is_empty() {
         return (StatusCode::BAD_REQUEST, "producer is required").into_response();
     }
@@ -601,7 +646,14 @@ async fn warm_lease_handler(
     let eligible: Vec<_> = profiles
         .profiles
         .iter()
-        .filter(|p| caller.sees(&p.tenant) && fits(p, &request.repos, &request.cache_dir))
+        .filter(|p| {
+            let Some(tenant) = Tenant::parse_optional(&p.tenant) else {
+                return false;
+            };
+            caller.sees(&p.tenant)
+                && !is_tenant_disabled(&state, &tenant)
+                && fits(p, &request.repos, &request.cache_dir)
+        })
         .cloned()
         .collect();
     let caller_name = principal.map(|p| p.0.name).unwrap_or_default();
@@ -887,16 +939,18 @@ async fn warm_image_handler(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
+    let visible = |tenant_name: &str| {
+        let Some(tenant) = Tenant::parse_optional(tenant_name) else {
+            return false;
+        };
+        caller.sees(tenant_name) && !is_tenant_disabled(&state, &tenant)
+    };
     let served = state
         .leases
-        .image_for(&profiles, &query.job, query.repo.as_deref(), |tenant| {
-            caller.sees(tenant)
-        })
+        .image_for(&profiles, &query.job, query.repo.as_deref(), visible)
         .or_else(|| {
             let repo = query.repo.as_deref().filter(|_| query.fallback)?;
-            state
-                .leases
-                .any_image_for(&profiles, repo, |tenant| caller.sees(tenant))
+            state.leases.any_image_for(&profiles, repo, visible)
         });
     match served {
         Some(image) => Json(image).into_response(),
@@ -1185,20 +1239,55 @@ struct BlobUrls {
     urls: Vec<BlobUrl>,
 }
 
-/// URLs that read shared-namespace CAS blobs straight from S3, so a platform
-/// client downloading gigabytes, such as a warm image, does not pull them
-/// through this server. Restricted to platform callers (`sees_platform`):
-/// tenant-scoped credentials receive `403`.
+enum BlobStoreTarget {
+    Shared(Arc<ObjectStoreBackend>),
+    Tenant {
+        remote: Arc<ObjectStoreBackend>,
+        writer: SharedCasBackend,
+    },
+}
+
+async fn resolve_blob_store(
+    state: &BesApiState,
+    caller: &Membership,
+    principal: Option<&Principal>,
+) -> Result<BlobStoreTarget, StatusCode> {
+    if caller.sees_platform() {
+        return state
+            .blob_store
+            .clone()
+            .map(BlobStoreTarget::Shared)
+            .ok_or(StatusCode::NOT_IMPLEMENTED);
+    }
+    let tenant = single_named_tenant(principal).ok_or(StatusCode::FORBIDDEN)?;
+    if is_tenant_disabled(state, tenant) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let cas = state.cas.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+    let (remote, writer) = cas
+        .public_blob_store_for_tenant(tenant)
+        .await
+        .ok_or(StatusCode::FORBIDDEN)?;
+    Ok(BlobStoreTarget::Tenant { remote, writer })
+}
+
+/// URLs that read CAS blobs straight from S3, so a client downloading
+/// gigabytes, such as a warm image, does not pull them through this server.
+/// Platform callers resolve the shared bucket; single-tenant callers resolve
+/// only their isolated public tenant prefix.
 async fn blob_urls_handler(
     State(state): State<Arc<BesApiState>>,
     Caller(caller): Caller,
+    principal: Option<axum::Extension<Principal>>,
     Json(request): Json<BlobUrlsRequest>,
 ) -> impl IntoResponse {
-    if !caller.sees_platform() {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let Some(store) = &state.blob_store else {
-        return StatusCode::NOT_IMPLEMENTED.into_response();
+    let target = match resolve_blob_store(&state, &caller, principal.as_ref().map(|p| &p.0)).await {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
+    };
+    let store = match &target {
+        BlobStoreTarget::Shared(store) => store,
+        BlobStoreTarget::Tenant { remote, .. } => remote,
     };
     if request.digests.len() > MAX_BLOB_URLS {
         return (
@@ -1247,25 +1336,23 @@ async fn blob_urls_handler(
     .into_response()
 }
 
-/// Stores a blob straight in the shared-namespace CAS tier on S3, without this
-/// server's disk, once its bytes match its digest: the chunks of the warm
-/// images a producer pushes, which jobs read from S3 and builds never ask this
-/// server for, and which only took the disk's room from the blobs builds do
-/// read. Restricted to platform callers (`sees_platform`): tenant-scoped
-/// credentials receive `403`. Answers `204` when stored, `400` when the bytes
-/// do not match the digest or exceed [`MAX_BLOB_UPLOAD_BYTES`], `501` without
-/// an S3 tier.
+/// Stores a blob straight in the CAS tier on S3, without this server's disk,
+/// once its bytes match its digest. Platform callers write to the shared
+/// bucket; single-tenant non-readonly callers write exclusively to their
+/// isolated public tenant prefix under its `max_cas_bytes` quota.
 async fn put_blob_handler(
     State(state): State<Arc<BesApiState>>,
     Caller(caller): Caller,
+    principal: Option<axum::Extension<Principal>>,
     Path((hash, size)): Path<(String, i64)>,
     body: axum::body::Body,
 ) -> impl IntoResponse {
-    if !caller.sees_platform() {
+    if is_readonly_caller(principal.as_ref().map(|p| &p.0)) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(store) = &state.blob_store else {
-        return StatusCode::NOT_IMPLEMENTED.into_response();
+    let target = match resolve_blob_store(&state, &caller, principal.as_ref().map(|p| &p.0)).await {
+        Ok(target) => target,
+        Err(status) => return status.into_response(),
     };
     let Ok(digest) = DigestInfo::new(&hash, size) else {
         return StatusCode::BAD_REQUEST.into_response();
@@ -1287,12 +1374,19 @@ async fn put_blob_handler(
         Ok(data) => data,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    match store.write(&digest, data).await {
+    let result = match target {
+        BlobStoreTarget::Shared(store) => store.write(&digest, data).await,
+        BlobStoreTarget::Tenant { writer, .. } => writer.write(&digest, data).await,
+    };
+    match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(
             e @ (rbe_storage::cas::CasError::InvalidDigest(_)
             | rbe_storage::cas::CasError::DigestMismatch { .. }),
         ) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e @ rbe_storage::cas::CasError::QuotaExceeded { .. }) => {
+            (StatusCode::PAYLOAD_TOO_LARGE, e.to_string()).into_response()
+        }
         Err(e) => {
             error!("Failed to store {} on S3: {}", hash, e);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -3256,7 +3350,8 @@ mod tests {
             .expect("acme warm profile")
             .clone();
         let published_image = "warm/acme-lint/7";
-        leases.restore(
+        leases.restore_for_tenant(
+            &acme_profile.tenant,
             &acme_profile.id,
             crate::lease::Published {
                 image: published_image.to_string(),
@@ -4504,5 +4599,214 @@ mod tests {
             assert_eq!(detail["metadata"][secret_key], "<redacted>");
             assert_eq!(detail["metadata"]["REPO_URL"], expected_repo);
         }
+    }
+
+    #[tokio::test]
+    async fn tenant_warm_endpoints_enforce_isolation_readonly_quota_and_kill_switch() {
+        use bytes::Bytes;
+        use futures::TryStreamExt;
+        use object_store::memory::InMemory;
+        use object_store::ObjectStore;
+        use rbe_core::principal::{IssuerKind, Principal, Role, WorkerPool};
+        use rbe_core::tenant::TenantCasLimits;
+        use rbe_storage::cas::backends::DiskBackend;
+        use rbe_storage::cas::{CasStore, PublicCasConfig};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tower::ServiceExt;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let bes_config = BesConfig {
+            data_dir: dir.path().join("bes"),
+            ..BesConfig::default()
+        };
+        let storage = BesStorage::new(bes_config.clone()).await.unwrap();
+        let tenant_a = Tenant::parse("gh-a").unwrap();
+        let tenant_b = Tenant::parse("gh-b").unwrap();
+
+        let shared_object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let public_object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let shared_disk = Arc::new(
+            DiskBackend::with_max_size_bytes(dir.path().join("shared-cas"), 1024 * 1024)
+                .await
+                .unwrap(),
+        );
+        let shared_remote = Arc::new(ObjectStoreBackend::new(shared_object_store.clone(), "prod"));
+        let public_remote = Arc::new(ObjectStoreBackend::new(public_object_store.clone(), "pub"));
+        let (byte_limits, invalid) = TenantCasLimits::parse("gh-a=16");
+        assert!(invalid.is_empty());
+        let mut public_config = PublicCasConfig::s3_only(public_remote);
+        public_config.byte_limits = byte_limits;
+        let cas_store = Arc::new(CasStore::new(shared_disk, public_config));
+
+        let killed_a = Arc::new(AtomicBool::new(false));
+        let killed_flag = killed_a.clone();
+
+        let router = BesApi::new(storage, bes_config)
+            .with_cas_store(cas_store)
+            .with_blob_store(shared_remote)
+            .with_tenant_disabled(Arc::new(move |t: &Tenant| {
+                t.as_str() == "gh-a" && killed_flag.load(Ordering::Relaxed)
+            }))
+            .router();
+
+        let make_principal = |role: Role, name: &str, tenant: &Tenant, readonly: bool| Principal {
+            role,
+            name: name.to_string(),
+            membership: Membership::Of(vec![tenant.clone()]),
+            sandboxes: false,
+            readonly,
+            issuer: IssuerKind::Primary,
+            worker_pool: WorkerPool::default_pool(),
+        };
+
+        let producer_a = make_principal(Role::Client, "static:prod-a", &tenant_a, false);
+        let reader_a = make_principal(Role::ReadOnly, "warm-reader:a", &tenant_a, true);
+        let readonly_a = make_principal(Role::Developer, "readonly:a", &tenant_a, true);
+        let reader_b = make_principal(Role::ReadOnly, "warm-reader:b", &tenant_b, true);
+
+        let chunk = Bytes::from_static(b"warm-chunk-a");
+        let digest = DigestInfo::from_bytes(&chunk);
+        let put_uri = format!("/api/cas/blobs/{}/{}", digest.hash_to_string(), digest.size);
+        let urls_body = serde_json::json!({
+            "digests": [{
+                "hash": digest.hash_to_string(),
+                "size_bytes": digest.size,
+            }]
+        })
+        .to_string();
+
+        for ro in [&reader_a, &readonly_a] {
+            let mut req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/warm-leases")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(r#"{"producer":"p0"}"#))
+                .unwrap();
+            req.extensions_mut().insert(ro.clone());
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "readonly principal {} must be rejected from POST /api/warm-leases",
+                ro.name
+            );
+
+            let mut put_req = axum::http::Request::builder()
+                .method("PUT")
+                .uri(&put_uri)
+                .body(axum::body::Body::from(chunk.clone()))
+                .unwrap();
+            put_req.extensions_mut().insert(ro.clone());
+            assert_eq!(
+                router.clone().oneshot(put_req).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "readonly principal {} must be rejected from PUT /api/cas/blobs",
+                ro.name
+            );
+        }
+
+        let mut prod_put = axum::http::Request::builder()
+            .method("PUT")
+            .uri(&put_uri)
+            .body(axum::body::Body::from(chunk.clone()))
+            .unwrap();
+        prod_put.extensions_mut().insert(producer_a.clone());
+        assert_eq!(
+            router.clone().oneshot(prod_put).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+
+        let shared_keys: Vec<_> = shared_object_store.list(None).try_collect().await.unwrap();
+        assert!(
+            shared_keys.is_empty(),
+            "tenant PUT /api/cas/blobs must never touch the shared S3 bucket"
+        );
+
+        let mut reader_a_urls = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/cas/urls")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(urls_body.clone()))
+            .unwrap();
+        reader_a_urls.extensions_mut().insert(reader_a.clone());
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(reader_a_urls)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let mut reader_b_urls = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/cas/urls")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(urls_body.clone()))
+            .unwrap();
+        reader_b_urls.extensions_mut().insert(reader_b);
+        let resp_b = router.clone().oneshot(reader_b_urls).await.unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let body_b = axum::body::to_bytes(resp_b.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed_b: BlobUrls = serde_json::from_slice(&body_b).unwrap();
+        assert_eq!(
+            parsed_b.urls[0].url, None,
+            "tenant B must never see tenant A's blobs via POST /api/cas/urls"
+        );
+
+        let over_quota = Bytes::from_static(b"chunk-exceeding-16-bytes");
+        let over_digest = DigestInfo::from_bytes(&over_quota);
+        let mut over_req = axum::http::Request::builder()
+            .method("PUT")
+            .uri(format!(
+                "/api/cas/blobs/{}/{}",
+                over_digest.hash_to_string(),
+                over_digest.size
+            ))
+            .body(axum::body::Body::from(over_quota))
+            .unwrap();
+        over_req.extensions_mut().insert(producer_a.clone());
+        assert_eq!(
+            router.clone().oneshot(over_req).await.unwrap().status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        killed_a.store(true, Ordering::Relaxed);
+        let mut killed_lease = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/warm-leases")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(r#"{"producer":"p0"}"#))
+            .unwrap();
+        killed_lease.extensions_mut().insert(producer_a.clone());
+        assert_eq!(
+            router.clone().oneshot(killed_lease).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut killed_urls = axum::http::Request::builder()
+            .method("POST")
+            .uri("/api/cas/urls")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(urls_body))
+            .unwrap();
+        killed_urls.extensions_mut().insert(reader_a);
+        assert_eq!(
+            router.clone().oneshot(killed_urls).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let mut killed_put = axum::http::Request::builder()
+            .method("PUT")
+            .uri(&put_uri)
+            .body(axum::body::Body::from(chunk))
+            .unwrap();
+        killed_put.extensions_mut().insert(producer_a);
+        assert_eq!(
+            router.oneshot(killed_put).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

@@ -29,6 +29,7 @@ use tracing::{info, warn};
 use super::snapshot::{ImageChunk, ImageManifest, ImageStore};
 use rbe_bes::lease::WarmLeases;
 use rbe_bes::warm::WarmProfiles;
+use rbe_core::tenant::Tenant;
 use rbe_core::types::DigestInfo;
 use rbe_storage::cas::backends::{ObjectStoreBackend, Renewal};
 use rbe_storage::cas::{CasBackend, CasError};
@@ -53,58 +54,64 @@ const PARALLEL_REPAIRS: usize = 4;
 pub(crate) async fn collect(
     images: &ImageStore,
     leases: &WarmLeases,
-    profiles: &WarmProfiles,
-    collected: &mut HashMap<String, String>,
+    _profiles: &WarmProfiles,
+    collected: &mut HashMap<(String, String), String>,
 ) -> anyhow::Result<()> {
-    let served = leases.served();
-    if served
-        .iter()
-        .all(|(profile, p)| collected.get(profile) == Some(&p.image))
-    {
+    let served = leases.served_entries();
+    if served.iter().all(|(tenant, profile, p)| {
+        collected.get(&(tenant.clone(), profile.clone())) == Some(&p.image)
+    }) {
         return Ok(());
     }
-    let mut live: HashSet<ImageChunk> = HashSet::new();
-    let mut behind_kept: HashMap<&str, Option<String>> = HashMap::new();
-    for (profile, published) in &served {
-        let tenant = tenant_of(profiles, profile);
+    let mut live_by_tenant: HashMap<String, HashSet<ImageChunk>> = HashMap::new();
+    let mut behind_kept: HashMap<(&str, &str), Option<String>> = HashMap::new();
+    for (tenant, profile, published) in &served {
         let mut next = Some(published.image.clone());
         for depth in 0..KEPT_GENERATIONS {
             let Some(current) = next.take() else {
                 break;
             };
-            let Some(manifest) = images.manifest(&ImageStore::key(&tenant, &current)).await? else {
+            let key = ImageStore::key(tenant, &current)?;
+            let Some(manifest) = images.manifest(tenant, &key).await? else {
                 anyhow::ensure!(
                     depth > 0,
                     "the manifest of {current}, served for profile {profile}, is missing"
                 );
                 break;
             };
-            live.extend(manifest.chunks.iter().cloned());
+            live_by_tenant
+                .entry(tenant.clone())
+                .or_default()
+                .extend(manifest.chunks.iter().cloned());
             next = manifest.metadata.get("previous").cloned();
         }
-        behind_kept.insert(profile.as_str(), next);
+        behind_kept.insert((tenant.as_str(), profile.as_str()), next);
     }
-    for (profile, published) in &served {
-        if collected.get(profile) == Some(&published.image) {
+    let empty_live = HashSet::new();
+    for (tenant, profile, published) in &served {
+        let collected_key = (tenant.clone(), profile.clone());
+        if collected.get(&collected_key) == Some(&published.image) {
             continue;
         }
-        let tenant = tenant_of(profiles, profile);
-        let mut next = behind_kept.remove(profile.as_str()).flatten();
+        let live = live_by_tenant.get(tenant).unwrap_or(&empty_live);
+        let mut next = behind_kept
+            .remove(&(tenant.as_str(), profile.as_str()))
+            .flatten();
         for _ in 0..GENERATIONS_PER_PASS {
             let Some(current) = next.clone() else {
                 break;
             };
-            let key = ImageStore::key(&tenant, &current);
-            let Some(manifest) = images.manifest(&key).await? else {
+            let key = ImageStore::key(tenant, &current)?;
+            let Some(manifest) = images.manifest(tenant, &key).await? else {
                 next = None;
                 break;
             };
-            retire(images, profile, &current, &manifest, &live).await?;
+            retire(images, tenant, profile, &current, &manifest, live).await?;
             images.forget(&key).await;
             next = manifest.metadata.get("previous").cloned();
         }
         if next.is_none() {
-            collected.insert(profile.clone(), published.image.clone());
+            collected.insert(collected_key, published.image.clone());
         }
     }
     Ok(())
@@ -112,38 +119,29 @@ pub(crate) async fn collect(
 
 /// Renews in S3 what the kept generations of every served profile need,
 /// when last written before `cutoff`: their chunks and manifest blobs, and
-/// their Action Cache entries with the `latest` alias. Jobs read the chunks
-/// straight from S3 through signed URLs, so no disk uses them and the CAS
-/// refresh never renews them; and a chunk two generations share is stored
-/// once, so its age is that of the generation that first pushed it. Without
-/// this, a lifecycle shorter than a profile's life would expire chunks of
-/// the image jobs are pulling.
-///
-/// A blob S3 already lost is written back from the CAS when this replica's
-/// disk still holds it. One nobody holds leaves its generation unpullable:
-/// when it is the served one, the profile stops serving it, so jobs start
-/// cold instead of failing their pull and the next round warms the profile
-/// from scratch instead of from a base it cannot pull either.
+/// their Action Cache entries with the `latest` alias. Shared profiles renew
+/// in `s3`; non-shared tenant profiles renew strictly in their isolated public
+/// S3 namespace and never write to `s3`.
 pub(crate) async fn renew(
     images: &ImageStore,
     s3: &ObjectStoreBackend,
     leases: &WarmLeases,
-    profiles: &WarmProfiles,
+    _profiles: &WarmProfiles,
     cutoff: DateTime<Utc>,
 ) -> anyhow::Result<()> {
-    let mut blobs: HashSet<DigestInfo> = HashSet::new();
+    let mut shared_blobs: HashSet<DigestInfo> = HashSet::new();
+    let mut tenant_blobs: HashMap<String, HashSet<DigestInfo>> = HashMap::new();
     let mut entries: HashSet<DigestInfo> = HashSet::new();
-    let mut served_by: HashMap<DigestInfo, Vec<(String, String)>> = HashMap::new();
-    for (profile, published) in &leases.served() {
-        let tenant = tenant_of(profiles, profile);
-        entries.insert(ImageStore::key(&tenant, &format!("warm/{profile}/latest")));
+    let mut served_by: HashMap<(String, DigestInfo), Vec<(String, String)>> = HashMap::new();
+    for (tenant, profile, published) in &leases.served_entries() {
+        entries.insert(ImageStore::key(tenant, &format!("warm/{profile}/latest"))?);
         let mut next = Some(published.image.clone());
         for depth in 0..KEPT_GENERATIONS {
             let Some(current) = next.take() else {
                 break;
             };
-            let key = ImageStore::key(&tenant, &current);
-            let Some((manifest, blob)) = images.manifest_and_blob(&key).await? else {
+            let key = ImageStore::key(tenant, &current)?;
+            let Some((manifest, blob)) = images.manifest_and_blob(tenant, &key).await? else {
                 break;
             };
             entries.insert(key);
@@ -152,10 +150,17 @@ pub(crate) async fn renew(
                 held.push(chunk.digest()?);
             }
             for digest in held {
-                blobs.insert(digest);
+                if tenant.is_empty() {
+                    shared_blobs.insert(digest);
+                } else {
+                    tenant_blobs
+                        .entry(tenant.clone())
+                        .or_default()
+                        .insert(digest);
+                }
                 if depth == 0 {
                     served_by
-                        .entry(digest)
+                        .entry((tenant.clone(), digest))
                         .or_default()
                         .push((profile.clone(), current.clone()));
                 }
@@ -163,13 +168,45 @@ pub(crate) async fn renew(
             next = manifest.metadata.get("previous").cloned();
         }
     }
-    let renewals = stream::iter(blobs.into_iter().map(|digest| (true, digest)))
-        .chain(stream::iter(entries.into_iter().map(|key| (false, key))))
-        .map(|(blob, digest)| async move {
+    let mut tenant_s3_stores: HashMap<String, std::sync::Arc<ObjectStoreBackend>> = HashMap::new();
+    for tenant_name in tenant_blobs.keys() {
+        if let Some(tenant) = Tenant::parse(tenant_name) {
+            if let Some((remote, _)) = images.cas.public_blob_store_for_tenant(&tenant).await {
+                tenant_s3_stores.insert(tenant_name.clone(), remote);
+            }
+        }
+    }
+    let mut tasks: Vec<(Option<String>, bool, DigestInfo)> = shared_blobs
+        .into_iter()
+        .map(|digest| (Some(String::new()), true, digest))
+        .collect();
+    for (tenant_name, digests) in tenant_blobs {
+        if tenant_s3_stores.contains_key(&tenant_name) {
+            for digest in digests {
+                tasks.push((Some(tenant_name.clone()), true, digest));
+            }
+        }
+    }
+    for key in entries {
+        tasks.push((None, false, key));
+    }
+    let tenant_s3_ref = &tenant_s3_stores;
+    let renewals = stream::iter(tasks)
+        .map(|(tenant_opt, blob, digest)| async move {
             let renewal = if blob {
-                s3.renew_if_older(&digest, cutoff)
-                    .await
-                    .map_err(anyhow::Error::from)
+                match tenant_opt.as_deref() {
+                    Some("") | None => s3
+                        .renew_if_older(&digest, cutoff)
+                        .await
+                        .map_err(anyhow::Error::from),
+                    Some(tenant_name) => match tenant_s3_ref.get(tenant_name) {
+                        Some(tenant_s3) => tenant_s3
+                            .renew_if_older(&digest, cutoff)
+                            .await
+                            .map_err(anyhow::Error::from),
+                        None => Ok(Renewal::Fresh),
+                    },
+                }
             } else {
                 match &images.remote {
                     Some(remote) => remote
@@ -179,22 +216,22 @@ pub(crate) async fn renew(
                     None => Ok(Renewal::Fresh),
                 }
             };
-            (blob, digest, renewal)
+            (tenant_opt, blob, digest, renewal)
         })
         .buffer_unordered(PARALLEL_RENEWALS)
         .collect::<Vec<_>>()
         .await;
     let mut counts = [0u64; 3];
     let mut failed = 0usize;
-    let mut lost_blobs = Vec::new();
-    for (blob, digest, renewal) in renewals {
+    let mut lost_blobs: Vec<(String, DigestInfo)> = Vec::new();
+    for (tenant_opt, blob, digest, renewal) in renewals {
         match renewal {
             Ok(Renewal::Fresh) => counts[0] += 1,
             Ok(Renewal::Renewed) => counts[1] += 1,
             Ok(Renewal::Missing) => {
                 counts[2] += 1;
                 if blob {
-                    lost_blobs.push(digest);
+                    lost_blobs.push((tenant_opt.unwrap_or_default(), digest));
                 }
             }
             Err(e) => {
@@ -207,16 +244,25 @@ pub(crate) async fn renew(
         images.metrics.record_warm_renewed(outcome, count);
     }
     let repairs = stream::iter(lost_blobs)
-        .map(|digest| async move { (digest, repair(images, s3, &digest).await) })
+        .map(|(tenant_name, digest)| async move {
+            let outcome = if tenant_name.is_empty() {
+                repair(images, "", s3, &digest).await
+            } else if let Some(tenant_s3) = tenant_s3_ref.get(&tenant_name) {
+                repair(images, &tenant_name, tenant_s3, &digest).await
+            } else {
+                Ok(false)
+            };
+            (tenant_name, digest, outcome)
+        })
         .buffer_unordered(PARALLEL_REPAIRS)
         .collect::<Vec<_>>()
         .await;
     let mut repaired = 0u64;
-    let mut lost: Vec<DigestInfo> = Vec::new();
-    for (digest, outcome) in repairs {
+    let mut lost: Vec<(String, DigestInfo)> = Vec::new();
+    for (tenant_name, digest, outcome) in repairs {
         match outcome {
             Ok(true) => repaired += 1,
-            Ok(false) => lost.push(digest),
+            Ok(false) => lost.push((tenant_name, digest)),
             Err(e) => {
                 failed += 1;
                 warn!(
@@ -230,14 +276,18 @@ pub(crate) async fn renew(
     images
         .metrics
         .record_warm_renewed("lost", lost.len() as u64);
-    let mut withdrawn: HashSet<(String, String)> = HashSet::new();
-    for digest in &lost {
-        for served in served_by.get(digest).into_iter().flatten() {
-            withdrawn.insert(served.clone());
+    let mut withdrawn: HashSet<(String, String, String)> = HashSet::new();
+    for (tenant_name, digest) in &lost {
+        for (profile, image) in served_by
+            .get(&(tenant_name.clone(), *digest))
+            .into_iter()
+            .flatten()
+        {
+            withdrawn.insert((tenant_name.clone(), profile.clone(), image.clone()));
         }
     }
-    for (profile, image) in &withdrawn {
-        if leases.withdraw(profile, image) {
+    for (tenant_name, profile, image) in &withdrawn {
+        if leases.withdraw_for_tenant(tenant_name, profile, image) {
             warn!("producer jobs: stopped serving {image} for profile {profile}: S3 lost chunks no disk here holds");
         }
     }
@@ -256,15 +306,16 @@ pub(crate) async fn renew(
     Ok(())
 }
 
-/// Writes `digest` back to S3 from the CAS, whose disk tier may still hold
-/// it; returns whether it did. Bytes that do not hash to `digest` are not
-/// written.
+/// Writes `digest` back to `s3` from `tenant`'s isolated CAS, whose disk tier
+/// may still hold it; returns whether it did.
 async fn repair(
     images: &ImageStore,
+    tenant: &str,
     s3: &ObjectStoreBackend,
     digest: &DigestInfo,
 ) -> anyhow::Result<bool> {
-    let Some(stream) = images.cas.read_stream(digest, 0, None).await? else {
+    let cas = images.cas_for(tenant).await?;
+    let Some(stream) = cas.read_stream(digest, 0, None).await? else {
         return Ok(false);
     };
     match s3.write_stream(digest, stream).await {
@@ -274,26 +325,17 @@ async fn repair(
     }
 }
 
-/// The tenant of `profile`, the shared one when the window no longer lists
-/// it.
-fn tenant_of(profiles: &WarmProfiles, profile: &str) -> String {
-    profiles
-        .profiles
-        .iter()
-        .find(|p| p.id == profile)
-        .map(|p| p.tenant.clone())
-        .unwrap_or_default()
-}
-
-/// Deletes from the CAS the chunks of `manifest`, generation `name` of
-/// `profile`, that no kept generation holds.
+/// Deletes from `tenant`'s CAS the chunks of `manifest`, generation `name` of
+/// `profile`, that no kept generation of `tenant` holds.
 async fn retire(
     images: &ImageStore,
+    tenant: &str,
     profile: &str,
     name: &str,
     manifest: &ImageManifest,
     live: &HashSet<ImageChunk>,
 ) -> anyhow::Result<()> {
+    let cas = images.cas_for(tenant).await?;
     let dead: Vec<ImageChunk> = manifest
         .chunks
         .iter()
@@ -302,22 +344,21 @@ async fn retire(
         .collect();
     let kept = manifest.chunks.len() - dead.len();
     let failed = stream::iter(dead.clone())
-        .map(|chunk| async move {
-            let deleted = match chunk.digest() {
-                Ok(digest) => images
-                    .cas
-                    .delete(&digest)
-                    .await
-                    .map_err(anyhow::Error::from),
-                Err(e) => Err(e),
-            };
-            if let Err(e) = &deleted {
-                warn!(
-                    "producer jobs: deleting chunk {} of {name}: {e:#}",
-                    chunk.hash
-                );
+        .map(|chunk| {
+            let cas = cas.clone();
+            async move {
+                let deleted = match chunk.digest() {
+                    Ok(digest) => cas.delete(&digest).await.map_err(anyhow::Error::from),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = &deleted {
+                    warn!(
+                        "producer jobs: deleting chunk {} of {name}: {e:#}",
+                        chunk.hash
+                    );
+                }
+                deleted.is_err()
             }
-            deleted.is_err()
         })
         .buffer_unordered(PARALLEL_DELETES)
         .fold(
@@ -357,12 +398,16 @@ mod tests {
     use rbe_proto::build::bazel::remote::execution::v2::{ActionResult, Digest, OutputFile};
     use rbe_storage::cache::action_cache::{CacheActionResult, L1ActionCache};
     use rbe_storage::cas::backends::ObjectStoreBackend;
+    use rbe_storage::cas::{CasStore, PublicCasConfig};
 
     fn store() -> ImageStore {
         ImageStore {
             action_cache: Arc::new(L1ActionCache::new(100, Duration::from_secs(3600))),
             remote: None,
-            cas: Arc::new(ObjectStoreBackend::new(Arc::new(InMemory::new()), "")),
+            cas: Arc::new(CasStore::shared_only(Arc::new(ObjectStoreBackend::new(
+                Arc::new(InMemory::new()),
+                "",
+            )))),
             metrics: Arc::new(Metrics::new()),
             renewal: None,
         }
@@ -373,12 +418,19 @@ mod tests {
         (DigestInfo::from_bytes(&data), data)
     }
 
-    /// Pushes image `name` holding `chunks`, as `snapshot image push` would.
-    async fn push(images: &ImageStore, name: &str, chunks: &[&str], previous: Option<&str>) {
+    /// Pushes image `name` holding `chunks` for `tenant`, as `snapshot image push` would.
+    async fn push_for_tenant(
+        images: &ImageStore,
+        tenant: &str,
+        name: &str,
+        chunks: &[&str],
+        previous: Option<&str>,
+    ) {
+        let cas = images.cas_for(tenant).await.unwrap();
         let mut listed = Vec::new();
         for (index, label) in chunks.iter().enumerate() {
             let (digest, data) = chunk(label);
-            images.cas.write(&digest, data).await.unwrap();
+            cas.write(&digest, data).await.unwrap();
             listed.push(serde_json::json!({
                 "index": index, "hash": digest.hash_to_string(), "size": digest.size
             }));
@@ -395,8 +447,8 @@ mod tests {
             .to_string(),
         );
         let stored = DigestInfo::from_bytes(&manifest);
-        images.cas.write(&stored, manifest).await.unwrap();
-        let key = ImageStore::key("", name);
+        cas.write(&stored, manifest).await.unwrap();
+        let key = ImageStore::key(tenant, name).unwrap();
         let result = ActionResult {
             output_files: vec![OutputFile {
                 path: rbe_bes::lease::IMAGE_MANIFEST_PATH.to_string(),
@@ -417,6 +469,11 @@ mod tests {
             .await;
     }
 
+    /// Pushes image `name` holding `chunks`, as `snapshot image push` would.
+    async fn push(images: &ImageStore, name: &str, chunks: &[&str], previous: Option<&str>) {
+        push_for_tenant(images, "", name, chunks, previous).await;
+    }
+
     /// An image store whose CAS and Action Cache are the S3 tier, with the
     /// raw object store to read objects' ages from.
     fn s3_store() -> (ImageStore, Arc<InMemory>, Arc<ObjectStoreBackend>) {
@@ -425,7 +482,7 @@ mod tests {
         let images = ImageStore {
             action_cache: Arc::new(L1ActionCache::new(100, Duration::from_secs(3600))),
             remote: Some(Arc::new(s3.action_cache())),
-            cas: s3.clone(),
+            cas: Arc::new(CasStore::shared_only(s3.clone())),
             metrics: Arc::new(Metrics::new()),
             renewal: None,
         };
@@ -442,13 +499,13 @@ mod tests {
     }
 
     async fn holds(images: &ImageStore, label: &str) -> bool {
-        images.cas.contains(&chunk(label).0).await.unwrap()
+        images.cas.shared().contains(&chunk(label).0).await.unwrap()
     }
 
     async fn recorded(images: &ImageStore, name: &str) -> bool {
         images
             .action_cache
-            .get(&ImageStore::key("", name))
+            .get(&ImageStore::key("", name).unwrap())
             .await
             .is_some()
     }
@@ -498,8 +555,18 @@ mod tests {
         assert!(!recorded(&images, "warm/p/2").await);
         assert!(recorded(&images, "warm/p/3").await);
         assert!(recorded(&images, "warm/q/1").await);
-        assert_eq!(collected.get("p").map(String::as_str), Some("warm/p/4"));
-        assert_eq!(collected.get("q").map(String::as_str), Some("warm/q/1"));
+        assert_eq!(
+            collected
+                .get(&(String::new(), "p".to_string()))
+                .map(String::as_str),
+            Some("warm/p/4")
+        );
+        assert_eq!(
+            collected
+                .get(&(String::new(), "q".to_string()))
+                .map(String::as_str),
+            Some("warm/q/1")
+        );
 
         push(&images, "warm/p/5", &["e", "f"], Some("warm/p/4")).await;
         let leases = serving(&[("p", "warm/p/5"), ("q", "warm/q/1")]);
@@ -513,7 +580,12 @@ mod tests {
         assert!(holds(&images, "d").await, "generation 4 is still kept");
         assert!(!recorded(&images, "warm/p/3").await);
         assert!(recorded(&images, "warm/p/4").await);
-        assert_eq!(collected.get("p").map(String::as_str), Some("warm/p/5"));
+        assert_eq!(
+            collected
+                .get(&(String::new(), "p".to_string()))
+                .map(String::as_str),
+            Some("warm/p/5")
+        );
     }
 
     #[tokio::test]
@@ -539,7 +611,10 @@ mod tests {
         let entry_age = |name: &str| {
             age_of(
                 &objects,
-                format!("ci/ac/{}", ImageStore::key("", name).hash_to_string()),
+                format!(
+                    "ci/ac/{}",
+                    ImageStore::key("", name).unwrap().hash_to_string()
+                ),
             )
         };
         for kept in ["s", "b", "c"] {
@@ -554,7 +629,7 @@ mod tests {
         }
         assert!(entry_age("warm/p/1").await < cutoff);
         let manifest = images
-            .manifest_and_blob(&ImageStore::key("", "warm/p/3"))
+            .manifest_and_blob("", &ImageStore::key("", "warm/p/3").unwrap())
             .await
             .unwrap()
             .unwrap()
@@ -584,7 +659,10 @@ mod tests {
         let images = ImageStore {
             action_cache: Arc::new(L1ActionCache::new(100, Duration::from_secs(3600))),
             remote: Some(Arc::new(s3.action_cache())),
-            cas: Arc::new(TieredBackend::new(disk.clone(), s3.clone())),
+            cas: Arc::new(CasStore::shared_only(Arc::new(TieredBackend::new(
+                disk.clone(),
+                s3.clone(),
+            )))),
             metrics: Arc::new(Metrics::new()),
             renewal: None,
         };
@@ -629,5 +707,107 @@ mod tests {
         assert!(holds(&images, "y").await);
         assert!(recorded(&images, "warm/q/0").await);
         assert!(collected.is_empty());
+    }
+
+    #[tokio::test]
+    async fn tenant_gc_and_renewal_stay_isolated_from_shared_cas_and_s3() {
+        use futures::TryStreamExt;
+        use object_store::ObjectStore;
+
+        let shared_objects: Arc<InMemory> = Arc::new(InMemory::new());
+        let public_objects: Arc<InMemory> = Arc::new(InMemory::new());
+        let shared_s3 = Arc::new(ObjectStoreBackend::new(shared_objects.clone(), "ci"));
+        let public_s3 = Arc::new(ObjectStoreBackend::new(public_objects.clone(), "pub"));
+        let cas_store = Arc::new(CasStore::new(
+            shared_s3.clone(),
+            PublicCasConfig::s3_only(public_s3),
+        ));
+        let images = ImageStore {
+            action_cache: Arc::new(L1ActionCache::new(100, Duration::from_secs(3600))),
+            remote: Some(Arc::new(shared_s3.action_cache())),
+            cas: cas_store,
+            metrics: Arc::new(Metrics::new()),
+            renewal: None,
+        };
+
+        push_for_tenant(&images, "gh-a", "warm/p/0", &["old-a"], None).await;
+        push_for_tenant(&images, "gh-a", "warm/p/1", &["keep-a"], Some("warm/p/0")).await;
+        push_for_tenant(&images, "gh-a", "warm/p/2", &["keep-a"], Some("warm/p/1")).await;
+        push_for_tenant(&images, "", "warm/p/2", &["old-a"], None).await;
+
+        let leases = WarmLeases::default();
+        assert!(leases.restore_for_tenant(
+            "gh-a",
+            "p",
+            Published {
+                image: "warm/p/2".to_string(),
+                commit: "c".to_string(),
+                generation: "2".to_string(),
+                round: None,
+            },
+            Utc::now(),
+        ));
+        assert!(leases.restore_for_tenant(
+            "",
+            "p",
+            Published {
+                image: "warm/p/2".to_string(),
+                commit: "c".to_string(),
+                generation: "2".to_string(),
+                round: None,
+            },
+            Utc::now(),
+        ));
+
+        let mut collected = HashMap::new();
+        collect(&images, &leases, &WarmProfiles::default(), &mut collected)
+            .await
+            .unwrap();
+
+        assert!(
+            images
+                .cas
+                .shared()
+                .contains(&chunk("old-a").0)
+                .await
+                .unwrap(),
+            "retiring tenant gh-a's chunk must never delete the identical chunk in shared CAS"
+        );
+        let cas_a = images.cas_for("gh-a").await.unwrap();
+        assert!(
+            !cas_a.contains(&chunk("old-a").0).await.unwrap(),
+            "tenant gh-a's retired chunk must be deleted from gh-a's namespace"
+        );
+        assert!(cas_a.contains(&chunk("keep-a").0).await.unwrap());
+
+        let before_shared_cas_keys: Vec<String> = shared_objects
+            .list(Some(&object_store::path::Path::from("ci/cas")))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.location.to_string())
+            .collect();
+        renew(
+            &images,
+            &shared_s3,
+            &leases,
+            &WarmProfiles::default(),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        let after_shared_cas_keys: Vec<String> = shared_objects
+            .list(Some(&object_store::path::Path::from("ci/cas")))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.location.to_string())
+            .collect();
+        assert_eq!(
+            before_shared_cas_keys, after_shared_cas_keys,
+            "renewing tenant gh-a must never write tenant blobs into the shared S3 CAS bucket"
+        );
     }
 }

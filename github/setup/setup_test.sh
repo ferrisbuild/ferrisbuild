@@ -131,6 +131,7 @@ assert_file_contains "$last_rc" "common --credential_helper_cache_duration=180s"
 assert_file_contains "$last_rc" "common --bes_backend=grpcs://rbe-grpc.example.com:443" "default-bes-only bes_backend"
 assert_file_contains "$last_rc" "common --bes_instance_name=gh-rules-vite" "default-bes-only bes_instance_name"
 assert_file_contains "$last_rc" "common --bes_results_url=https://rbe.example.com/builds/" "default-bes-only bes_results_url"
+assert_file_contains "$last_rc" "common --bes_upload_mode=nowait_for_upload_complete" "default-bes-only bes_upload_mode"
 assert_file_contains "$last_rc" "common --build_metadata=REPO_URL=https://github.com/xangcastle/rules_vite" "default-bes-only repo_url"
 assert_file_contains "$last_rc" "common --build_metadata=BRANCH_NAME=main" "default-bes-only branch"
 assert_file_contains "$last_rc" "common --build_metadata=COMMIT_SHA=deadbeef1234" "default-bes-only sha"
@@ -138,6 +139,8 @@ assert_file_contains "$last_rc" "common --build_metadata=GITHUB_RUN_ID=9001" "de
 assert_file_contains "$last_rc" "common --build_metadata=JOB_NAME=test" "default-bes-only job"
 assert_file_not_contains "$last_rc" "--remote_cache" "default-bes-only no remote_cache"
 assert_file_not_contains "$last_rc" "--remote_instance_name" "default-bes-only no remote_instance_name"
+assert_file_not_contains "$last_rc" "--remote_download" "default-bes-only no remote_download"
+assert_file_not_contains "$last_rc" "--jobs=" "default-bes-only no jobs"
 assert_file_not_contains "$last_rc" "--remote_executor" "default-bes-only no remote_executor"
 assert_file_contains "$last_out" "enabled=true" "default-bes-only enabled"
 assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "default-bes-only builds-url"
@@ -155,8 +158,12 @@ assert_file_contains "$last_rc" "common --credential_helper=rbe-grpc.example.com
 assert_file_contains "$last_rc" "common --credential_helper_cache_duration=180s" "cache-only cache duration"
 assert_file_contains "$last_rc" "common --remote_cache=grpcs://rbe-grpc.example.com:443" "cache-only remote_cache"
 assert_file_contains "$last_rc" "common --remote_instance_name=gh-rules-vite" "cache-only remote_instance_name"
+assert_file_contains "$last_rc" "common --remote_download_minimal" "cache-only remote_download_minimal"
+assert_file_contains "$last_rc" "common --remote_cache_compression" "cache-only remote_cache_compression"
+assert_file_contains "$last_rc" "common --jobs=64" "cache-only jobs"
 assert_file_not_contains "$last_rc" "--remote_executor" "cache-only no remote_executor"
 assert_file_not_contains "$last_rc" "--bes_backend" "cache-only no bes_backend"
+assert_file_not_contains "$last_rc" "--bes_upload_mode" "cache-only no bes_upload_mode"
 assert_file_not_contains "$last_rc" "--bes_instance_name" "cache-only no bes_instance_name"
 assert_file_not_contains "$last_rc" "--bes_results_url" "cache-only no bes_results_url"
 assert_file_not_contains "$last_rc" "--build_metadata" "cache-only no build_metadata"
@@ -173,10 +180,14 @@ assert_eq "$last_status" "0" "cache-and-bes exit"
 assert_file_contains "$last_rc" "common --credential_helper=rbe-grpc.example.com=" "cache-and-bes helper"
 assert_file_contains "$last_rc" "common --remote_cache=grpcs://rbe-grpc.example.com:443" "cache-and-bes remote_cache"
 assert_file_contains "$last_rc" "common --remote_instance_name=gh-rules-vite" "cache-and-bes remote_instance_name"
+assert_file_contains "$last_rc" "common --remote_download_minimal" "cache-and-bes remote_download_minimal"
+assert_file_contains "$last_rc" "common --remote_cache_compression" "cache-and-bes remote_cache_compression"
+assert_file_contains "$last_rc" "common --jobs=64" "cache-and-bes jobs"
 assert_file_not_contains "$last_rc" "--remote_executor" "cache-and-bes no remote_executor"
 assert_file_contains "$last_rc" "common --bes_backend=grpcs://rbe-grpc.example.com:443" "cache-and-bes bes_backend"
 assert_file_contains "$last_rc" "common --bes_instance_name=gh-rules-vite" "cache-and-bes bes_instance_name"
 assert_file_contains "$last_rc" "common --bes_results_url=https://rbe.example.com/builds/" "cache-and-bes bes_results_url"
+assert_file_contains "$last_rc" "common --bes_upload_mode=nowait_for_upload_complete" "cache-and-bes bes_upload_mode"
 assert_file_contains "$last_rc" "common --build_metadata=COMMIT_SHA=deadbeef1234" "cache-and-bes metadata"
 assert_file_contains "$last_out" "enabled=true" "cache-and-bes enabled"
 assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "cache-and-bes builds-url"
@@ -215,6 +226,29 @@ assert_file_contains "$last_rc" "common --build_metadata=BRANCH_NAME=feat-optin"
 assert_file_contains "$last_rc" "common --build_metadata=PR_NUMBER=42" "all-three-pr pr_number"
 assert_file_contains "$last_out" "enabled=true" "all-three-pr enabled"
 assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "all-three-pr summary"
+
+run_setup "pr-head-sha" \
+  "GITHUB_EVENT_NAME=pull_request" \
+  "GITHUB_REF=refs/pull/42/merge" \
+  "GITHUB_HEAD_REF=feat-optin" \
+  "GITHUB_SHA=deadbeef1234" \
+  "FERRIS_SETUP_PR_HEAD_SHA=cafebabe5678" \
+  "FERRIS_SETUP_BES=true"
+assert_eq "$last_status" "0" "pr-head-sha exit"
+assert_file_contains "$last_rc" "common --build_metadata=COMMIT_SHA=cafebabe5678" "pr-head-sha commit_sha"
+assert_file_not_contains "$last_rc" "common --build_metadata=COMMIT_SHA=deadbeef1234" "pr-head-sha does not use merge sha"
+assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=cafebabe5678" "pr-head-sha builds-url"
+assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&commit=cafebabe5678" "pr-head-sha summary link"
+assert_file_contains "$last_summary" 'on `cafebabe5678`' "pr-head-sha summary sha"
+
+run_setup "push-ignores-pr-head-sha" \
+  "GITHUB_EVENT_NAME=push" \
+  "GITHUB_SHA=deadbeef1234" \
+  "FERRIS_SETUP_PR_HEAD_SHA=cafebabe5678" \
+  "FERRIS_SETUP_BES=true"
+assert_eq "$last_status" "0" "push-ignores-pr-head-sha exit"
+assert_file_contains "$last_rc" "common --build_metadata=COMMIT_SHA=deadbeef1234" "push-ignores-pr-head-sha uses github sha"
+assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "push-ignores-pr-head-sha builds-url"
 
 run_setup "bes-no-summary" \
   "FERRIS_SETUP_BES=true" \
@@ -265,13 +299,38 @@ for bad_case in \
   "bad-bes:FERRIS_SETUP_BES=yes" \
   "bad-cache:FERRIS_SETUP_REMOTE_CACHE=1" \
   "bad-exec-empty:FERRIS_SETUP_REMOTE_EXEC=" \
-  "bad-summary:FERRIS_SETUP_WRITE_SUMMARY=maybe"; do
+  "bad-summary:FERRIS_SETUP_WRITE_SUMMARY=maybe" \
+  "bad-download-outputs:FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS=bogus" \
+  "bad-jobs-zero:FERRIS_SETUP_JOBS=0" \
+  "bad-jobs-text:FERRIS_SETUP_JOBS=fast"; do
   name="${bad_case%%:*}"
   kv="${bad_case#*:}"
   run_setup "$name" "$kv"
   assert_eq "$last_status" "1" "${name} exit"
   assert_file_contains "$last_stdout" "::error::" "${name} error annotation"
 done
+
+run_setup "cache-toplevel-custom-jobs" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=true" \
+  "FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS=toplevel" \
+  "FERRIS_SETUP_JOBS=32" \
+  "FERRIS_SETUP_BES_URL="
+assert_eq "$last_status" "0" "cache-toplevel-custom-jobs exit"
+assert_file_contains "$last_rc" "common --remote_download_toplevel" "cache-toplevel-custom-jobs toplevel"
+assert_file_not_contains "$last_rc" "--remote_download_minimal" "cache-toplevel-custom-jobs no minimal"
+assert_file_contains "$last_rc" "common --remote_cache_compression" "cache-toplevel-custom-jobs compression"
+assert_file_contains "$last_rc" "common --jobs=32" "cache-toplevel-custom-jobs jobs=32"
+
+run_setup "cache-all-no-jobs" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=true" \
+  "FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS=all" \
+  "FERRIS_SETUP_JOBS=" \
+  "FERRIS_SETUP_BES_URL="
+assert_eq "$last_status" "0" "cache-all-no-jobs exit"
+assert_file_contains "$last_rc" "common --remote_download_outputs=all" "cache-all-no-jobs outputs=all"
+assert_file_not_contains "$last_rc" "--jobs=" "cache-all-no-jobs omits jobs"
 
 run_setup "single-host-default" \
   "FERRIS_SETUP_GRPC_ENDPOINT=" \
@@ -334,15 +393,107 @@ run_setup "pull-request-target-all-false" \
 assert_eq "$last_status" "1" "pull-request-target-all-false exit"
 assert_file_contains "$last_stdout" "::error::" "pull-request-target-all-false error annotation"
 
+run_setup "matrix-job-name-and-repo-root" \
+  "FERRIS_SETUP_BES=true" \
+  "FERRIS_SETUP_JOB_NAME=warm-web" \
+  "GITHUB_WORKSPACE=/home/runner/_work/app/app/"
+assert_eq "$last_status" "0" "matrix-job-name-and-repo-root exit"
+assert_file_contains "$last_rc" "common --build_metadata=JOB_NAME=warm-web" "matrix job-name override"
+assert_file_not_contains "$last_rc" "common --build_metadata=JOB_NAME=test" "matrix job-name replaces GITHUB_JOB"
+assert_file_contains "$last_rc" "common --build_metadata=REPO_ROOT=/home/runner/_work/app/app" "matrix repo_root trimmed"
+
+platform_fixtures="${work_root}/platform-fixtures"
+platform_stage="${work_root}/platform-stage"
+mkdir -p "$platform_fixtures" "$platform_stage"
+cp "$fake_cli" "${platform_stage}/ferris-cli"
+: > "${platform_fixtures}/SHA256SUMS"
+for pair in "linux-amd64" "linux-arm64" "darwin-arm64"; do
+  archive="ferrisrbe-3.1.1-${pair}.tar.gz"
+  tar -C "$platform_stage" -czf "${platform_fixtures}/${archive}" ./ferris-cli
+  if command -v sha256sum >/dev/null 2>&1; then
+    digest="$(sha256sum "${platform_fixtures}/${archive}" | awk '{ print $1 }')"
+  else
+    digest="$(shasum -a 256 "${platform_fixtures}/${archive}" | awk '{ print $1 }')"
+  fi
+  printf '%s  ./%s\n' "$digest" "$archive" >> "${platform_fixtures}/SHA256SUMS"
+done
+
+platform_bin="${work_root}/platform-bin"
+mkdir -p "$platform_bin"
+platform_curl_log="${work_root}/platform-curl.log"
+cat > "${platform_bin}/curl" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+out=""
+url=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -o) out="\$2"; shift 2 ;;
+    --retry|--retry-delay) shift 2 ;;
+    -*) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+printf '%s\n' "\$url" >> "${platform_curl_log}"
+cp "${platform_fixtures}/\$(basename "\$url")" "\$out"
+EOF
+cat > "${platform_bin}/uname" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -s) printf '%s\n' "${FAKE_UNAME_S}" ;;
+  -m) printf '%s\n' "${FAKE_UNAME_M}" ;;
+  *) printf '%s\n' "${FAKE_UNAME_S}" ;;
+esac
+EOF
+chmod 0755 "${platform_bin}/curl" "${platform_bin}/uname"
+
+for spec in \
+  "os-linux-amd64:Linux:x86_64:ferrisrbe-3.1.1-linux-amd64.tar.gz" \
+  "os-linux-arm64:Linux:aarch64:ferrisrbe-3.1.1-linux-arm64.tar.gz" \
+  "os-darwin-arm64:Darwin:arm64:ferrisrbe-3.1.1-darwin-arm64.tar.gz"; do
+  IFS=':' read -r case_id fake_s fake_m expected_archive <<< "$spec"
+  : > "$platform_curl_log"
+  run_setup "$case_id" \
+    "PATH=${platform_bin}:${PATH}" \
+    "FAKE_UNAME_S=${fake_s}" \
+    "FAKE_UNAME_M=${fake_m}" \
+    "GITHUB_REPOSITORY=org/app" \
+    "FERRIS_SETUP_TENANT=gh-app" \
+    "FERRIS_SETUP_CLI=" \
+    "FERRIS_SETUP_VERSION=v3.1.1" \
+    "FERRIS_SETUP_BES=true"
+  assert_eq "$last_status" "0" "${case_id} exit"
+  assert_file_contains "$platform_curl_log" "/v3.1.1/${expected_archive}" "${case_id} archive url"
+  assert_file_contains "$last_out" "enabled=true" "${case_id} enabled"
+done
+
+run_setup "os-unsupported-freebsd" \
+  "PATH=${platform_bin}:${PATH}" \
+  "FAKE_UNAME_S=FreeBSD" \
+  "FAKE_UNAME_M=x86_64" \
+  "GITHUB_REPOSITORY=org/app" \
+  "FERRIS_SETUP_TENANT=gh-app" \
+  "FERRIS_SETUP_CLI=" \
+  "FERRIS_SETUP_VERSION=v3.1.1" \
+  "FERRIS_SETUP_BES=true"
+assert_eq "$last_status" "1" "os-unsupported-freebsd exit"
+assert_file_contains "$last_stdout" "::error::unsupported operating system: FreeBSD" "os-unsupported-freebsd error"
+
 assert_file_contains "$action_yml" 'exec bash "${GITHUB_ACTION_PATH}/setup.sh"' "action.yml invokes setup.sh"
+assert_file_contains "$action_yml" "FERRIS_SETUP_JOB_NAME:" "action.yml wires job-name"
 assert_file_contains "$action_yml" "FERRIS_SETUP_BES:" "action.yml wires bes"
 assert_file_contains "$action_yml" "FERRIS_SETUP_REMOTE_CACHE:" "action.yml wires remote-cache"
+assert_file_contains "$action_yml" "FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS:" "action.yml wires remote-download-outputs"
+assert_file_contains "$action_yml" "FERRIS_SETUP_JOBS:" "action.yml wires jobs"
 assert_file_contains "$action_yml" "FERRIS_SETUP_REMOTE_EXEC:" "action.yml wires remote-execution"
+assert_file_contains "$action_yml" 'FERRIS_SETUP_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}' "action.yml wires pr head sha"
 
 awk '
   /^  grpc-endpoint:$/ { block="grpc-endpoint"; next }
   /^  bes:$/ { block="bes"; next }
   /^  remote-cache:$/ { block="remote-cache"; next }
+  /^  remote-download-outputs:$/ { block="remote-download-outputs"; next }
+  /^  jobs:$/ { block="jobs"; next }
   /^  remote-execution:$/ { block="remote-execution"; next }
   /^  [a-z]/ { block="" }
   block != "" && /^    default:/ {
@@ -355,6 +506,8 @@ awk '
     if (defaults["bes"] != "true") exit 11
     if (defaults["remote-cache"] != "false") exit 12
     if (defaults["remote-execution"] != "false") exit 13
+    if (defaults["remote-download-outputs"] != "minimal") exit 14
+    if (defaults["jobs"] != "64") exit 15
   }
 ' "$action_yml" || fail "action.yml input defaults mismatch"
 

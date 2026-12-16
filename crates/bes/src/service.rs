@@ -160,8 +160,11 @@ impl PublishBuildEvent for BesService {
     /// entirely from the build tool event stream.
     async fn publish_lifecycle_event(
         &self,
-        _request: Request<PublishLifecycleEventRequest>,
+        request: Request<PublishLifecycleEventRequest>,
     ) -> Result<Response<()>, Status> {
+        if let Ok(tenant) = request_membership(&request).resolve(&request.get_ref().project_id) {
+            self.storage.record_tenant_bes_request(&tenant);
+        }
         debug!("BES PublishLifecycleEvent received (no-op)");
         Ok(Response::new(()))
     }
@@ -209,6 +212,7 @@ impl StreamTenant {
         invocation_id: &str,
         project_id: &str,
     ) -> Result<Tenant, Status> {
+        let newly_resolved = self.tenant.is_none();
         let tenant = match &self.tenant {
             Some(tenant) => tenant.clone(),
             None => {
@@ -236,6 +240,9 @@ impl StreamTenant {
                     "build {invocation_id} belongs to another tenant"
                 )));
             }
+        }
+        if newly_resolved {
+            storage.record_tenant_bes_request(&tenant);
         }
         Ok(tenant)
     }

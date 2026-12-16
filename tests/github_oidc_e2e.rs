@@ -4,6 +4,7 @@
 //! authorization behavior alongside static tokens.
 
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -21,6 +22,7 @@ use prost::Message as _;
 use prost_types::Any;
 use rbe_core::grpc_credentials::BearerAuth;
 use rbe_core::types::DigestInfo;
+use rbe_graph::{build_snapshot, encode_zstd, parse_bazel_query, parse_mod_graph, SnapshotMeta};
 use rbe_proto::build::bazel::build_event_stream::workspace_status::Item as WorkspaceStatusItem;
 use rbe_proto::build::bazel::build_event_stream::{
     build_event::Payload as BesPayload, file::File as BesFileLocation, ActionExecuted,
@@ -2670,6 +2672,602 @@ async fn real_server_serves_public_bes_readonly_isolates_shared_and_redacts_gith
     let _ = child.start_kill();
 }
 
+fn sample_e2e_graph_zstd(
+    workspace: &str,
+    warning: Option<&str>,
+    modules_error: Option<&str>,
+) -> (Vec<u8>, String) {
+    let query = r#"{"type":"SOURCE_FILE","sourceFile":{"name":"//lib:core.rs"}}
+{"type":"RULE","rule":{"name":"//lib:core","ruleClass":"rust_library","ruleInput":["//lib:core.rs"]}}
+{"type":"RULE","rule":{"name":"//app:server","ruleClass":"rust_binary","ruleInput":["//lib:core"]}}
+"#;
+    let parsed = parse_bazel_query(Cursor::new(query)).unwrap();
+    let modules = if modules_error.is_some() {
+        None
+    } else {
+        Some(
+            parse_mod_graph(
+                br#"{"key":"<root>","name":"rules_vite","version":"0.1.0","dependencies":[{"key":"bazel_skylib@1.7.1","name":"bazel_skylib","version":"1.7.1","dependencies":[]}]}"#,
+            )
+            .unwrap(),
+        )
+    };
+    let meta = SnapshotMeta {
+        workspace: workspace.to_string(),
+        commit: Some("cafebabe1234".to_string()),
+        branch: Some("main".to_string()),
+        generated_at: "2026-12-14T00:00:00Z".to_string(),
+        git_available: false,
+        warning: warning.map(str::to_string),
+        modules_error: modules_error.map(str::to_string),
+        bazel_query_ms: 12,
+        git_log_ms: 0,
+        mod_graph_ms: 4,
+    };
+    let snap = build_snapshot(parsed, Vec::new(), modules, meta).unwrap();
+    let encoded = encode_zstd(&snap).unwrap();
+    (encoded.bytes, encoded.sha256)
+}
+
+#[tokio::test]
+async fn real_server_serves_public_graph_readonly_isolates_tenants_and_redacts_urls() {
+    let github_issuer = start_mock_github_oidc().await;
+    let primary_issuer = start_mock_github_oidc().await;
+    let bin = PathBuf::from(std::env::var("RBE_SERVER_BIN").expect("RBE_SERVER_BIN is not set"));
+    let dir = TempDir::new().unwrap();
+    let config_path = dir.path().join("github-oidc.json");
+    let private_tenant = "gh-private-repo";
+    let config_json = serde_json::json!({
+        "issuer": github_issuer,
+        "audience": AUDIENCE,
+        "repos": [
+            {
+                "tenant": TENANT,
+                "repository_id": "1398659858",
+                "repository_owner_id": "13787208",
+                "default_branch": "main",
+                "pr_role": "developer",
+                "allowed_workflow_ref_prefixes": [
+                    "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@"
+                ],
+                "public_bes": true
+            },
+            {
+                "tenant": private_tenant,
+                "repository_id": "999999999",
+                "repository_owner_id": "13787208",
+                "default_branch": "main",
+                "pr_role": "developer",
+                "allowed_workflow_ref_prefixes": [
+                    "xangcastle/private_repo/.github/workflows/ci.yml@"
+                ],
+                "public_bes": false
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(&config_path, config_json).unwrap();
+
+    let grpc_port = free_port();
+    let http_port = free_port();
+    let log = std::fs::File::create(dir.path().join("server.log")).unwrap();
+    let err_log = log.try_clone().unwrap();
+    let mut child = TokioCommand::new(&bin)
+        .env("FERRIS_PORT", grpc_port.to_string())
+        .env("FERRIS_HTTP_PORT", http_port.to_string())
+        .env("FERRIS_BIND_ADDRESS", "127.0.0.1")
+        .env("FERRIS_CACHE_DIR", dir.path().join("cache"))
+        .env("FERRIS_PUBLIC_CAS_DIR", dir.path().join("public-cas"))
+        .env("FERRIS_BES_DATA_DIR", dir.path().join("bes"))
+        .env("FERRIS_AUTH_ENABLED", "true")
+        .env("FERRIS_GRPC_AUTH_ENABLED", "true")
+        .env("FERRIS_OIDC_ISSUER", &primary_issuer)
+        .env(
+            "FERRIS_TENANT_GROUPS",
+            format!("pub={TENANT},priv={private_tenant}"),
+        )
+        .env("FERRIS_TENANT_OPERATOR_ROLE", "rbe-admin")
+        .env(
+            "FERRIS_AUTH_STATIC_TOKENS",
+            format!("{TENANT}:pub-graph-token,{private_tenant}:priv-graph-token"),
+        )
+        .env("FERRIS_GITHUB_OIDC_CONFIG", &config_path)
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(err_log))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn ferris-server for public graph e2e");
+
+    let http_base = format!("http://127.0.0.1:{http_port}");
+    let http = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let logs = std::fs::read_to_string(dir.path().join("server.log")).unwrap_or_default();
+            panic!("ferris-server exited early with {status}:\n{logs}");
+        }
+        if let Ok(resp) = http.get(format!("{http_base}/readyz")).send().await {
+            if resp.status().is_success() {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for /readyz");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut op_header = Header::new(Algorithm::RS256);
+    op_header.kid = Some("gh-e2e".to_string());
+    let op_claims = serde_json::json!({
+        "iss": primary_issuer,
+        "sub": "ops-user",
+        "preferred_username": "ops",
+        "realm_access": { "roles": ["rbe-admin"] },
+        "iat": now,
+        "exp": now + 600,
+    });
+    let op_jwt = jsonwebtoken::encode(
+        &op_header,
+        &op_claims,
+        &EncodingKey::from_rsa_pem(GITHUB_TEST_KEY.as_bytes()).unwrap(),
+    )
+    .unwrap();
+
+    let (pub_bytes, pub_sha) = sample_e2e_graph_zstd(
+        "rules-vite",
+        Some("partial query from https://ci-user:top-secret-pw@git.internal/rules_vite.git"),
+        None,
+    );
+    let (shared_bytes, shared_sha) = sample_e2e_graph_zstd("internal-monorepo", None, None);
+    let (priv_bytes, priv_sha) = sample_e2e_graph_zstd("private-repo", None, None);
+
+    for (uri, token, bytes, sha) in [
+        (
+            format!("/api/graphs/rules-vite?tenant={TENANT}"),
+            "pub-graph-token".to_string(),
+            pub_bytes.clone(),
+            pub_sha.clone(),
+        ),
+        (
+            "/api/graphs/internal-monorepo".to_string(),
+            op_jwt.clone(),
+            shared_bytes,
+            shared_sha,
+        ),
+        (
+            format!("/api/graphs/private-repo?tenant={private_tenant}"),
+            "priv-graph-token".to_string(),
+            priv_bytes,
+            priv_sha,
+        ),
+    ] {
+        let resp = http
+            .put(format!("{http_base}{uri}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-graph-sha256", sha)
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "PUT {uri} failed");
+    }
+
+    let list_resp = http
+        .get(format!("{http_base}/api/graphs"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_text = list_resp.text().await.unwrap();
+    assert!(
+        !list_text.contains("top-secret-pw"),
+        "URL credentials leaked in public /api/graphs: {list_text}"
+    );
+    assert!(list_text.contains("ci-user:<redacted>@git.internal"));
+    let list_json: serde_json::Value = serde_json::from_str(&list_text).unwrap();
+    let workspaces = list_json["workspaces"].as_array().unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0]["tenant"], TENANT);
+    assert_eq!(workspaces[0]["workspace"], "rules-vite");
+
+    for empty_filter in [
+        "/api/graphs?tenant=_shared".to_string(),
+        format!("/api/graphs?tenant={private_tenant}"),
+    ] {
+        let resp = http
+            .get(format!("{http_base}{empty_filter}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap();
+        assert!(
+            body["workspaces"].as_array().unwrap().is_empty(),
+            "anonymous {empty_filter} must return empty workspaces"
+        );
+    }
+
+    for public_ok in [
+        "/api/graphs/rules-vite/status",
+        "/api/graphs/rules-vite/roots",
+        "/api/graphs/rules-vite/roots?graph=modules",
+        "/api/graphs/rules-vite/children?label=%2F%2Fapp%3Aserver",
+        "/api/graphs/rules-vite/parents?label=%2F%2Flib%3Acore",
+        "/api/graphs/rules-vite/hotspots?of=targets&sort=dependents",
+    ] {
+        let resp = http
+            .get(format!("{http_base}{public_ok}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "anonymous GET {public_ok} must succeed"
+        );
+        let text = resp.text().await.unwrap();
+        assert!(!text.contains("top-secret-pw"));
+    }
+
+    for isolated_404 in [
+        "/api/graphs/internal-monorepo/roots".to_string(),
+        "/api/graphs/internal-monorepo/roots?tenant=_shared".to_string(),
+        "/api/graphs/internal-monorepo/status?tenant=_shared".to_string(),
+        "/api/graphs/internal-monorepo/children?label=%2F%2Flib%3Acore".to_string(),
+        "/api/graphs/internal-monorepo/parents?label=%2F%2Flib%3Acore".to_string(),
+        "/api/graphs/internal-monorepo/hotspots".to_string(),
+        "/api/graphs/private-repo/roots".to_string(),
+        format!("/api/graphs/private-repo/roots?tenant={private_tenant}"),
+        format!("/api/graphs/private-repo/status?tenant={private_tenant}"),
+    ] {
+        let resp = http
+            .get(format!("{http_base}{isolated_404}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "anonymous GET {isolated_404} must return 404"
+        );
+    }
+
+    let anon_put = http
+        .put(format!("{http_base}/api/graphs/rules-vite?tenant={TENANT}"))
+        .header("x-graph-sha256", &pub_sha)
+        .body(pub_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon_put.status(), StatusCode::UNAUTHORIZED);
+
+    let anon_del = http
+        .delete(format!("{http_base}/api/graphs/rules-vite?tenant={TENANT}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon_del.status(), StatusCode::UNAUTHORIZED);
+
+    let anon_get_bare = http
+        .get(format!("{http_base}/api/graphs/rules-vite"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon_get_bare.status(), StatusCode::UNAUTHORIZED);
+
+    let gh_jwt = sign_github_jwt(&github_issuer, AUDIENCE, "push", "refs/heads/main");
+    for path in ["/api/graphs", "/api/graphs/rules-vite/roots"] {
+        let resp = http
+            .get(format!("{http_base}{path}"))
+            .header(header::AUTHORIZATION, format!("Bearer {gh_jwt}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "GitHub JWT on {path} must return 403"
+        );
+    }
+
+    let op_list = http
+        .get(format!("{http_base}/api/graphs"))
+        .header(header::AUTHORIZATION, format!("Bearer {op_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(op_list.status(), StatusCode::OK);
+    let op_json: serde_json::Value =
+        serde_json::from_slice(&op_list.bytes().await.unwrap()).unwrap();
+    assert_eq!(op_json["workspaces"].as_array().unwrap().len(), 3);
+
+    let _ = child.start_kill();
+}
+
+#[tokio::test]
+async fn real_server_allows_default_branch_github_oidc_graph_publish_for_public_bes_only() {
+    let (github_issuer, token_url, token_calls) =
+        start_mock_github_oidc_with_token_endpoint().await;
+    let bin = PathBuf::from(std::env::var("RBE_SERVER_BIN").expect("RBE_SERVER_BIN is not set"));
+    let cli_bin = PathBuf::from(std::env::var("RBE_CLI_BIN").expect("RBE_CLI_BIN is not set"));
+    let dir = TempDir::new().unwrap();
+    let config_path = dir.path().join("github-oidc.json");
+    let private_tenant = "gh-private-repo";
+    let config_json = serde_json::json!({
+        "issuer": github_issuer,
+        "audience": AUDIENCE,
+        "repos": [
+            {
+                "tenant": TENANT,
+                "repository_id": "1398659858",
+                "repository_owner_id": "13787208",
+                "default_branch": "main",
+                "pr_role": "developer",
+                "allowed_workflow_ref_prefixes": [
+                    "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@"
+                ],
+                "public_bes": true
+            },
+            {
+                "tenant": private_tenant,
+                "repository_id": "999999999",
+                "repository_owner_id": "13787208",
+                "default_branch": "main",
+                "pr_role": "developer",
+                "allowed_workflow_ref_prefixes": [
+                    "xangcastle/private_repo/.github/workflows/ci.yml@"
+                ],
+                "public_bes": false
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(&config_path, config_json).unwrap();
+
+    let grpc_port = free_port();
+    let http_port = free_port();
+    let log = std::fs::File::create(dir.path().join("server.log")).unwrap();
+    let err_log = log.try_clone().unwrap();
+    let mut child = TokioCommand::new(&bin)
+        .env("FERRIS_PORT", grpc_port.to_string())
+        .env("FERRIS_HTTP_PORT", http_port.to_string())
+        .env("FERRIS_BIND_ADDRESS", "127.0.0.1")
+        .env("FERRIS_CACHE_DIR", dir.path().join("cache"))
+        .env("FERRIS_PUBLIC_CAS_DIR", dir.path().join("public-cas"))
+        .env("FERRIS_BES_DATA_DIR", dir.path().join("bes"))
+        .env("FERRIS_AUTH_ENABLED", "true")
+        .env("FERRIS_GRPC_AUTH_ENABLED", "true")
+        .env("FERRIS_AUTH_STATIC_TOKENS", "ci-machine-token")
+        .env("FERRIS_GITHUB_OIDC_CONFIG", &config_path)
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(err_log))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn ferris-server for public graph publish e2e");
+
+    let http_base = format!("http://127.0.0.1:{http_port}");
+    let http = reqwest::Client::new();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let logs = std::fs::read_to_string(dir.path().join("server.log")).unwrap_or_default();
+            panic!("ferris-server exited early with {status}:\n{logs}");
+        }
+        if let Ok(resp) = http.get(format!("{http_base}/readyz")).send().await {
+            if resp.status().is_success() {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for /readyz");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let pub_main_jwt = sign_github_jwt(&github_issuer, AUDIENCE, "push", "refs/heads/main");
+    let pub_pr_jwt = sign_github_jwt(
+        &github_issuer,
+        AUDIENCE,
+        "pull_request",
+        "refs/pull/42/merge",
+    );
+    let priv_main_jwt = sign_github_jwt_for(
+        &github_issuer,
+        AUDIENCE,
+        "999999999",
+        "13787208",
+        "xangcastle/private_repo/.github/workflows/ci.yml",
+        "push",
+        "refs/heads/main",
+    );
+
+    let (pub_bytes, pub_sha) = sample_e2e_graph_zstd(
+        "rules-vite",
+        Some("partial query from https://ci-user:secret-pub@git.internal/rules_vite.git"),
+        None,
+    );
+    let (shared_bytes, shared_sha) = sample_e2e_graph_zstd("internal-mono", None, None);
+
+    let shared_put = http
+        .put(format!("{http_base}/api/graphs/internal-mono"))
+        .header(header::AUTHORIZATION, "Bearer ci-machine-token")
+        .header("x-graph-sha256", &shared_sha)
+        .body(shared_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared_put.status(), StatusCode::OK);
+
+    let pub_put = http
+        .put(format!("{http_base}/api/graphs/rules-vite"))
+        .header(header::AUTHORIZATION, format!("Bearer {pub_main_jwt}"))
+        .header("x-graph-sha256", &pub_sha)
+        .body(pub_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pub_put.status(), StatusCode::OK);
+    let pub_put_text = pub_put.text().await.unwrap();
+    assert!(!pub_put_text.contains("secret-pub"));
+    let pub_put_json: serde_json::Value = serde_json::from_str(&pub_put_text).unwrap();
+    assert_eq!(pub_put_json["tenant"], TENANT);
+    assert_eq!(pub_put_json["workspace"], "rules-vite");
+
+    let cross_shared = http
+        .put(format!(
+            "{http_base}/api/graphs/internal-mono?tenant=_shared"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {pub_main_jwt}"))
+        .header("x-graph-sha256", &pub_sha)
+        .body(pub_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_shared.status(), StatusCode::BAD_REQUEST);
+
+    let cross_other = http
+        .put(format!(
+            "{http_base}/api/graphs/rules-vite?tenant={private_tenant}"
+        ))
+        .header(header::AUTHORIZATION, format!("Bearer {pub_main_jwt}"))
+        .header("x-graph-sha256", &pub_sha)
+        .body(pub_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_other.status(), StatusCode::FORBIDDEN);
+
+    let pr_put = http
+        .put(format!("{http_base}/api/graphs/rules-vite"))
+        .header(header::AUTHORIZATION, format!("Bearer {pub_pr_jwt}"))
+        .header("x-graph-sha256", &pub_sha)
+        .body(pub_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pr_put.status(), StatusCode::FORBIDDEN);
+
+    let priv_put = http
+        .put(format!("{http_base}/api/graphs/private-repo"))
+        .header(header::AUTHORIZATION, format!("Bearer {priv_main_jwt}"))
+        .header("x-graph-sha256", &pub_sha)
+        .body(pub_bytes)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(priv_put.status(), StatusCode::FORBIDDEN);
+
+    let gh_del = http
+        .delete(format!("{http_base}/api/graphs/rules-vite"))
+        .header(header::AUTHORIZATION, format!("Bearer {pub_main_jwt}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gh_del.status(), StatusCode::FORBIDDEN);
+
+    for forbidden_get in [
+        "/api/graphs",
+        "/api/graphs/rules-vite/roots",
+        "/api/builds",
+        "/api/workers",
+    ] {
+        let resp = http
+            .get(format!("{http_base}{forbidden_get}"))
+            .header(header::AUTHORIZATION, format!("Bearer {pub_main_jwt}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "GitHub JWT GET {forbidden_get} must remain 403"
+        );
+    }
+
+    let anon_list = http
+        .get(format!("{http_base}/api/graphs"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon_list.status(), StatusCode::OK);
+    let anon_json: serde_json::Value =
+        serde_json::from_slice(&anon_list.bytes().await.unwrap()).unwrap();
+    let list_ws = anon_json["workspaces"].as_array().unwrap();
+    assert_eq!(list_ws.len(), 1);
+    assert_eq!(list_ws[0]["tenant"], TENANT);
+    assert_eq!(list_ws[0]["workspace"], "rules-vite");
+
+    let anon_shared = http
+        .get(format!("{http_base}/api/graphs/internal-mono/roots"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon_shared.status(), StatusCode::NOT_FOUND);
+
+    let checkout_dir = dir.path().join("checkout");
+    std::fs::create_dir_all(&checkout_dir).unwrap();
+    std::fs::write(
+        checkout_dir.join("MODULE.bazel"),
+        "module(name = \"cli_oidc_ws\", version = \"0.1.0\")\n",
+    )
+    .unwrap();
+    let fake_bazel = dir.path().join("fake-bazel.sh");
+    std::fs::write(
+        &fake_bazel,
+        "#!/usr/bin/env bash\nset -euo pipefail\nif [[ \"$1\" == \"query\" ]]; then\n  printf '%s\\n' '{\"type\":\"SOURCE_FILE\",\"sourceFile\":{\"name\":\"//lib:core.rs\"}}' '{\"type\":\"RULE\",\"rule\":{\"name\":\"//lib:core\",\"ruleClass\":\"rust_library\",\"ruleInput\":[\"//lib:core.rs\"]}}'\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake_bazel).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_bazel, perms).unwrap();
+    }
+
+    let runner_temp = dir.path().join("runner-temp");
+    std::fs::create_dir_all(&runner_temp).unwrap();
+    let cli_out = TokioCommand::new(&cli_bin)
+        .args([
+            "graph",
+            "publish",
+            "--api-url",
+            &http_base,
+            "--github-oidc",
+            "--audience",
+            AUDIENCE,
+            "--dir",
+            checkout_dir.to_str().unwrap(),
+            "--bazel",
+            fake_bazel.to_str().unwrap(),
+            "--no-git",
+            "--no-modules",
+        ])
+        .env("ACTIONS_ID_TOKEN_REQUEST_URL", &token_url)
+        .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "gh-actions-e2e-req-token")
+        .env("RUNNER_TEMP", &runner_temp)
+        .output()
+        .await
+        .expect("run ferris-cli graph publish --github-oidc");
+    assert!(
+        cli_out.status.success(),
+        "ferris-cli graph publish --github-oidc failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cli_out.stdout),
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    assert!(token_calls.load(Ordering::SeqCst) >= 1);
+
+    let cli_roots = http
+        .get(format!("{http_base}/api/graphs/cli_oidc_ws/roots"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cli_roots.status(), StatusCode::OK);
+
+    let _ = child.start_kill();
+}
+
 #[tokio::test]
 async fn single_host_builds_ferrisrbe_dev_default_authenticates_against_real_server() {
     let public_audience = "https://app.ferris.build";
@@ -2983,4 +3581,305 @@ async fn server_degrades_gracefully_when_public_s3_bucket_and_public_worker_secr
     assert_ne!(pub_err.code(), Code::Ok);
 
     let _ = child.start_kill();
+}
+
+#[tokio::test]
+async fn real_server_allow_execute_false_blocks_execution_while_allowing_cache_and_bes() {
+    let github_issuer = start_mock_github_oidc().await;
+    let server = start_server_with_public_bes(&github_issuer, true).await;
+
+    let cache_only_config = serde_json::json!({
+        "issuer": github_issuer,
+        "audience": AUDIENCE,
+        "repos": [{
+            "tenant": TENANT,
+            "repository_id": "1398659858",
+            "repository_owner_id": "13787208",
+            "default_branch": "main",
+            "pr_role": "developer",
+            "allowed_workflow_ref_prefixes": [
+                "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@"
+            ],
+            "disabled": false,
+            "public_bes": true,
+            "allow_execute": false
+        }]
+    });
+    std::fs::write(
+        &server.config_path,
+        serde_json::to_vec(&cache_only_config).unwrap(),
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let push_jwt = sign_github_jwt(&github_issuer, AUDIENCE, "push", "refs/heads/main");
+    let push_auth = BearerAuth::new(Some(&push_jwt)).unwrap();
+    let pr_jwt = sign_github_jwt(
+        &github_issuer,
+        AUDIENCE,
+        "pull_request",
+        "refs/pull/42/merge",
+    );
+    let pr_auth = BearerAuth::new(Some(&pr_jwt)).unwrap();
+
+    let mut push_exec =
+        ExecutionClient::with_interceptor(server.grpc_channel.clone(), push_auth.clone());
+    let exec_err = push_exec
+        .execute(ExecuteRequest {
+            instance_name: TENANT.to_string(),
+            action_digest: Some(Digest {
+                hash: "0".repeat(64),
+                size_bytes: 0,
+            }),
+            skip_cache_lookup: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("allow_execute=false must deny Execution/Execute for push JWT");
+    assert_eq!(exec_err.code(), Code::PermissionDenied);
+
+    let mut pr_exec =
+        ExecutionClient::with_interceptor(server.grpc_channel.clone(), pr_auth.clone());
+    let pr_exec_err = pr_exec
+        .execute(ExecuteRequest {
+            instance_name: TENANT.to_string(),
+            action_digest: Some(Digest {
+                hash: "0".repeat(64),
+                size_bytes: 0,
+            }),
+            skip_cache_lookup: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("allow_execute=false must deny Execution/Execute for PR JWT");
+    assert_eq!(pr_exec_err.code(), Code::PermissionDenied);
+
+    let payload = b"cache-only-pilot-blob".to_vec();
+    let digest = DigestInfo::from_bytes(&payload);
+    let proto_digest = Digest {
+        hash: digest.hash_to_string(),
+        size_bytes: digest.size,
+    };
+    let mut push_cas = ContentAddressableStorageClient::with_interceptor(
+        server.grpc_channel.clone(),
+        push_auth.clone(),
+    );
+    let update = push_cas
+        .batch_update_blobs(BatchUpdateBlobsRequest {
+            instance_name: TENANT.to_string(),
+            requests: vec![batch_update_blobs_request::Request {
+                digest: Some(proto_digest.clone()),
+                data: payload,
+                compressor: 0,
+            }],
+            digest_function: 0,
+        })
+        .await
+        .expect("CAS write must remain allowed")
+        .into_inner();
+    assert_eq!(update.responses[0].status.as_ref().map(|s| s.code), Some(0));
+
+    let mut push_ac =
+        ActionCacheClient::with_interceptor(server.grpc_channel.clone(), push_auth.clone());
+    push_ac
+        .update_action_result(UpdateActionResultRequest {
+            instance_name: TENANT.to_string(),
+            action_digest: Some(proto_digest.clone()),
+            action_result: Some(ActionResult {
+                exit_code: 0,
+                ..Default::default()
+            }),
+            results_cache_policy: None,
+            digest_function: 0,
+        })
+        .await
+        .expect("push JWT must be able to write ActionCache");
+
+    let mut pr_ac = ActionCacheClient::with_interceptor(server.grpc_channel.clone(), pr_auth);
+    let cached = pr_ac
+        .get_action_result(GetActionResultRequest {
+            instance_name: TENANT.to_string(),
+            action_digest: Some(proto_digest.clone()),
+            ..Default::default()
+        })
+        .await
+        .expect("PR JWT must be able to read ActionCache")
+        .into_inner();
+    assert_eq!(cached.exit_code, 0);
+
+    let pr_write_err = pr_ac
+        .update_action_result(UpdateActionResultRequest {
+            instance_name: TENANT.to_string(),
+            action_digest: Some(proto_digest),
+            action_result: Some(ActionResult {
+                exit_code: 0,
+                ..Default::default()
+            }),
+            results_cache_policy: None,
+            digest_function: 0,
+        })
+        .await
+        .expect_err("PR JWT must still be denied ActionCache writes");
+    assert_eq!(pr_write_err.code(), Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn real_server_exports_per_tenant_cas_bytes_and_service_request_metrics() {
+    let github_issuer = start_mock_github_oidc().await;
+    let server = start_server_with_public_bes(&github_issuer, true).await;
+
+    let push_jwt = sign_github_jwt(&github_issuer, AUDIENCE, "push", "refs/heads/main");
+    let push_auth = BearerAuth::new(Some(&push_jwt)).unwrap();
+
+    let batch_payload = b"tenant-metrics-batch-blob-payload".to_vec();
+    let batch_digest = DigestInfo::from_bytes(&batch_payload);
+    let batch_proto = Digest {
+        hash: batch_digest.hash_to_string(),
+        size_bytes: batch_digest.size,
+    };
+
+    let mut cas = ContentAddressableStorageClient::with_interceptor(
+        server.grpc_channel.clone(),
+        push_auth.clone(),
+    );
+    cas.batch_update_blobs(BatchUpdateBlobsRequest {
+        instance_name: TENANT.to_string(),
+        requests: vec![batch_update_blobs_request::Request {
+            digest: Some(batch_proto.clone()),
+            data: batch_payload.clone(),
+            compressor: 0,
+        }],
+        digest_function: 0,
+    })
+    .await
+    .expect("BatchUpdateBlobs");
+
+    cas.batch_read_blobs(BatchReadBlobsRequest {
+        instance_name: TENANT.to_string(),
+        digests: vec![batch_proto.clone()],
+        acceptable_compressors: vec![],
+        digest_function: 0,
+    })
+    .await
+    .expect("BatchReadBlobs");
+
+    let stream_payload = b"tenant-metrics-bytestream-payload-1234567890".to_vec();
+    let stream_digest = DigestInfo::from_bytes(&stream_payload);
+    let write_resource = format!(
+        "{TENANT}/uploads/metrics-test-uuid/blobs/{}/{}",
+        stream_digest.hash_to_string(),
+        stream_digest.size
+    );
+    let read_resource = format!(
+        "{TENANT}/blobs/{}/{}",
+        stream_digest.hash_to_string(),
+        stream_digest.size
+    );
+
+    let mut bs = ByteStreamClient::with_interceptor(server.grpc_channel.clone(), push_auth.clone());
+    bs.write(tokio_stream::iter(vec![WriteRequest {
+        resource_name: write_resource,
+        write_offset: 0,
+        finish_write: true,
+        data: stream_payload.clone(),
+    }]))
+    .await
+    .expect("ByteStream::Write");
+
+    let mut read_stream = bs
+        .read(ReadRequest {
+            resource_name: read_resource,
+            read_offset: 0,
+            read_limit: 0,
+        })
+        .await
+        .expect("ByteStream::Read")
+        .into_inner();
+    let mut streamed_bytes = Vec::new();
+    while let Some(chunk) = read_stream.message().await.expect("read chunk") {
+        streamed_bytes.extend_from_slice(&chunk.data);
+    }
+    assert_eq!(streamed_bytes, stream_payload);
+
+    let mut ac =
+        ActionCacheClient::with_interceptor(server.grpc_channel.clone(), push_auth.clone());
+    ac.update_action_result(UpdateActionResultRequest {
+        instance_name: TENANT.to_string(),
+        action_digest: Some(batch_proto.clone()),
+        action_result: Some(ActionResult {
+            exit_code: 0,
+            ..Default::default()
+        }),
+        results_cache_policy: None,
+        digest_function: 0,
+    })
+    .await
+    .expect("UpdateActionResult");
+
+    ac.get_action_result(GetActionResultRequest {
+        instance_name: TENANT.to_string(),
+        action_digest: Some(batch_proto),
+        ..Default::default()
+    })
+    .await
+    .expect("GetActionResult");
+
+    let mut bes = PublishBuildEventClient::with_interceptor(server.grpc_channel.clone(), push_auth);
+    let inv = "e2e-metrics-inv-1";
+    let events = vec![
+        bes_event_request(
+            inv,
+            1,
+            bazel_any_event(BazelBuildEvent {
+                payload: Some(BesPayload::Started(BuildStarted {
+                    uuid: inv.to_string(),
+                    command: "test".to_string(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+        ),
+        bes_event_request(
+            inv,
+            2,
+            bazel_any_event(BazelBuildEvent {
+                payload: Some(BesPayload::Finished(BuildFinished::default())),
+                last_message: true,
+                ..Default::default()
+            }),
+        ),
+    ];
+    let mut acks = bes
+        .publish_build_tool_event_stream(tokio_stream::iter(events))
+        .await
+        .expect("PublishBuildToolEventStream")
+        .into_inner();
+    while acks.message().await.expect("BES ack").is_some() {}
+
+    let expected_bytes = (batch_payload.len() + stream_payload.len()) as u64;
+    let body = reqwest::Client::new()
+        .get(format!("{}/metrics", server.http_base))
+        .send()
+        .await
+        .expect("GET /metrics")
+        .text()
+        .await
+        .expect("metrics body");
+
+    for expected in [
+        format!(
+            r#"rbe_tenant_cas_bytes_total{{direction="read",tenant="{TENANT}"}} {expected_bytes}"#
+        ),
+        format!(
+            r#"rbe_tenant_cas_bytes_total{{direction="write",tenant="{TENANT}"}} {expected_bytes}"#
+        ),
+        format!(r#"rbe_tenant_requests_total{{service="cas",tenant="{TENANT}"}} 4"#),
+        format!(r#"rbe_tenant_requests_total{{service="ac",tenant="{TENANT}"}} 2"#),
+        format!(r#"rbe_tenant_requests_total{{service="bes",tenant="{TENANT}"}} 1"#),
+    ] {
+        assert!(
+            body.lines().any(|line| line == expected),
+            "expected `{expected}` in /metrics:\n{body}"
+        );
+    }
 }

@@ -1,6 +1,7 @@
 //! What the leader and the producers of warm images tell each other.
 
 use std::collections::BTreeMap;
+use std::path::{Component, Path};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,11 @@ pub struct WarmProfile {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub repo_url: String,
     pub workspace: String,
+    /// Git repository root containing `workspace` when Bazel runs in a
+    /// subdirectory (for example `e2e/react` inside `GITHUB_WORKSPACE`).
+    /// Absent when `workspace` is already the repository root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
     /// `--binary_path` of the client: another binary starts another server.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub bazel: String,
@@ -176,6 +182,86 @@ pub struct WarmProfile {
     pub warmed: Option<Warmed>,
 }
 
+impl WarmProfile {
+    /// Returns the validated git repository root for this profile (either
+    /// `repo_root` when set or `workspace`), rejecting traversal, paths
+    /// outside `cache_dir` (when non-empty), or a `repo_root` that is not a
+    /// clean ancestor of `workspace`.
+    pub fn effective_repo_root(&self, cache_dir: &str) -> Result<&str, String> {
+        validate_repo_root(&self.workspace, self.repo_root.as_deref(), cache_dir)
+    }
+}
+
+fn has_unsafe_path_chars(path: &str) -> bool {
+    path.is_empty() || path.contains('\0') || path.contains('\n') || path.contains('\r')
+}
+
+fn has_parent_dir(path: &Path) -> bool {
+    path.components()
+        .any(|component| matches!(component, Component::ParentDir))
+}
+
+fn is_strictly_under(path: &Path, cache_dir: &str) -> bool {
+    let trimmed = cache_dir.trim_end_matches('/');
+    let cache = Path::new(if trimmed.is_empty() && cache_dir.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    });
+    cache.is_absolute() && !has_parent_dir(cache) && path.starts_with(cache) && path != cache
+}
+
+/// Validates `repo_root` (which may originate from untrusted `REPO_ROOT` build
+/// metadata) against `workspace` and `cache_dir` (`FERRIS_CACHE`).
+///
+/// Rejects empty or relative paths, `..` components, control characters, paths
+/// outside `cache_dir` when `cache_dir` is non-empty, and any `repo_root` that
+/// is not a clean component-wise ancestor of (or equal to) `workspace`.
+pub fn validate_repo_root<'a>(
+    workspace: &'a str,
+    repo_root: Option<&'a str>,
+    cache_dir: &str,
+) -> Result<&'a str, String> {
+    if has_unsafe_path_chars(workspace) {
+        return Err("workspace is empty or contains control characters".to_string());
+    }
+    let workspace_path = Path::new(workspace);
+    if has_parent_dir(workspace_path) {
+        return Err(format!("workspace contains '..': {workspace}"));
+    }
+    if !cache_dir.is_empty()
+        && (!workspace_path.is_absolute() || !is_strictly_under(workspace_path, cache_dir))
+    {
+        return Err(format!(
+            "workspace {workspace} is outside cache_dir {cache_dir}"
+        ));
+    }
+    let Some(root) = repo_root else {
+        return Ok(workspace);
+    };
+    if has_unsafe_path_chars(root) {
+        return Err("repo_root is empty or contains control characters".to_string());
+    }
+    let root_path = Path::new(root);
+    if !root_path.is_absolute() || !workspace_path.is_absolute() {
+        return Err(format!(
+            "repo_root ({root}) and workspace ({workspace}) must be absolute"
+        ));
+    }
+    if has_parent_dir(root_path) {
+        return Err(format!("repo_root contains '..': {root}"));
+    }
+    if !cache_dir.is_empty() && !is_strictly_under(root_path, cache_dir) {
+        return Err(format!("repo_root {root} is outside cache_dir {cache_dir}"));
+    }
+    if !workspace_path.starts_with(root_path) {
+        return Err(format!(
+            "repo_root {root} is not an ancestor of workspace {workspace}"
+        ));
+    }
+    Ok(root)
+}
+
 /// A producer's replay of a profile, as the BES recorded it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Warmed {
@@ -208,5 +294,74 @@ mod tests {
             warm_image_label_from_key(&warm_image_key("warm/bf531904c04aed98/42"))
         );
         assert_ne!(label, warm_image_label("warm/bf531904c04aed98/43"));
+    }
+
+    #[test]
+    fn validate_repo_root_enforces_ancestry_cache_and_traversal_rules() {
+        assert_eq!(
+            validate_repo_root(
+                "/home/runner/_work/app/app/e2e/web",
+                Some("/home/runner/_work/app/app"),
+                "/home/runner/_work/app",
+            ),
+            Ok("/home/runner/_work/app/app")
+        );
+        assert_eq!(
+            validate_repo_root("/home/runner/_work/app/app", None, "/home/runner/_work/app",),
+            Ok("/home/runner/_work/app/app")
+        );
+        assert_eq!(
+            validate_repo_root("/ws/e2e/web", Some("/ws"), "/"),
+            Ok("/ws")
+        );
+        assert!(validate_repo_root("/ws", Some("/"), "/").is_err());
+        assert!(validate_repo_root(
+            "/home/runner/_work/app/app/e2e/web",
+            Some("/home/runner/_work/app/../escape"),
+            "/home/runner/_work/app",
+        )
+        .is_err());
+        assert!(validate_repo_root(
+            "/home/runner/_work/app/app/e2e/web",
+            Some("/etc"),
+            "/home/runner/_work/app",
+        )
+        .is_err());
+        assert!(validate_repo_root(
+            "/home/runner/_work/app/app/e2e/web",
+            Some("/home/runner/_work/app"),
+            "/home/runner/_work/app",
+        )
+        .is_err());
+        assert!(validate_repo_root(
+            "/home/runner/_work/app/app_other/e2e/web",
+            Some("/home/runner/_work/app/app"),
+            "/home/runner/_work/app",
+        )
+        .is_err());
+        assert!(validate_repo_root(
+            "/home/runner/_work/app/app/e2e/web",
+            Some("relative/path"),
+            "",
+        )
+        .is_err());
+        assert!(validate_repo_root(
+            "/home/runner/_work/app/app/e2e/web",
+            Some("/home/runner/_work/app/app\n"),
+            "/home/runner/_work/app",
+        )
+        .is_err());
+        assert!(validate_repo_root(
+            "/home/runner/_work/app/app/e2e/web",
+            Some(""),
+            "/home/runner/_work/app",
+        )
+        .is_err());
+        assert!(validate_repo_root(
+            "/home/runner/_work/app/app/../escape",
+            None,
+            "/home/runner/_work/app",
+        )
+        .is_err());
     }
 }

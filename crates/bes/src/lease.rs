@@ -47,6 +47,7 @@ const PUBLISHED_TTL: Duration = Duration::from_secs(PROFILES_WINDOW_HOURS * 60 *
 const PROFILES_TTL: Duration = Duration::from_secs(5 * 60);
 
 struct Lease {
+    tenant: String,
     profile: String,
     expires: Instant,
 }
@@ -59,7 +60,7 @@ struct PublishedAt {
 
 struct State {
     leases: HashMap<String, Lease>,
-    published: HashMap<String, PublishedAt>,
+    published: HashMap<(String, String), PublishedAt>,
     profiles: Option<(Instant, Arc<WarmProfiles>)>,
     recovering_until: Instant,
 }
@@ -128,16 +129,17 @@ pub fn fits(profile: &WarmProfile, repos: &[String], cache_dir: &str) -> bool {
     if !repos.is_empty() && !repos.contains(&profile.repo_url) {
         return false;
     }
+    if profile.effective_repo_root(cache_dir).is_err() {
+        return false;
+    }
     if cache_dir.is_empty() {
         return true;
     }
-    let under = format!("{}/", cache_dir.trim_end_matches('/'));
-    profile.workspace.starts_with(&under)
-        && profile.startup_options.iter().any(|option| {
-            option
-                .strip_prefix("--output_base=")
-                .is_some_and(|base| base.starts_with(&under))
+    profile.startup_options.iter().any(|option| {
+        option.strip_prefix("--output_base=").is_some_and(|base| {
+            rbe_core::warm_protocol::validate_repo_root(base, None, cache_dir).is_ok()
         })
+    })
 }
 
 /// The profile for a producer among `eligible`, most used first: `current`
@@ -145,22 +147,23 @@ pub fn fits(profile: &WarmProfile, repos: &[String], cache_dir: &str) -> bool {
 /// else the best ranked one nobody holds.
 pub fn assign<'a>(
     eligible: &'a [WarmProfile],
-    held: &HashSet<String>,
+    held: &HashSet<(String, String)>,
     current: Option<&str>,
     producers: usize,
 ) -> Option<&'a WarmProfile> {
+    let is_held = |p: &WarmProfile| held.contains(&(p.tenant.clone(), p.id.clone()));
     let keeps = eligible
         .iter()
         .take(producers)
-        .find(|p| Some(p.id.as_str()) == current && !held.contains(&p.id));
-    keeps.or_else(|| eligible.iter().find(|p| !held.contains(&p.id)))
+        .find(|p| Some(p.id.as_str()) == current && !is_held(p));
+    keeps.or_else(|| eligible.iter().find(|p| !is_held(p)))
 }
 
-/// The newest commit of `branch` in each repository, from `builds` listed
-/// newest first: the `COMMIT_SHA` of the first build per `REPO_URL` whose
-/// `BRANCH_NAME` is `branch`. A producer's replay is left out, as it carries
-/// the metadata of the job it repeats.
-pub fn branch_heads(builds: &[BuildListItem], branch: &str) -> HashMap<String, String> {
+/// The newest commit of `branch` in each `(tenant, repository)`, from `builds`
+/// listed newest first: the `COMMIT_SHA` of the first build per `(tenant,
+/// REPO_URL)` whose `BRANCH_NAME` is `branch`. A producer's replay is left out,
+/// as it carries the metadata of the job it repeats.
+pub fn branch_heads(builds: &[BuildListItem], branch: &str) -> HashMap<(String, String), String> {
     let mut heads = HashMap::new();
     for build in builds {
         let field = |key: &str| build.metadata.get(key).filter(|v| !v.is_empty());
@@ -170,7 +173,9 @@ pub fn branch_heads(builds: &[BuildListItem], branch: &str) -> HashMap<String, S
             continue;
         }
         if let (Some(repo), Some(commit)) = (field("REPO_URL"), field("COMMIT_SHA")) {
-            heads.entry(repo.clone()).or_insert_with(|| commit.clone());
+            heads
+                .entry((build.tenant.clone(), repo.clone()))
+                .or_insert_with(|| commit.clone());
         }
     }
     heads
@@ -216,11 +221,11 @@ impl WarmLeases {
         if state.leases.is_empty() {
             state.recovering_until = now + LEASE_TTL;
         }
-        let held: HashSet<String> = state
+        let held: HashSet<(String, String)> = state
             .leases
             .iter()
             .filter(|(key, _)| key.as_str() != holder)
-            .map(|(_, lease)| lease.profile.clone())
+            .map(|(_, lease)| (lease.tenant.clone(), lease.profile.clone()))
             .collect();
         let producers = if now < state.recovering_until {
             usize::MAX
@@ -230,16 +235,18 @@ impl WarmLeases {
         let wanted = request.want.as_deref().and_then(|want| {
             eligible
                 .iter()
-                .find(|p| p.id == want && !held.contains(&p.id))
+                .find(|p| p.id == want && !held.contains(&(p.tenant.clone(), p.id.clone())))
         });
         let profile = wanted
             .or_else(|| assign(eligible, &held, request.current.as_deref(), producers))
             .cloned();
         match &profile {
             Some(profile) => {
+                let key = (profile.tenant.clone(), profile.id.clone());
                 state.leases.insert(
                     holder.to_string(),
                     Lease {
+                        tenant: profile.tenant.clone(),
                         profile: profile.id.clone(),
                         expires: now + LEASE_TTL,
                     },
@@ -251,7 +258,7 @@ impl WarmLeases {
                 {
                     let unchanged = state
                         .published
-                        .get(&profile.id)
+                        .get(&key)
                         .filter(|p| p.published == published)
                         .map(|p| p.at);
                     let at = unchanged.unwrap_or_else(Utc::now);
@@ -271,7 +278,7 @@ impl WarmLeases {
                         }
                     }
                     state.published.insert(
-                        profile.id.clone(),
+                        key,
                         PublishedAt {
                             published,
                             at,
@@ -287,7 +294,7 @@ impl WarmLeases {
         let image = profile.as_ref().and_then(|p| {
             state
                 .published
-                .get(&p.id)
+                .get(&(p.tenant.clone(), p.id.clone()))
                 .filter(|published| published.expires > now)
                 .map(|published| published.published.clone())
         });
@@ -298,13 +305,21 @@ impl WarmLeases {
         }
     }
 
-    /// Publishes `published`, pushed at `at`, for `profile` unless a producer
-    /// already announced an image of it; returns whether it did. Published
-    /// images live in the leader's memory: a new leader recovers them from the
-    /// images' manifests instead of serving none until each profile's next
-    /// round, while every job starts cold. An image older than its lifetime is
-    /// left out, and a restored one expires when it would have.
+    /// Publishes `published`, pushed at `at`, for `profile` of the shared
+    /// tenant unless a producer already announced an image of it.
     pub fn restore(&self, profile: &str, published: Published, at: DateTime<Utc>) -> bool {
+        self.restore_for_tenant("", profile, published, at)
+    }
+
+    /// Publishes `published`, pushed at `at`, for `(tenant, profile)` unless a
+    /// producer already announced an image of it; returns whether it did.
+    pub fn restore_for_tenant(
+        &self,
+        tenant: &str,
+        profile: &str,
+        published: Published,
+        at: DateTime<Utc>,
+    ) -> bool {
         let now = Instant::now();
         let Some(left) = (Utc::now() - at)
             .to_std()
@@ -313,16 +328,13 @@ impl WarmLeases {
         else {
             return false;
         };
+        let key = (tenant.to_string(), profile.to_string());
         let mut state = self.state.lock();
-        if state
-            .published
-            .get(profile)
-            .is_some_and(|p| p.expires > now)
-        {
+        if state.published.get(&key).is_some_and(|p| p.expires > now) {
             return false;
         }
         state.published.insert(
-            profile.to_string(),
+            key,
             PublishedAt {
                 published,
                 at,
@@ -364,60 +376,78 @@ impl WarmLeases {
     pub fn stale<'a>(
         &self,
         eligible: &'a [WarmProfile],
-        heads: &HashMap<String, String>,
+        heads: &HashMap<(String, String), String>,
         min_age: Duration,
     ) -> Vec<&'a WarmProfile> {
         let now = Instant::now();
         let oldest_fresh = Utc::now() - chrono::Duration::from_std(min_age).unwrap_or_default();
         let state = self.state.lock();
-        let held: HashSet<&str> = state
+        let held: HashSet<(&str, &str)> = state
             .leases
             .values()
             .filter(|lease| lease.expires > now)
-            .map(|lease| lease.profile.as_str())
+            .map(|lease| (lease.tenant.as_str(), lease.profile.as_str()))
             .collect();
         eligible
             .iter()
-            .filter(|profile| !held.contains(profile.id.as_str()))
+            .filter(|profile| !held.contains(&(profile.tenant.as_str(), profile.id.as_str())))
             .filter(|profile| {
-                heads.get(&profile.repo_url).is_some_and(|head| {
-                    state
-                        .published
-                        .get(&profile.id)
-                        .filter(|p| p.expires > now)
-                        .is_none_or(|p| &p.published.commit != head && p.at <= oldest_fresh)
-                })
+                heads
+                    .get(&(profile.tenant.clone(), profile.repo_url.clone()))
+                    .is_some_and(|head| {
+                        state
+                            .published
+                            .get(&(profile.tenant.clone(), profile.id.clone()))
+                            .filter(|p| p.expires > now)
+                            .is_none_or(|p| &p.published.commit != head && p.at <= oldest_fresh)
+                    })
             })
             .collect()
     }
 
-    /// Stops serving `image` for `profile`; returns whether it was served. A
-    /// newer image announced meanwhile is kept.
+    /// Stops serving `image` for `profile` of the shared tenant; returns
+    /// whether it was served.
     pub fn withdraw(&self, profile: &str, image: &str) -> bool {
+        self.withdraw_for_tenant("", profile, image)
+    }
+
+    /// Stops serving `image` for `(tenant, profile)`; returns whether it was
+    /// served. A newer image announced meanwhile is kept.
+    pub fn withdraw_for_tenant(&self, tenant: &str, profile: &str, image: &str) -> bool {
+        let key = (tenant.to_string(), profile.to_string());
         let mut state = self.state.lock();
         if state
             .published
-            .get(profile)
+            .get(&key)
             .is_none_or(|p| p.published.image != image)
         {
             return false;
         }
-        state.published.remove(profile);
+        state.published.remove(&key);
         true
     }
 
     /// The image served for each profile, announced or restored and not
     /// expired: everything a job may be told to pull.
     pub fn served(&self) -> Vec<(String, Published)> {
+        self.served_entries()
+            .into_iter()
+            .map(|(_, profile, published)| (profile, published))
+            .collect()
+    }
+
+    /// The image served for each `(tenant, profile)`, announced or restored
+    /// and not expired.
+    pub fn served_entries(&self) -> Vec<(String, String, Published)> {
         let now = Instant::now();
         let state = self.state.lock();
-        let mut served: Vec<(String, Published)> = state
+        let mut served: Vec<(String, String, Published)> = state
             .published
             .iter()
             .filter(|(_, p)| p.expires > now)
-            .map(|(profile, p)| (profile.clone(), p.published.clone()))
+            .map(|((tenant, profile), p)| (tenant.clone(), profile.clone(), p.published.clone()))
             .collect();
-        served.sort_by(|a, b| a.0.cmp(&b.0));
+        served.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         served
     }
 
@@ -432,20 +462,23 @@ impl WarmLeases {
     ) -> Option<WarmImage> {
         let state = self.state.lock();
         let now = Instant::now();
-        let mut candidates: Vec<(&String, f64)> = profiles
+        let mut candidates: Vec<(&String, &String, f64)> = profiles
             .jobs
             .iter()
             .filter(|j| j.name == job && visible(&j.tenant))
             .filter(|j| repo_url.is_none_or(|url| j.repo_url == url))
-            .flat_map(|j| j.profiles.iter().map(|(id, share)| (id, *share)))
+            .flat_map(|j| j.profiles.iter().map(|(id, share)| (&j.tenant, id, *share)))
             .collect();
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-        candidates.into_iter().find_map(|(id, share)| {
-            let published = state.published.get(id).filter(|p| p.expires > now)?;
+        candidates.sort_by(|a, b| b.2.total_cmp(&a.2));
+        candidates.into_iter().find_map(|(tenant, id, share)| {
+            let published = state
+                .published
+                .get(&(tenant.clone(), id.clone()))
+                .filter(|p| p.expires > now)?;
             let profile = profiles
                 .profiles
                 .iter()
-                .find(|p| &p.id == id && visible(&p.tenant))?;
+                .find(|p| &p.tenant == tenant && &p.id == id && visible(&p.tenant))?;
             Some(WarmImage {
                 published: published.published.clone(),
                 published_at: published.at,
@@ -477,7 +510,7 @@ impl WarmLeases {
             .filter_map(|profile| {
                 let published = state
                     .published
-                    .get(&profile.id)
+                    .get(&(profile.tenant.clone(), profile.id.clone()))
                     .filter(|p| p.expires > now)?;
                 Some(WarmImage {
                     published: published.published.clone(),
@@ -567,7 +600,10 @@ mod tests {
             round: None,
         };
         assert!(leases.restore("p", restored.clone(), Utc::now()));
-        let heads = HashMap::from([("https://git/acme".to_string(), "new".to_string())]);
+        let heads = HashMap::from([(
+            (String::new(), "https://git/acme".to_string()),
+            "new".to_string(),
+        )]);
         assert_eq!(leases.stale(&all, &heads, Duration::ZERO).len(), 1);
         publish(&leases, "producer-0", "p", "new", &all);
         assert!(!leases.restore("p", restored, Utc::now()));
@@ -812,7 +848,10 @@ mod tests {
             .lock()
             .leases
             .retain(|holder, _| holder == "p2");
-        let heads = HashMap::from([("https://git/acme".to_string(), "head".to_string())]);
+        let heads = HashMap::from([(
+            (String::new(), "https://git/acme".to_string()),
+            "head".to_string(),
+        )]);
         let stale: Vec<&str> = leases
             .stale(&profiles, &heads, Duration::ZERO)
             .iter()
@@ -830,7 +869,10 @@ mod tests {
         let profiles = ranked(&["behind", "never"]);
         publish(&leases, "p1", "behind", "old", &profiles);
         leases.state.lock().leases.clear();
-        let heads = HashMap::from([("https://git/acme".to_string(), "head".to_string())]);
+        let heads = HashMap::from([(
+            (String::new(), "https://git/acme".to_string()),
+            "head".to_string(),
+        )]);
         let stale = |min_age| -> Vec<&str> {
             leases
                 .stale(&profiles, &heads, min_age)
@@ -870,7 +912,51 @@ mod tests {
         ];
         assert_eq!(
             branch_heads(&builds, "main"),
-            HashMap::from([("r".to_string(), "new".to_string())])
+            HashMap::from([((String::new(), "r".to_string()), "new".to_string())])
+        );
+    }
+
+    #[test]
+    fn branch_heads_and_stale_never_collide_across_tenants_with_same_repo_url() {
+        let mut oss_build = build(&[
+            ("BRANCH_NAME", "main"),
+            ("REPO_URL", "https://git/acme"),
+            ("COMMIT_SHA", "oss-spoofed-head"),
+        ]);
+        oss_build.tenant = "gh-oss".to_string();
+        let shared_build = build(&[
+            ("BRANCH_NAME", "main"),
+            ("REPO_URL", "https://git/acme"),
+            ("COMMIT_SHA", "shared-head"),
+        ]);
+        let heads = branch_heads(&[oss_build, shared_build], "main");
+        assert_eq!(
+            heads.get(&(String::new(), "https://git/acme".to_string())),
+            Some(&"shared-head".to_string())
+        );
+        assert_eq!(
+            heads.get(&("gh-oss".to_string(), "https://git/acme".to_string())),
+            Some(&"oss-spoofed-head".to_string())
+        );
+
+        let leases = WarmLeases::default();
+        let shared_profiles = ranked(&["p"]);
+        publish(&leases, "p0", "p", "shared-head", &shared_profiles);
+        leases.state.lock().leases.clear();
+        assert!(
+            leases
+                .stale(&shared_profiles, &heads, Duration::ZERO)
+                .is_empty(),
+            "OSS tenant build with the same REPO_URL must not mark shared profile stale"
+        );
+
+        let mut oss_profile = profile("p", "/cache/oss");
+        oss_profile.tenant = "gh-oss".to_string();
+        assert_eq!(
+            leases
+                .stale(std::slice::from_ref(&oss_profile), &heads, Duration::ZERO)
+                .len(),
+            1
         );
     }
 
@@ -1078,5 +1164,139 @@ mod tests {
         });
         assert_eq!(leased(leases.lease("p1", &stale, &profiles)), "");
         assert!(leases.state.lock().published.is_empty());
+    }
+
+    #[test]
+    fn leases_and_published_images_are_isolated_per_tenant_even_for_identical_profile_ids() {
+        let leases = WarmLeases::default();
+        let mut prof_a = profile("shared-id", "/cache/a");
+        prof_a.tenant = "gh-a".to_string();
+        prof_a.builds = 10;
+        let mut prof_b = profile("shared-id", "/cache/b");
+        prof_b.tenant = "gh-b".to_string();
+        prof_b.builds = 10;
+
+        let ans_a = leases.lease("a/p0", &request("p0", None), std::slice::from_ref(&prof_a));
+        assert_eq!(ans_a.profile.as_ref().unwrap().tenant, "gh-a");
+        let ans_b = leases.lease("b/p0", &request("p0", None), std::slice::from_ref(&prof_b));
+        assert_eq!(
+            ans_b.profile.as_ref().unwrap().tenant,
+            "gh-b",
+            "tenant A holding shared-id must not block tenant B"
+        );
+
+        let mut pub_a = request("p0", Some("shared-id"));
+        pub_a.published = Some(Published {
+            image: "warm/a-img".to_string(),
+            commit: "aaa".to_string(),
+            generation: "1".to_string(),
+            round: None,
+        });
+        leases.lease("a/p0", &pub_a, std::slice::from_ref(&prof_a));
+
+        let mut pub_b = request("p0", Some("shared-id"));
+        pub_b.published = Some(Published {
+            image: "warm/b-img".to_string(),
+            commit: "bbb".to_string(),
+            generation: "1".to_string(),
+            round: None,
+        });
+        leases.lease("b/p0", &pub_b, std::slice::from_ref(&prof_b));
+
+        let warm = WarmProfiles {
+            window_hours: 96,
+            profiles: vec![prof_a.clone(), prof_b.clone()],
+            jobs: vec![
+                WarmJob {
+                    name: "build".to_string(),
+                    repo_url: "https://git/acme".to_string(),
+                    tenant: "gh-a".to_string(),
+                    builds: 10,
+                    sampled: 10,
+                    profiles: BTreeMap::from([("shared-id".to_string(), 1.0)]),
+                },
+                WarmJob {
+                    name: "build".to_string(),
+                    repo_url: "https://git/acme".to_string(),
+                    tenant: "gh-b".to_string(),
+                    builds: 10,
+                    sampled: 10,
+                    profiles: BTreeMap::from([("shared-id".to_string(), 1.0)]),
+                },
+            ],
+        };
+
+        let img_a = leases
+            .image_for(&warm, "build", Some("https://git/acme"), |t| t == "gh-a")
+            .unwrap();
+        assert_eq!(img_a.published.image, "warm/a-img");
+        let img_b = leases
+            .image_for(&warm, "build", Some("https://git/acme"), |t| t == "gh-b")
+            .unwrap();
+        assert_eq!(img_b.published.image, "warm/b-img");
+        assert!(leases
+            .image_for(&warm, "build", Some("https://git/acme"), |t| t == "gh-c")
+            .is_none());
+
+        assert!(leases.withdraw_for_tenant("gh-a", "shared-id", "warm/a-img"));
+        assert!(leases
+            .image_for(&warm, "build", Some("https://git/acme"), |t| t == "gh-a")
+            .is_none());
+        assert_eq!(
+            leases
+                .image_for(&warm, "build", Some("https://git/acme"), |t| t == "gh-b")
+                .unwrap()
+                .published
+                .image,
+            "warm/b-img"
+        );
+    }
+
+    #[test]
+    fn fits_validates_repo_root_security_invariants() {
+        let repos = vec!["https://git/acme".to_string()];
+        let cache = "/home/runner/_work/app";
+
+        let mut valid = profile("web", "/home/runner/_work/app/app/e2e/web");
+        valid.repo_root = Some("/home/runner/_work/app/app".to_string());
+        assert!(fits(&valid, &repos, cache));
+
+        let mut traversal = valid.clone();
+        traversal.repo_root = Some("/home/runner/_work/app/../escape".to_string());
+        assert!(!fits(&traversal, &repos, cache));
+
+        let mut outside_cache = valid.clone();
+        outside_cache.repo_root = Some("/etc".to_string());
+        assert!(!fits(&outside_cache, &repos, cache));
+
+        let mut equal_cache = valid.clone();
+        equal_cache.repo_root = Some(cache.to_string());
+        assert!(!fits(&equal_cache, &repos, cache));
+
+        let mut non_ancestor = valid.clone();
+        non_ancestor.repo_root = Some("/home/runner/_work/app/other".to_string());
+        assert!(!fits(&non_ancestor, &repos, cache));
+
+        let mut prefix_collision = profile("web", "/home/runner/_work/app/app_evil/e2e/web");
+        prefix_collision.repo_root = Some("/home/runner/_work/app/app".to_string());
+        assert!(!fits(&prefix_collision, &repos, cache));
+
+        let mut empty_cache_non_ancestor = valid.clone();
+        empty_cache_non_ancestor.repo_root = Some("/etc".to_string());
+        assert!(!fits(&empty_cache_non_ancestor, &repos, ""));
+
+        let mut trailing_dotdot_output_base = valid.clone();
+        trailing_dotdot_output_base.startup_options =
+            vec!["--output_base=/home/runner/_work/app/ob/..".to_string()];
+        assert!(!fits(&trailing_dotdot_output_base, &repos, cache));
+
+        let mut mid_dotdot_output_base = valid.clone();
+        mid_dotdot_output_base.startup_options =
+            vec!["--output_base=/home/runner/_work/app/../escape".to_string()];
+        assert!(!fits(&mid_dotdot_output_base, &repos, cache));
+
+        let mut equal_cache_output_base = valid.clone();
+        equal_cache_output_base.startup_options = vec![format!("--output_base={cache}")];
+        assert!(!fits(&equal_cache_output_base, &repos, cache));
     }
 }

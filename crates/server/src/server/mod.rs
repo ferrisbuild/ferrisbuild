@@ -376,6 +376,7 @@ pub struct RbeServer {
     action_cache_store: Arc<dyn ActionCacheStore>,
     action_cache_log: Arc<ActionCacheLog>,
     proxy_cache: Arc<PullThroughCache>,
+    public_proxy_cache: Arc<PullThroughCache>,
     metrics: Arc<Metrics>,
     scheduler: Arc<MultiLevelScheduler>,
     state_manager: Arc<StateMachineManager>,
@@ -826,6 +827,14 @@ impl RbeServer {
             .await
             .map_err(|e| format!("Failed to initialize pull-through cache: {}", e))?;
 
+        let mut public_proxy_config = ProxyConfig::public_from_env();
+        if rbe_core::env::var(rbe_proxy::config::ENV_PUBLIC_DIR).is_err() {
+            public_proxy_config.dir = PathBuf::from(&config.cache_dir).join("public-proxy");
+        }
+        let public_proxy_cache = PullThroughCache::new(public_proxy_config, metrics.clone())
+            .await
+            .map_err(|e| format!("Failed to initialize public pull-through cache: {}", e))?;
+
         let scheduler =
             Arc::new(MultiLevelScheduler::new().with_tenant_caps(config.tenant_caps.clone()));
         let state_manager = Arc::new(StateMachineManager::new());
@@ -995,6 +1004,7 @@ impl RbeServer {
             action_cache_store,
             action_cache_log,
             proxy_cache,
+            public_proxy_cache,
             metrics,
             scheduler,
             state_manager,
@@ -1081,6 +1091,9 @@ impl RbeServer {
         if self.proxy_cache.config().enabled {
             spawn_download_flusher(self.proxy_cache.clone());
         }
+        if self.public_proxy_cache.config().enabled {
+            spawn_download_flusher(self.public_proxy_cache.clone());
+        }
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let elector = self.elector.clone();
@@ -1155,7 +1168,7 @@ impl RbeServer {
         .with_role(self.role.clone())
         .with_cpu_quota(self.cpu_quota.clone())
         .with_tenant_disabled(tenant_disabled.clone())
-        .with_public_tenant(public_tenant);
+        .with_public_tenant(public_tenant.clone());
         let capabilities_service =
             capabilities_service::CapabilitiesService::new(true, metrics.clone());
         let worker_service = worker_service::WorkerServiceImpl::new(
@@ -1167,7 +1180,11 @@ impl RbeServer {
             self.proxy_cache.clone(),
             self.cas_backend.clone(),
             metrics.clone(),
-        );
+        )
+        .with_public_cache(self.public_proxy_cache.clone())
+        .with_cas_store(cas_store.clone())
+        .with_tenant_disabled(tenant_disabled.clone())
+        .with_public_tenant(public_tenant);
         if let Some((tiered, _)) = &self.cas_tiers {
             remote_asset_service = remote_asset_service.with_remote_tier(tiered.clone());
         }
@@ -1250,6 +1267,7 @@ impl RbeServer {
             Ok(Some(config)) => match Kube::in_cluster() {
                 Ok(kube) => {
                     nodes::spawn_for_jobs(&config, self.role.clone(), self.metrics.clone());
+                    nodes::spawn_for_oss_jobs(&config, self.role.clone(), self.metrics.clone());
                     warm_leases.await_restore();
                     tokio::spawn(snapshot::run(
                         config,
@@ -1263,7 +1281,7 @@ impl RbeServer {
                                 .action_cache_tiers
                                 .as_ref()
                                 .map(|(_, remote)| remote.clone()),
-                            cas: self.cas.clone(),
+                            cas: cas_store.clone(),
                             metrics: self.metrics.clone(),
                             renewal: self
                                 .cas_tiers
@@ -1274,6 +1292,10 @@ impl RbeServer {
                                     after,
                                     every: self.config.cas_s3_refresh_every,
                                 }),
+                        },
+                        {
+                            let auth = self.auth_state.clone();
+                            Arc::new(move |tenant: &Tenant| auth.is_warm_runners_allowed(tenant))
                         },
                     ));
                 }
@@ -1320,6 +1342,10 @@ impl RbeServer {
         let mut bes_api = BesApi::new(self.bes_storage.clone(), self.bes_config.clone())
             .with_leases(warm_leases)
             .with_cas_store(cas_store)
+            .with_tenant_disabled({
+                let auth = self.auth_state.clone();
+                Arc::new(move |tenant: &Tenant| auth.is_tenant_disabled(tenant))
+            })
             .with_workers(self.worker_registry.clone())
             .with_proxy(self.proxy_cache.clone())
             .with_metrics(self.metrics.clone())
@@ -1379,6 +1405,7 @@ impl RbeServer {
             }
         }
         self.proxy_cache.flush_downloads().await;
+        self.public_proxy_cache.flush_downloads().await;
         info!("FerrisRBE stopped");
         Ok(())
     }
@@ -1397,6 +1424,9 @@ impl RbeServer {
         readiness.gate("bes");
         if self.proxy_cache.config().enabled {
             readiness.gate("proxy");
+        }
+        if self.public_proxy_cache.config().enabled {
+            readiness.gate("public-proxy");
         }
 
         let cas = self.cas_backend.clone();
@@ -1492,6 +1522,16 @@ impl RbeServer {
                 match proxy.warm_up().await {
                     Ok(()) => gates.clear("proxy"),
                     Err(e) => fatal("Pull-through cache warm-up failed", &e),
+                }
+            });
+        }
+        if self.public_proxy_cache.config().enabled {
+            let proxy = self.public_proxy_cache.clone();
+            let gates = readiness.clone();
+            tokio::spawn(async move {
+                match proxy.warm_up().await {
+                    Ok(()) => gates.clear("public-proxy"),
+                    Err(e) => fatal("Public pull-through cache warm-up failed", &e),
                 }
             });
         }
@@ -1766,6 +1806,8 @@ mod tests {
             required_group: None,
             static_tokens: vec!["valid-token".to_string()],
             readonly_tokens: Vec::new(),
+            warm_reader_tokens: Vec::new(),
+            warm_producer_tokens: Vec::new(),
             worker_tokens: Vec::new(),
             tenancy: rbe_core::tenant::TenancyConfig::default(),
             sandbox_role: None,

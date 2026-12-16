@@ -24,6 +24,10 @@ fn default_branch() -> String {
     "main".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Role granted to a same-repository `pull_request` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +108,20 @@ pub struct GitHubRepoPolicy {
     /// blobs are readable anonymously (read-only) without signing in.
     #[serde(default)]
     pub public_bes: bool,
+    /// Whether this repository may invoke `Execution/Execute` and
+    /// `Execution/WaitExecution`. Defaults to `true`; set to `false` for
+    /// remote-cache + BES pilots with no public execution pool.
+    #[serde(default = "default_true")]
+    pub allow_execute: bool,
+    /// Whether this repository may invoke
+    /// `build.bazel.remote.asset.v1.Fetch/FetchBlob` via the remote downloader.
+    /// Defaults to `false` (strict opt-in per tenant).
+    #[serde(default)]
+    pub allow_remote_downloader: bool,
+    /// Whether this repository may produce and consume warm Bazel snapshots
+    /// via isolated OSS warm runners. Defaults to `false` (strict opt-in).
+    #[serde(default)]
+    pub allow_warm_runners: bool,
 }
 
 /// Claims read from a cryptographically verified GitHub Actions OIDC JWT.
@@ -164,6 +182,9 @@ pub enum GitHubConfigError {
 
     #[error("max_cas_bytes for tenant {0} must be greater than zero")]
     ZeroCasQuota(String),
+
+    #[error("invalid github oidc config json: {0}")]
+    InvalidJson(String),
 }
 
 /// Why a verified GitHub Actions OIDC JWT was refused by repository policy.
@@ -199,6 +220,14 @@ fn is_ascii_digits(value: &str) -> bool {
 }
 
 impl GitHubOidcConfig {
+    /// Deserializes and validates a [`GitHubOidcConfig`] JSON payload.
+    pub fn parse_json(raw: &str) -> Result<Self, GitHubConfigError> {
+        let config: Self = serde_json::from_str(raw)
+            .map_err(|err| GitHubConfigError::InvalidJson(err.to_string()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Checks every invariant required before accepting tokens against this
     /// configuration.
     pub fn validate(&self) -> Result<(), GitHubConfigError> {
@@ -279,6 +308,44 @@ impl GitHubOidcConfig {
         self.repos
             .iter()
             .any(|repo| repo.tenant == tenant.as_str() && repo.disabled)
+    }
+
+    /// Whether `tenant` is allowed to invoke `Execution/Execute` and
+    /// `Execution/WaitExecution`. Fails closed for unknown tenants.
+    pub fn is_execute_allowed(&self, tenant: &Tenant) -> bool {
+        if tenant.is_shared() {
+            return false;
+        }
+        self.repos
+            .iter()
+            .find(|repo| repo.tenant == tenant.as_str())
+            .is_some_and(|repo| repo.allow_execute)
+    }
+
+    /// Whether `tenant` is allowed to invoke
+    /// `build.bazel.remote.asset.v1.Fetch/FetchBlob`. Fails closed for unknown
+    /// tenants and for [`Tenant::Shared`].
+    pub fn is_remote_downloader_allowed(&self, tenant: &Tenant) -> bool {
+        if tenant.is_shared() {
+            return false;
+        }
+        self.repos
+            .iter()
+            .find(|repo| repo.tenant == tenant.as_str())
+            .is_some_and(|repo| repo.allow_remote_downloader)
+    }
+
+    /// Whether `tenant` is opted into OSS warm runners and not disabled by the
+    /// live kill switch. Fails closed for unknown tenants and for
+    /// [`Tenant::Shared`].
+    pub fn is_warm_runners_allowed(&self, tenant: &Tenant) -> bool {
+        if tenant.is_shared() {
+            return false;
+        }
+        self.repos
+            .iter()
+            .find(|repo| repo.tenant == tenant.as_str())
+            .is_some_and(|repo| repo.allow_warm_runners && !repo.disabled)
     }
 
     /// Optional per-repository daily UTC CPU-minute quota for `tenant`.
@@ -377,12 +444,12 @@ impl GitHubOidcConfig {
         }
 
         let default_ref = format!("refs/heads/{}", policy.default_branch);
-        let role = match event_name {
+        let (role, default_branch) = match event_name {
             "push" => {
-                if git_ref == default_ref
-                    || (policy.allow_release_tags && git_ref.starts_with("refs/tags/"))
-                {
-                    Role::Client
+                if git_ref == default_ref {
+                    (Role::Client, true)
+                } else if policy.allow_release_tags && git_ref.starts_with("refs/tags/") {
+                    (Role::Client, false)
                 } else {
                     return Err(GitHubPolicyError::RefNotAllowed(
                         git_ref.to_string(),
@@ -393,7 +460,7 @@ impl GitHubOidcConfig {
             }
             "workflow_dispatch" => {
                 if git_ref == default_ref {
-                    Role::Client
+                    (Role::Client, true)
                 } else {
                     return Err(GitHubPolicyError::RefNotAllowed(
                         git_ref.to_string(),
@@ -404,7 +471,7 @@ impl GitHubOidcConfig {
             }
             "pull_request" => {
                 if git_ref.starts_with("refs/pull/") {
-                    policy.pr_role.into_role()
+                    (policy.pr_role.into_role(), false)
                 } else {
                     return Err(GitHubPolicyError::RefNotAllowed(
                         git_ref.to_string(),
@@ -435,7 +502,7 @@ impl GitHubOidcConfig {
             membership: Membership::Of(vec![tenant]),
             sandboxes: false,
             readonly: role != Role::Client,
-            issuer: IssuerKind::GitHub,
+            issuer: IssuerKind::GitHub { default_branch },
             worker_pool: crate::principal::WorkerPool::default_pool(),
         })
     }
@@ -463,6 +530,9 @@ mod tests {
                 max_cpu_minutes_per_day: None,
                 max_cas_bytes: None,
                 public_bes: false,
+                allow_execute: true,
+                allow_remote_downloader: false,
+                allow_warm_runners: false,
             }],
         }
     }
@@ -560,7 +630,12 @@ mod tests {
                 .evaluate(&sample_claims(event, "refs/heads/main"))
                 .unwrap();
             assert_eq!(principal.role, Role::Client);
-            assert_eq!(principal.issuer, IssuerKind::GitHub);
+            assert_eq!(
+                principal.issuer,
+                IssuerKind::GitHub {
+                    default_branch: true
+                }
+            );
             assert_eq!(principal.name, "github:1398659858:4242");
             assert_eq!(
                 principal.membership,
@@ -578,7 +653,12 @@ mod tests {
             .evaluate(&sample_claims("pull_request", "refs/pull/12/merge"))
             .unwrap();
         assert_eq!(principal.role, Role::Developer);
-        assert_eq!(principal.issuer, IssuerKind::GitHub);
+        assert_eq!(
+            principal.issuer,
+            IssuerKind::GitHub {
+                default_branch: false
+            }
+        );
         assert!(principal.readonly);
         assert!(!principal.sandboxes);
     }
@@ -672,6 +752,33 @@ mod tests {
             .unwrap();
         assert_eq!(principal.role, Role::ReadOnly);
         assert!(principal.readonly);
+        assert!(!principal.issuer.is_github_default_branch());
+
+        let mut client_pr_and_tags = sample_config();
+        client_pr_and_tags.repos[0].pr_role = GitHubPrRole::Client;
+        client_pr_and_tags.repos[0].allow_release_tags = true;
+        let pr_client = client_pr_and_tags
+            .evaluate(&sample_claims("pull_request", "refs/pull/7/merge"))
+            .unwrap();
+        assert_eq!(pr_client.role, Role::Client);
+        assert!(!pr_client.readonly);
+        assert_eq!(
+            pr_client.issuer,
+            IssuerKind::GitHub {
+                default_branch: false
+            }
+        );
+        let tag_client = client_pr_and_tags
+            .evaluate(&sample_claims("push", "refs/tags/v1.0.0"))
+            .unwrap();
+        assert_eq!(tag_client.role, Role::Client);
+        assert!(!tag_client.readonly);
+        assert_eq!(
+            tag_client.issuer,
+            IssuerKind::GitHub {
+                default_branch: false
+            }
+        );
 
         let mut zero_cas = sample_config();
         zero_cas.repos[0].max_cas_bytes = Some(0);
@@ -688,5 +795,55 @@ mod tests {
             Some(1_048_576)
         );
         assert_eq!(cas_quota.cas_limit_bytes(&Tenant::shared()), None);
+    }
+
+    #[test]
+    fn allow_execute_can_be_disabled_per_tenant() {
+        let tenant = Tenant::parse("gh-rules-vite").unwrap();
+        let default_cfg = sample_config();
+        assert!(default_cfg.repos[0].allow_execute);
+        assert!(default_cfg.is_execute_allowed(&tenant));
+        assert!(!default_cfg.is_execute_allowed(&Tenant::shared()));
+        assert!(!default_cfg.is_execute_allowed(&Tenant::parse("gh-unknown").unwrap()));
+
+        let mut cache_only = sample_config();
+        cache_only.repos[0].allow_execute = false;
+        assert!(cache_only.validate().is_ok());
+        assert!(!cache_only.is_execute_allowed(&tenant));
+    }
+
+    #[test]
+    fn allow_remote_downloader_defaults_false_and_opts_in_per_tenant() {
+        let tenant = Tenant::parse("gh-rules-vite").unwrap();
+        let default_cfg = sample_config();
+        assert!(!default_cfg.repos[0].allow_remote_downloader);
+        assert!(!default_cfg.is_remote_downloader_allowed(&tenant));
+        assert!(!default_cfg.is_remote_downloader_allowed(&Tenant::shared()));
+        assert!(!default_cfg.is_remote_downloader_allowed(&Tenant::parse("gh-unknown").unwrap()));
+
+        let mut opted_in = sample_config();
+        opted_in.repos[0].allow_remote_downloader = true;
+        assert!(opted_in.validate().is_ok());
+        assert!(opted_in.is_remote_downloader_allowed(&tenant));
+        assert!(!opted_in.is_remote_downloader_allowed(&Tenant::shared()));
+    }
+
+    #[test]
+    fn allow_warm_runners_defaults_false_and_respects_kill_switch() {
+        let tenant = Tenant::parse("gh-rules-vite").unwrap();
+        let default_cfg = sample_config();
+        assert!(!default_cfg.repos[0].allow_warm_runners);
+        assert!(!default_cfg.is_warm_runners_allowed(&tenant));
+        assert!(!default_cfg.is_warm_runners_allowed(&Tenant::shared()));
+        assert!(!default_cfg.is_warm_runners_allowed(&Tenant::parse("gh-unknown").unwrap()));
+
+        let mut opted_in = sample_config();
+        opted_in.repos[0].allow_warm_runners = true;
+        assert!(opted_in.validate().is_ok());
+        assert!(opted_in.is_warm_runners_allowed(&tenant));
+        assert!(!opted_in.is_warm_runners_allowed(&Tenant::shared()));
+
+        opted_in.repos[0].disabled = true;
+        assert!(!opted_in.is_warm_runners_allowed(&tenant));
     }
 }

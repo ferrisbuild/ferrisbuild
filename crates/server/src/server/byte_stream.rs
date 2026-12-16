@@ -157,6 +157,7 @@ impl ByteStream for ByteStreamService {
             let (instance_name, compressor, digest_info) =
                 resource_digest(&request.get_ref().resource_name)?;
             let tenant = cas_request_tenant(&request, &instance_name)?;
+            self.metrics.record_tenant_request(&tenant, "cas");
             let backend = self
                 .cas
                 .for_tenant(&tenant)
@@ -256,6 +257,7 @@ impl ByteStream for ByteStreamService {
                 if compressor == Compressor::Zstd {
                     metrics.record_zstd_transfer("read", raw, wire);
                 }
+                metrics.record_tenant_cas_bytes(&tenant, "read", wire);
                 let elapsed = start.elapsed();
                 if elapsed > SLOW_STREAM {
                     warn!(
@@ -312,6 +314,7 @@ impl ByteStream for ByteStreamService {
 
             let (instance_name, compressor, digest_info) = resource_digest(&resource_name)?;
             let tenant = resolve_cas_tenant(principal.as_ref(), &instance_name)?;
+            self.metrics.record_tenant_request(&tenant, "cas");
             if self
                 .tenant_disabled
                 .as_ref()
@@ -414,6 +417,10 @@ impl ByteStream for ByteStreamService {
             }
 
             drop(data_tx);
+            if total_received > 0 {
+                self.metrics
+                    .record_tenant_cas_bytes(&tenant, "write", total_received as u64);
+            }
 
             let write_result = write_task
                 .await
@@ -487,6 +494,7 @@ impl ByteStream for ByteStreamService {
             let (instance_name, _, digest_info) =
                 resource_digest(&request.get_ref().resource_name)?;
             let tenant = cas_request_tenant(&request, &instance_name)?;
+            self.metrics.record_tenant_request(&tenant, "cas");
             let backend = self
                 .cas
                 .for_tenant(&tenant)

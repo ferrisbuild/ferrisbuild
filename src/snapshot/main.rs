@@ -17,6 +17,7 @@ mod prepare;
 mod produce;
 #[cfg(target_os = "linux")]
 mod volume;
+mod warm_helper;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -78,6 +79,10 @@ USAGE:
       before a job in an ephemeral pod: mount the central image that serves
       JOB_NAME (CI_JOB_NAME until the next release) as the pod's cache and resume the server of TYPE from it
       (cache: only the files; --lazy or FERRIS_LAZY_BLOCKS=1 uses nbd-daemon with eager fallback)
+  ferris-runner warm-helper [--socket <PATH>] [--repo <URL>] [--token-file <PATH>] [--socket-mode <OCTAL>] [--socket-gid <GID>] [--lazy] [--exit-after-restore]
+      one-shot privileged sidecar: listens on a Unix socket, restores one warm image for the fixed tenant repo using a 0400 token file, then unlinks the socket (Linux)
+  ferris-runner warm-restore [--socket <PATH>] <TYPE>
+      unprivileged client: asks warm-helper over its Unix socket to restore TYPE without sudo
   ferris-runner prefetch [--lazy] <JOB>...
       take onto the node the central image of each CI job, dumps decompressed,
       for its pods' job-warm; drops the node's own generation (env as job-warm)
@@ -201,10 +206,28 @@ struct Remote {
 
 impl Remote {
     async fn connect() -> Result<Self> {
-        let endpoint = endpoint(rbe_core::env::non_empty("FERRIS_ENDPOINT"))?;
         let token_env =
             rbe_core::env::var("FERRIS_TOKEN_ENV").unwrap_or_else(|_| "FERRIS_TOKEN".to_string());
-        let token = rbe_core::env::non_empty(&token_env);
+        let token = match rbe_core::env::non_empty(&token_env) {
+            Some(token) => Some(token),
+            None => match rbe_core::env::non_empty("FERRIS_TOKEN_FILE")
+                .or_else(|| rbe_core::env::non_empty("FERRIS_CI_TOKEN_FILE"))
+            {
+                Some(path) => Some(
+                    std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading token file {path}"))?
+                        .trim()
+                        .to_string(),
+                )
+                .filter(|t| !t.is_empty()),
+                None => None,
+            },
+        };
+        Self::connect_with_token(token).await
+    }
+
+    async fn connect_with_token(token: Option<String>) -> Result<Self> {
+        let endpoint = endpoint(rbe_core::env::non_empty("FERRIS_ENDPOINT"))?;
         let auth = BearerAuth::new(token.as_deref()).map_err(anyhow::Error::msg)?;
         let cas = GrpcCasBackend::new(&endpoint, auth.clone())
             .await
@@ -370,6 +393,7 @@ async fn run() -> Result<()> {
         Some("reserve-pids") => bazel_server::reserve_pids(),
         Some("get") => credential_helper_get(),
         Some("prepare") => prepare::run(&args[1..]),
+        Some("warm-restore") => warm_helper::run_restore(&args[1..]),
         None | Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             Ok(())
@@ -573,7 +597,15 @@ fn linux_command() -> Option<Result<()>> {
     let command = args.first().map(String::as_str);
     if !matches!(
         command,
-        Some("volume" | "job-warm" | "prefetch" | "produce" | "nbd-daemon" | "nbd-ctl")
+        Some(
+            "volume"
+                | "job-warm"
+                | "warm-helper"
+                | "prefetch"
+                | "produce"
+                | "nbd-daemon"
+                | "nbd-ctl"
+        )
     ) {
         return None;
     }
@@ -593,6 +625,7 @@ fn linux_command() -> Option<Result<()>> {
                 )),
             }
         }
+        Some("warm-helper") => warm_helper::run_helper(args.get(1..).unwrap_or_default()),
         Some("prefetch") => {
             let (lazy, jobs) = split_lazy_flag(args.get(1..).unwrap_or_default());
             if jobs.is_empty() {

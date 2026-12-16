@@ -40,6 +40,8 @@ PUBLISH OPTIONS:
   --no-git            Skip git log extraction
   --no-modules        Skip bazel mod graph extraction
   --dry-run           Build and report snapshot stats without uploading
+  --github-oidc       Authenticate with a GitHub Actions OIDC JWT (public_bes default branch)
+  --audience <URL>    OIDC audience for --github-oidc (default: FERRIS_GITHUB_AUDIENCE or --api-url origin)
 
 STATUS OPTIONS:
   --workspace <NAME>  Workspace slug (default: module name in MODULE.bazel or directory name)
@@ -58,6 +60,8 @@ struct PublishArgs {
     no_git: bool,
     no_modules: bool,
     dry_run: bool,
+    github_oidc: bool,
+    audience: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +159,8 @@ fn parse_publish_args(args: &[String]) -> Result<Option<PublishArgs>> {
     let mut no_git = false;
     let mut no_modules = false;
     let mut dry_run = false;
+    let mut github_oidc = false;
+    let mut audience = None;
 
     let mut iter = args.iter();
     while let Some(flag) = iter.next() {
@@ -173,6 +179,11 @@ fn parse_publish_args(args: &[String]) -> Result<Option<PublishArgs>> {
             "--no-git" => no_git = true,
             "--no-modules" => no_modules = true,
             "--dry-run" => dry_run = true,
+            "--github-oidc" => github_oidc = true,
+            "--audience" => {
+                github_oidc = true;
+                audience = Some(value()?);
+            }
             "--help" | "-h" => return Ok(None),
             other => bail!("unknown graph publish flag: {other}"),
         }
@@ -188,6 +199,8 @@ fn parse_publish_args(args: &[String]) -> Result<Option<PublishArgs>> {
         no_git,
         no_modules,
         dry_run,
+        github_oidc,
+        audience,
     }))
 }
 
@@ -806,11 +819,40 @@ where
     }
 }
 
+fn resolve_github_oidc_audience(explicit: Option<&str>, api_url: &str) -> Result<String> {
+    if let Some(aud) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(aud.to_string());
+    }
+    if let Ok(env_aud) = std::env::var("FERRIS_GITHUB_AUDIENCE") {
+        let trimmed = env_aud.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    let parsed = reqwest::Url::parse(api_url)
+        .with_context(|| format!("invalid --api-url {api_url:?} while deriving OIDC audience"))?;
+    let host = parsed
+        .host_str()
+        .context("--api-url must include a host to derive the GitHub OIDC audience")?;
+    let mut origin = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        origin.push_str(&format!(":{port}"));
+    }
+    Ok(origin)
+}
+
 async fn run_publish(args: PublishArgs) -> Result<()> {
     let base = if args.dry_run {
         None
     } else {
         Some(resolve_base_url(args.api_url.clone())?)
+    };
+    let github_oidc_env = match (&base, args.github_oidc) {
+        (Some(base_url), true) => {
+            let audience = resolve_github_oidc_audience(args.audience.as_deref(), base_url)?;
+            Some(crate::github_oidc::GitHubOidcEnv::from_env(audience)?)
+        }
+        _ => None,
     };
 
     let extract_args = args.clone();
@@ -822,9 +864,14 @@ async fn run_publish(args: PublishArgs) -> Result<()> {
         print_extraction_summary(&extracted, None);
         return Ok(());
     };
-    let mode = match resolve_static_token() {
-        Some(token) => AuthMode::Static(token),
-        None => AuthMode::Oidc,
+    let mode = if let Some(oidc_env) = github_oidc_env {
+        let cached = crate::github_oidc::obtain_token(&oidc_env).await?;
+        AuthMode::Static(cached.token)
+    } else {
+        match resolve_static_token() {
+            Some(token) => AuthMode::Static(token),
+            None => AuthMode::Oidc,
+        }
     };
     let client = rbe_tls_roots::http_client_builder().build()?;
     let url = build_endpoint_url(
@@ -1116,6 +1163,8 @@ module(
             no_git: true,
             no_modules: true,
             dry_run: false,
+            github_oidc: false,
+            audience: None,
         })
         .await
         .expect_err("invalid --api-url must fail before running bazel");
@@ -1160,6 +1209,8 @@ exit 1
             no_git: false,
             no_modules: false,
             dry_run: true,
+            github_oidc: false,
+            audience: None,
         };
         let extracted = extract_snapshot_blocking(&args).expect("partial extraction succeeds");
         assert_eq!(extracted.workspace, "sample_app");
@@ -1344,5 +1395,43 @@ exit 1
         assert_eq!(fetched.meta.unwrap().summary.total_nodes, 2);
 
         server.abort();
+    }
+
+    #[test]
+    fn parse_publish_args_supports_github_oidc_and_derives_audience_origin() {
+        let args: Vec<String> = [
+            "--api-url",
+            "https://app.ferris.build/sub/path",
+            "--github-oidc",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let parsed = parse_publish_args(&args).unwrap().unwrap();
+        assert!(parsed.github_oidc);
+        assert_eq!(parsed.audience, None);
+        assert_eq!(
+            resolve_github_oidc_audience(None, "https://app.ferris.build/sub/path").unwrap(),
+            "https://app.ferris.build"
+        );
+        assert_eq!(
+            resolve_github_oidc_audience(
+                Some("https://custom.example"),
+                "https://app.ferris.build"
+            )
+            .unwrap(),
+            "https://custom.example"
+        );
+
+        let with_aud: Vec<String> = ["--audience", "https://app.ferris.build"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let parsed_aud = parse_publish_args(&with_aud).unwrap().unwrap();
+        assert!(parsed_aud.github_oidc);
+        assert_eq!(
+            parsed_aud.audience.as_deref(),
+            Some("https://app.ferris.build")
+        );
     }
 }

@@ -218,6 +218,10 @@ pub struct Metrics {
     tenant_execution_seconds_total: CounterVec,
     tenant_cpu_seconds_total: CounterVec,
     tenant_action_cache_lookups_total: CounterVec,
+    tenant_cas_bytes_total: CounterVec,
+    tenant_requests_total: CounterVec,
+    tenant_remote_asset_fetches_total: CounterVec,
+    tenant_remote_asset_bytes_total: CounterVec,
     tenant_actions: GaugeVec,
     workers: Gauge,
     worker_slots: Gauge,
@@ -328,6 +332,30 @@ impl Metrics {
                 "rbe_tenant_action_cache_lookups_total",
                 "GetActionResult calls per tenant, by result: hit or miss",
                 &["tenant", "result"],
+            ),
+            tenant_cas_bytes_total: counter_vec(
+                r,
+                "rbe_tenant_cas_bytes_total",
+                "Wire bytes transferred with clients per tenant in CAS and ByteStream RPCs, by direction: read (served) or write (received)",
+                &["tenant", "direction"],
+            ),
+            tenant_requests_total: counter_vec(
+                r,
+                "rbe_tenant_requests_total",
+                "gRPC requests handled per tenant, by service: cas, ac, bes or remote_asset",
+                &["tenant", "service"],
+            ),
+            tenant_remote_asset_fetches_total: counter_vec(
+                r,
+                "rbe_tenant_remote_asset_fetches_total",
+                "Remote Asset FetchBlob outcomes per tenant: cache_hit, upstream_fetch, rejected_no_checksum, rejected_headers, rejected_host, rejected_quota, rejected_checksum, rejected_bad_request, rejected_disabled or upstream_error",
+                &["tenant", "outcome"],
+            ),
+            tenant_remote_asset_bytes_total: counter_vec(
+                r,
+                "rbe_tenant_remote_asset_bytes_total",
+                "Remote Asset bytes resolved per tenant, by source: cache_hit or upstream_fetch",
+                &["tenant", "source"],
             ),
             tenant_actions: gauge_vec(
                 r,
@@ -1399,6 +1427,39 @@ impl Metrics {
             .inc();
     }
 
+    /// Record wire `bytes` transferred with clients for `tenant`
+    /// (`direction`: `"read"` for bytes served or `"write"` for bytes received).
+    pub fn record_tenant_cas_bytes(&self, tenant: &Tenant, direction: &str, bytes: u64) {
+        if bytes > 0 {
+            self.tenant_cas_bytes_total
+                .with_label_values(&[tenant_label(tenant), direction])
+                .inc_by(bytes as f64);
+        }
+    }
+
+    /// Record one gRPC request handled for `tenant` (`service`: `"cas"`, `"ac"`,
+    /// `"bes"` or `"remote_asset"`).
+    pub fn record_tenant_request(&self, tenant: &Tenant, service: &str) {
+        self.tenant_requests_total
+            .with_label_values(&[tenant_label(tenant), service])
+            .inc();
+    }
+
+    /// Record one Remote Asset `FetchBlob` outcome for `tenant`, and for
+    /// successful resolutions (`"cache_hit"` or `"upstream_fetch"`) record the
+    /// resolved artifact `bytes`.
+    pub fn record_tenant_remote_asset_fetch(&self, tenant: &Tenant, outcome: &str, bytes: u64) {
+        let tenant = tenant_label(tenant);
+        self.tenant_remote_asset_fetches_total
+            .with_label_values(&[tenant, outcome])
+            .inc();
+        if bytes > 0 && matches!(outcome, "cache_hit" | "upstream_fetch") {
+            self.tenant_remote_asset_bytes_total
+                .with_label_values(&[tenant, outcome])
+                .inc_by(bytes as f64);
+        }
+    }
+
     /// Replace the per-tenant queued and running gauges with `load`, one
     /// `(tenant, queued, running)` per tenant with any action.
     pub fn record_tenant_actions(&self, load: &[(Tenant, usize, usize)]) {
@@ -2040,6 +2101,36 @@ mod tests {
                 .filter(|l| l.starts_with("rbe_sandboxes_active{"))
                 .collect::<Vec<_>>(),
             [r#"rbe_sandboxes_active{mode="run",pool="default",state="ready"} 1"#],
+        );
+    }
+
+    #[test]
+    fn tenant_cas_bytes_and_requests_track_wire_traffic_and_services() {
+        let metrics = Metrics::new();
+        let pilot = Tenant::parse("gh-rules-vite").unwrap();
+        let shared = Tenant::shared();
+
+        metrics.record_tenant_cas_bytes(&pilot, "read", 4096);
+        metrics.record_tenant_cas_bytes(&pilot, "write", 1024);
+        metrics.record_tenant_cas_bytes(&pilot, "read", 0);
+        metrics.record_tenant_cas_bytes(&shared, "read", 512);
+        metrics.record_tenant_request(&pilot, "cas");
+        metrics.record_tenant_request(&pilot, "cas");
+        metrics.record_tenant_request(&pilot, "ac");
+        metrics.record_tenant_request(&pilot, "bes");
+        metrics.record_tenant_request(&shared, "ac");
+
+        assert_exported(
+            &metrics.gather(),
+            &[
+                r#"rbe_tenant_cas_bytes_total{direction="read",tenant="gh-rules-vite"} 4096"#,
+                r#"rbe_tenant_cas_bytes_total{direction="write",tenant="gh-rules-vite"} 1024"#,
+                r#"rbe_tenant_cas_bytes_total{direction="read",tenant="shared"} 512"#,
+                r#"rbe_tenant_requests_total{service="cas",tenant="gh-rules-vite"} 2"#,
+                r#"rbe_tenant_requests_total{service="ac",tenant="gh-rules-vite"} 1"#,
+                r#"rbe_tenant_requests_total{service="bes",tenant="gh-rules-vite"} 1"#,
+                r#"rbe_tenant_requests_total{service="ac",tenant="shared"} 1"#,
+            ],
         );
     }
 }

@@ -1,0 +1,24 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files(
+    [
+        "action.yml",
+        "prepare.sh",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "prepare_test",
+    srcs = ["prepare_test.sh"],
+    data = [
+        "action.yml",
+        "prepare.sh",
+        "//:ferris-runner",
+    ],
+    env = {
+        "FERRIS_PREPARE_ACTION_YML": "$(rootpath action.yml)",
+        "FERRIS_PREPARE_SCRIPT": "$(rootpath prepare.sh)",
+        "FERRIS_REAL_RUNNER": "$(rootpath //:ferris-runner)",
+    },
+)

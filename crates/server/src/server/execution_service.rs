@@ -1087,7 +1087,7 @@ impl Execution for ExecutionService {
         let is_public = request
             .extensions()
             .get::<rbe_core::principal::Principal>()
-            .is_some_and(|p| p.issuer == rbe_core::principal::IssuerKind::GitHub)
+            .is_some_and(|p| p.issuer.is_github())
             || self
                 .public_tenant
                 .as_ref()
@@ -2214,7 +2214,9 @@ mod tests {
             membership: Membership::Of(vec![Tenant::parse(tenant).unwrap()]),
             sandboxes: false,
             readonly: false,
-            issuer: IssuerKind::GitHub,
+            issuer: IssuerKind::GitHub {
+                default_branch: true,
+            },
             worker_pool: rbe_fleet::WorkerPool::default_pool(),
         });
         request

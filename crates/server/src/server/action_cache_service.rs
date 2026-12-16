@@ -204,6 +204,7 @@ impl ActionCache for ActionCacheService {
         let start = Instant::now();
         let caller = request_metadata(&request);
         let tenant = request_tenant(&request, &request.get_ref().instance_name)?;
+        self.metrics.record_tenant_request(&tenant, "ac");
         let digest_info = action_digest_of(request.into_inner().action_digest)?;
         let key = tenant.scope(&digest_info);
 
@@ -295,6 +296,7 @@ impl ActionCache for ActionCacheService {
             .map(|caller| caller.tool_invocation_id)
             .unwrap_or_default();
         let tenant = request_tenant(&request, &request.get_ref().instance_name)?;
+        self.metrics.record_tenant_request(&tenant, "ac");
         if self
             .tenant_disabled
             .as_ref()

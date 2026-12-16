@@ -7,9 +7,11 @@
 //! the `jwks_uri` of its discovery document. When `FERRIS_GITHUB_OIDC_CONFIG`
 //! is configured, gRPC also accepts RS256 GitHub Actions OIDC tokens matching
 //! the configured `audience` and numeric repository allowlist; GitHub tokens
-//! are strictly gRPC-only (refused on HTTP with `403`) and limited to an
-//! explicit REAPI + BES allowlist. Without any issuer only static tokens are
-//! accepted.
+//! are restricted on gRPC to an explicit REAPI + BES allowlist and refused on
+//! HTTP with `403`, except that tokens minted directly on a `public_bes: true`
+//! repository's configured `default_branch` (`push` / `workflow_dispatch`) may
+//! publish dependency graph snapshots via `PUT /api/graphs/{workspace}`.
+//! Without any issuer only static tokens are accepted.
 //!
 //! - HTTP (`FERRIS_AUTH_ENABLED`): `/api/*` and `/mcp` are protected. Probes
 //!   (`/healthz`, `/readyz`, `/metrics`), the pull-through proxy and the SPA
@@ -100,9 +102,22 @@ const CACHE_READ_PATHS: &[&str] = &[
 /// `FERRIS_GITHUB_OIDC_CONFIG` in place for live kill-switch and quota updates.
 const GITHUB_CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
 
+/// Execution methods gated by [`GitHubRepoPolicy::allow_execute`] for GitHub
+/// Actions OIDC credentials.
+const GITHUB_EXEC_PATHS: &[&str] = &[
+    "/build.bazel.remote.execution.v2.Execution/Execute",
+    "/build.bazel.remote.execution.v2.Execution/WaitExecution",
+];
+
+/// Remote Asset API method gated by
+/// [`GitHubRepoPolicy::allow_remote_downloader`] for GitHub Actions OIDC
+/// credentials (`FetchDirectory` and `Push/*` remain denied).
+const GITHUB_REMOTE_ASSET_PATHS: &[&str] = &["/build.bazel.remote.asset.v1.Fetch/FetchBlob"];
+
 /// Write, execution, and BES methods reachable by trusted GitHub Actions OIDC
 /// credentials (`Role::Client` and `Role::Developer`); `UpdateActionResult` is
-/// granted separately to `Role::Client` only. `build.bazel.remote.asset.v1.*`,
+/// granted separately to `Role::Client` only. `Fetch/FetchBlob` is gated by
+/// [`GitHubRepoPolicy::allow_remote_downloader`]; `FetchDirectory`, `Push/*`,
 /// `WorkerService/*`, and any future service stay denied by default.
 const GITHUB_EXEC_AND_WRITE_PATHS: &[&str] = &[
     "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
@@ -146,6 +161,20 @@ pub struct AuthConfig {
     /// Static tokens that may do everything a Keycloak user may, but not write
     /// the Action Cache. A token also listed in `static_tokens` is read-only.
     pub readonly_tokens: Vec<String>,
+    /// Tenant-scoped read-only tokens (`<tenant>:<token>`) for warm runner
+    /// sidecars (`FERRIS_AUTH_WARM_READER_TOKENS`): admitted only when
+    /// `<tenant>` has `allow_warm_runners: true` and is not disabled, and only
+    /// on `GET /api/warm-images`, `POST /api/cas/urls`, and gRPC
+    /// `CACHE_READ_PATHS`.
+    pub warm_reader_tokens: Vec<String>,
+    /// Tenant-scoped producer tokens (`<tenant>:<token>`) for isolated OSS
+    /// snapshot producers (`FERRIS_AUTH_WARM_PRODUCER_TOKENS`): admitted only
+    /// when `<tenant>` has `allow_warm_runners: true` and is not disabled,
+    /// restricted on HTTP to `POST /api/warm-leases`, `POST /api/cas/urls`, and
+    /// `PUT /api/cas/blobs/{hash}/{size}`, and gated on gRPC by the same
+    /// public-tenant allowlist and `allow_execute`/`allow_remote_downloader`
+    /// flags as GitHub OIDC principals, regardless of `FERRIS_TENANT_GROUPS`.
+    pub warm_producer_tokens: Vec<String>,
     /// Bearer tokens of the workers, the only credentials that may open the
     /// worker stream. A token also listed in `static_tokens` is a worker
     /// token only.
@@ -310,6 +339,12 @@ impl AuthConfig {
         );
         let readonly_tokens =
             comma_separated(&rbe_core::env::var("FERRIS_AUTH_READONLY_TOKENS").unwrap_or_default());
+        let warm_reader_tokens = comma_separated(
+            &rbe_core::env::var("FERRIS_AUTH_WARM_READER_TOKENS").unwrap_or_default(),
+        );
+        let warm_producer_tokens = comma_separated(
+            &rbe_core::env::var("FERRIS_AUTH_WARM_PRODUCER_TOKENS").unwrap_or_default(),
+        );
         let (tenancy, invalid) = TenancyConfig::from_env();
         if !invalid.is_empty() {
             warn!(
@@ -345,6 +380,8 @@ impl AuthConfig {
             required_group,
             static_tokens,
             readonly_tokens,
+            warm_reader_tokens,
+            warm_producer_tokens,
             worker_tokens,
             tenancy,
             sandbox_role: non_blank("FERRIS_SANDBOX_ROLE"),
@@ -446,15 +483,18 @@ fn may_call(principal: &Principal, path: &str) -> bool {
     if principal.role == Role::ReadOnly {
         return CACHE_READ_PATHS.contains(&path);
     }
-    if principal.issuer == IssuerKind::GitHub {
+    if principal.issuer.is_github() || principal.name.starts_with("warm-producer:") {
         return match principal.role {
             Role::Client => {
                 CACHE_READ_PATHS.contains(&path)
                     || GITHUB_EXEC_AND_WRITE_PATHS.contains(&path)
+                    || GITHUB_REMOTE_ASSET_PATHS.contains(&path)
                     || path == UPDATE_ACTION_RESULT_PATH
             }
             Role::Developer => {
-                CACHE_READ_PATHS.contains(&path) || GITHUB_EXEC_AND_WRITE_PATHS.contains(&path)
+                CACHE_READ_PATHS.contains(&path)
+                    || GITHUB_EXEC_AND_WRITE_PATHS.contains(&path)
+                    || GITHUB_REMOTE_ASSET_PATHS.contains(&path)
             }
             Role::ReadOnly => CACHE_READ_PATHS.contains(&path),
             Role::Worker => false,
@@ -724,6 +764,8 @@ pub struct AuthState {
     /// Each static token with what it may act for.
     static_members: Vec<(String, Membership)>,
     readonly_members: Vec<(String, Membership)>,
+    warm_reader_members: Vec<(String, Membership)>,
+    warm_producer_members: Vec<(String, Membership)>,
     /// Each worker token with the tenant its worker serves, if any, and the
     /// execution pool its credential binds it to.
     worker_members: Vec<(String, Membership, WorkerPool)>,
@@ -759,10 +801,55 @@ impl AuthState {
                     .iter()
                     .any(|(tok, _, _)| tok == entry || tok == secret)
         };
+        let mut warm_reader_members: Vec<(String, Membership)> = Vec::new();
+        for entry in &config.warm_reader_tokens {
+            match parse_scoped_tenant_token(entry) {
+                Some((token, membership)) => {
+                    warm_reader_members.push((token, membership));
+                }
+                None => {
+                    warn!("FERRIS_AUTH_WARM_READER_TOKENS: skipping entry without <tenant>:<token> non-shared tenant scope");
+                }
+            }
+        }
+        let mut warm_producer_members: Vec<(String, Membership)> = Vec::new();
+        for entry in &config.warm_producer_tokens {
+            match parse_scoped_tenant_token(entry) {
+                Some((token, membership)) => {
+                    warm_producer_members.push((token, membership));
+                }
+                None => {
+                    warn!("FERRIS_AUTH_WARM_PRODUCER_TOKENS: skipping entry without <tenant>:<token> non-shared tenant scope");
+                }
+            }
+        }
+        warm_reader_members.retain(|(tok, _)| !is_worker_token(tok));
+        warm_producer_members.retain(|(tok, _)| {
+            !is_worker_token(tok) && !warm_reader_members.iter().any(|(wr, _)| wr == tok)
+        });
+        let matches_token_list = |entry: &str, list: &[(String, Membership)]| {
+            let (secret, _) = config.tenancy.static_entry(entry);
+            let split_secret = entry.split_once(':').map(|(_, tok)| tok);
+            list.iter().any(|(tok, _)| {
+                tok == entry || tok == secret || split_secret.is_some_and(|s| tok == s)
+            })
+        };
+        let is_warm_scoped_token = |entry: &str| {
+            config.warm_reader_tokens.iter().any(|w| w == entry)
+                || config.warm_producer_tokens.iter().any(|w| w == entry)
+                || matches_token_list(entry, &warm_reader_members)
+                || matches_token_list(entry, &warm_producer_members)
+        };
         config.static_tokens.retain(|token| !is_worker_token(token));
         config
             .readonly_tokens
             .retain(|token| !is_worker_token(token));
+        config
+            .static_tokens
+            .retain(|token| !is_warm_scoped_token(token));
+        config
+            .readonly_tokens
+            .retain(|token| !is_warm_scoped_token(token));
         let readonly_tokens = config.readonly_tokens.clone();
         config
             .static_tokens
@@ -839,6 +926,8 @@ impl AuthState {
             http,
             static_members,
             readonly_members,
+            warm_reader_members,
+            warm_producer_members,
             worker_members,
             primary,
             github: parking_lot::RwLock::new(github),
@@ -950,6 +1039,38 @@ impl AuthState {
         self.github.read().clone()
     }
 
+    /// Whether `principal` (with [`IssuerKind::GitHub`]) is currently permitted
+    /// by the reloadable GitHub OIDC policy to invoke remote execution RPCs.
+    fn github_tenant_allows_execute(&self, principal: &Principal) -> bool {
+        let Membership::Of(tenants) = &principal.membership else {
+            return false;
+        };
+        if tenants.is_empty() {
+            return false;
+        }
+        self.current_github().is_some_and(|github| {
+            tenants
+                .iter()
+                .all(|tenant| github.config.is_execute_allowed(tenant))
+        })
+    }
+
+    /// Whether `principal` (with [`IssuerKind::GitHub`]) is currently permitted
+    /// by the reloadable GitHub OIDC policy to invoke `Fetch/FetchBlob`.
+    fn github_tenant_allows_remote_downloader(&self, principal: &Principal) -> bool {
+        let Membership::Of(tenants) = &principal.membership else {
+            return false;
+        };
+        if tenants.is_empty() {
+            return false;
+        }
+        self.current_github().is_some_and(|github| {
+            tenants
+                .iter()
+                .all(|tenant| github.config.is_remote_downloader_allowed(tenant))
+        })
+    }
+
     /// Whether `tenant` is currently disabled by the reloadable GitHub OIDC
     /// kill switch.
     pub fn is_tenant_disabled(&self, tenant: &Tenant) -> bool {
@@ -966,6 +1087,13 @@ impl AuthState {
                 .iter()
                 .any(|repo| repo.tenant == tenant.as_str())
         })
+    }
+
+    /// Whether `tenant` is opted into OSS warm runners and not disabled by the
+    /// live kill switch.
+    pub fn is_warm_runners_allowed(&self, tenant: &Tenant) -> bool {
+        self.current_github()
+            .is_some_and(|github| github.config.is_warm_runners_allowed(tenant))
     }
 
     /// Live daily UTC CPU-minute limit configured for `tenant` in
@@ -1085,6 +1213,49 @@ impl AuthState {
         Ok((claims.exp, principal))
     }
 
+    fn authorize_warm_scoped(
+        &self,
+        role: Role,
+        prefix: &str,
+        token: &str,
+        membership: Membership,
+        readonly: bool,
+    ) -> Result<Principal, AuthError> {
+        let principal = principal_of_token(
+            role,
+            prefix,
+            token,
+            membership.clone(),
+            readonly,
+            WorkerPool::default_pool(),
+        );
+        let Membership::Of(tenants) = &membership else {
+            return Err(AuthError::Forbidden(
+                principal,
+                "warm_runners_not_allowed".to_string(),
+            ));
+        };
+        if tenants.is_empty() {
+            return Err(AuthError::Forbidden(
+                principal,
+                "warm_runners_not_allowed".to_string(),
+            ));
+        }
+        if let Some(disabled) = tenants.iter().find(|t| self.is_tenant_disabled(t)) {
+            return Err(AuthError::PolicyDenied(
+                principal.name,
+                GitHubPolicyError::TenantDisabled(disabled.as_str().to_string()),
+            ));
+        }
+        if !tenants.iter().all(|t| self.is_warm_runners_allowed(t)) {
+            return Err(AuthError::Forbidden(
+                principal,
+                "warm_runners_not_allowed".to_string(),
+            ));
+        }
+        Ok(principal)
+    }
+
     /// The role `token` grants: [`Role::Worker`] for a worker token,
     /// [`Role::Developer`] for a read-only static token, [`Role::Client`] for
     /// any other static token, a mapped GitHub Actions [`Principal`] for a
@@ -1104,6 +1275,24 @@ impl AuthState {
                 false,
                 pool,
             ));
+        }
+        if let Some(membership) = member_of(&self.warm_reader_members, token) {
+            return self.authorize_warm_scoped(
+                Role::ReadOnly,
+                "warm-reader",
+                token,
+                membership,
+                true,
+            );
+        }
+        if let Some(membership) = member_of(&self.warm_producer_members, token) {
+            return self.authorize_warm_scoped(
+                Role::Client,
+                "warm-producer",
+                token,
+                membership,
+                false,
+            );
         }
         if let Some(membership) = member_of(&self.readonly_members, token) {
             return Ok(principal_of_token(
@@ -1129,7 +1318,7 @@ impl AuthState {
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some((exp, principal)) = self.verified.get(&digest).await {
             if exp > unix_now() {
-                if principal.issuer == IssuerKind::GitHub {
+                if principal.issuer.is_github() {
                     if let Membership::Of(tenants) = &principal.membership {
                         if let Some(disabled) = tenants.iter().find(|tenant| {
                             github
@@ -1227,6 +1416,20 @@ impl AuthState {
             .ok_or(AuthError::MissingToken)?;
         let principal = self.authorize(token).await?;
         if !may_call(&principal, path) {
+            return Err(AuthError::Forbidden(principal, path.to_string()));
+        }
+        let public_gated =
+            principal.issuer.is_github() || principal.name.starts_with("warm-producer:");
+        if public_gated
+            && GITHUB_EXEC_PATHS.contains(&path)
+            && !self.github_tenant_allows_execute(&principal)
+        {
+            return Err(AuthError::Forbidden(principal, path.to_string()));
+        }
+        if public_gated
+            && GITHUB_REMOTE_ASSET_PATHS.contains(&path)
+            && !self.github_tenant_allows_remote_downloader(&principal)
+        {
             return Err(AuthError::Forbidden(principal, path.to_string()));
         }
         Ok(Some(principal))
@@ -1332,6 +1535,55 @@ where
     }
 }
 
+/// Parses one tenant-scoped warm token entry (`FERRIS_AUTH_WARM_READER_TOKENS`
+/// or `FERRIS_AUTH_WARM_PRODUCER_TOKENS`) of the form `<tenant>:<token>`,
+/// requiring an explicit non-shared tenant name regardless of
+/// `FERRIS_TENANT_GROUPS`.
+fn parse_scoped_tenant_token(entry: &str) -> Option<(String, Membership)> {
+    let (tenant_str, token) = entry.split_once(':')?;
+    if token.is_empty() {
+        return None;
+    }
+    let tenant = Tenant::parse(tenant_str)?;
+    if tenant.is_shared() {
+        return None;
+    }
+    Some((token.to_string(), Membership::Of(vec![tenant])))
+}
+
+/// Whether `(method, path)` belongs to the exact HTTP allowlist reachable by a
+/// `warm-reader` token: `GET /api/warm-images` and `POST /api/cas/urls` only.
+fn is_warm_reader_http_path(method: &Method, path: &str) -> bool {
+    (*method == Method::GET && path == "/api/warm-images")
+        || (*method == Method::POST && path == "/api/cas/urls")
+}
+
+/// Whether `(method, path)` belongs to the exact HTTP allowlist reachable by a
+/// `warm-producer` token: `POST /api/warm-leases`, `POST /api/cas/urls`, and
+/// `PUT /api/cas/blobs/{hash}/{size}` (two valid path segments) only.
+fn is_warm_producer_http_path(method: &Method, path: &str) -> bool {
+    if *method == Method::POST && (path == "/api/warm-leases" || path == "/api/cas/urls") {
+        return true;
+    }
+    if *method == Method::PUT {
+        if let Some(rest) = path.strip_prefix("/api/cas/blobs/") {
+            let mut segments = rest.split('/');
+            return match (segments.next(), segments.next(), segments.next()) {
+                (Some(hash), Some(size), None) => {
+                    !hash.is_empty()
+                        && !size.is_empty()
+                        && hash != "."
+                        && hash != ".."
+                        && size != "."
+                        && size != ".."
+                }
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
 /// Whether `path` belongs to a protected surface: the REST API and MCP.
 fn needs_auth(path: &str) -> bool {
     path.starts_with("/api/") || path == "/api" || path.starts_with("/mcp")
@@ -1400,6 +1652,7 @@ fn is_public_bes_read_path(path: &str) -> bool {
             | ["builds"]
             | ["targets"]
             | ["tests"]
+            | ["graphs"]
             | ["builds", _]
             | ["targets", _]
             | ["tests", _]
@@ -1409,7 +1662,58 @@ fn is_public_bes_read_path(path: &str) -> bool {
                 "events" | "timeline" | "log" | "inputs" | "profile" | "misses" | "targets"
             ]
             | ["builds", _, "blobs", _, _]
+            | [
+                "graphs",
+                _,
+                "status" | "roots" | "children" | "parents" | "hotspots"
+            ]
     )
+}
+
+/// Whether `method` and `path` target the single dependency graph publish
+/// endpoint (`PUT /api/graphs/{workspace}`).
+fn is_github_graph_publish_request(method: &Method, path: &str) -> bool {
+    if *method != Method::PUT {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/api/") else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return false;
+    }
+    matches!(segments.as_slice(), ["graphs", _])
+}
+
+/// Whether `principal` is a GitHub Actions OIDC token minted directly on a
+/// configured `public_bes: true` repository's `default_branch` (`push` or
+/// `workflow_dispatch`) allowed to publish a dependency graph snapshot via
+/// `PUT /api/graphs/{workspace}`.
+fn allow_github_graph_publish(
+    state: &AuthState,
+    principal: &Principal,
+    method: &Method,
+    path: &str,
+) -> bool {
+    if !principal.issuer.is_github_default_branch()
+        || principal.role != Role::Client
+        || principal.readonly
+        || !is_github_graph_publish_request(method, path)
+    {
+        return false;
+    }
+    let Membership::Of(tenants) = &principal.membership else {
+        return false;
+    };
+    if tenants.is_empty() {
+        return false;
+    }
+    let public = state.public_bes_tenants();
+    tenants.iter().all(|tenant| public.contains(tenant))
 }
 
 /// Whether `req` presented any credential (either an `Authorization` header
@@ -1429,9 +1733,11 @@ fn has_presented_credential(req: &Request) -> bool {
 /// public BES tenants are configured, unauthenticated `GET`/`HEAD` requests to
 /// [`is_public_bes_read_path`] receive a read-only anonymous [`Principal`]
 /// scoped strictly to those tenants. Worker tokens are refused with `401`, and
-/// GitHub Actions OIDC tokens are gRPC-only and refused on every protected
-/// HTTP path with `403`. The caller's [`Principal`] goes into the request
-/// extensions.
+/// GitHub Actions OIDC tokens are refused on every protected HTTP path with
+/// `403`, except tokens minted directly on a `public_bes: true` repository's
+/// configured `default_branch` (`push` / `workflow_dispatch`) publishing
+/// snapshots via `PUT /api/graphs/{workspace}`.
+/// The caller's [`Principal`] goes into the request extensions.
 pub async fn auth_middleware(
     State(state): State<Arc<AuthState>>,
     mut req: Request,
@@ -1468,11 +1774,42 @@ pub async fn auth_middleware(
     };
 
     match state.authorize(&token).await {
-        Ok(principal)
-            if principal.issuer == IssuerKind::GitHub || principal.role == Role::ReadOnly =>
-        {
+        Ok(principal) if principal.issuer.is_github() => {
+            if allow_github_graph_publish(&state, &principal, req.method(), req.uri().path()) {
+                debug!(
+                    "authorized GitHub OIDC graph publish {} for {}",
+                    principal.name,
+                    req.uri().path()
+                );
+                req.extensions_mut().insert(principal);
+                next.run(req).await
+            } else {
+                let path = req.uri().path().to_string();
+                forbidden(AuthError::Forbidden(principal, path))
+            }
+        }
+        Ok(principal) if principal.role == Role::ReadOnly => {
             let path = req.uri().path().to_string();
-            forbidden(AuthError::Forbidden(principal, path))
+            if principal.issuer == IssuerKind::Primary
+                && principal.name.starts_with("warm-reader:")
+                && is_warm_reader_http_path(req.method(), &path)
+            {
+                debug!("authorized {} for {}", principal.name, path);
+                req.extensions_mut().insert(principal);
+                next.run(req).await
+            } else {
+                forbidden(AuthError::Forbidden(principal, path))
+            }
+        }
+        Ok(principal) if principal.name.starts_with("warm-producer:") => {
+            let path = req.uri().path().to_string();
+            if is_warm_producer_http_path(req.method(), &path) {
+                debug!("authorized {} for {}", principal.name, path);
+                req.extensions_mut().insert(principal);
+                next.run(req).await
+            } else {
+                forbidden(AuthError::Forbidden(principal, path))
+            }
         }
         Ok(principal) if principal.role == Role::Worker => {
             let path = req.uri().path().to_string();
@@ -1483,7 +1820,7 @@ pub async fn auth_middleware(
             req.extensions_mut().insert(principal);
             next.run(req).await
         }
-        Err(e @ AuthError::PolicyDenied(..)) => forbidden(e),
+        Err(e @ (AuthError::PolicyDenied(..) | AuthError::Forbidden(..))) => forbidden(e),
         Err(e) => unauthorized(e),
     }
 }
@@ -1703,6 +2040,8 @@ mod tests {
             required_group: None,
             static_tokens: vec!["s3cret".to_string()],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -1729,6 +2068,8 @@ mod tests {
             required_group: None,
             static_tokens: vec![],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -1764,6 +2105,8 @@ mod tests {
             required_group: None,
             static_tokens: vec![],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -1812,6 +2155,8 @@ mod tests {
             required_group: None,
             static_tokens: vec!["opaque-machine-token".to_string()],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -1873,6 +2218,8 @@ mod tests {
             required_group: None,
             static_tokens: vec![],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -2013,6 +2360,8 @@ mod tests {
                 "sandbox-token".to_string(),
                 "also-read-only-token".to_string(),
             ],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![
                 "worker-token".to_string(),
                 "also-a-worker-token".to_string(),
@@ -2236,6 +2585,8 @@ mod tests {
             required_group: None,
             static_tokens: vec!["acme:acme-ci-token".to_string(), "bare-token".to_string()],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![
                 "worker-token".to_string(),
                 "acme:acme-worker-token".to_string(),
@@ -2375,6 +2726,8 @@ mod tests {
             required_group: None,
             static_tokens: vec!["ci-token".to_string()],
             readonly_tokens: vec!["ro-token".to_string()],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec!["worker-token".to_string()],
             claims: ClaimMapping::default(),
             tenancy: TenancyConfig::default(),
@@ -2490,6 +2843,9 @@ mod tests {
                 max_cpu_minutes_per_day: None,
                 max_cas_bytes: None,
                 public_bes: false,
+                allow_execute: true,
+                allow_remote_downloader: false,
+                allow_warm_runners: false,
             }],
         };
         let state = Arc::new(AuthState::new(AuthConfig {
@@ -2501,6 +2857,8 @@ mod tests {
             required_group: None,
             static_tokens: vec!["ci-machine-token".to_string()],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec!["worker-machine-token".to_string()],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -2541,7 +2899,12 @@ mod tests {
             let token = github_jwt(&github_issuer, event, "refs/heads/main");
             let principal = state.authorize(&token).await.unwrap();
             assert_eq!(principal.role, Role::Client);
-            assert_eq!(principal.issuer, IssuerKind::GitHub);
+            assert_eq!(
+                principal.issuer,
+                IssuerKind::GitHub {
+                    default_branch: true
+                }
+            );
             assert_eq!(principal.name, "github:1398659858:4242");
             assert_eq!(
                 principal.membership.resolve("").unwrap().as_str(),
@@ -2584,7 +2947,12 @@ mod tests {
         let token = github_jwt(&github_issuer, "pull_request", "refs/pull/19/merge");
         let principal = state.authorize(&token).await.unwrap();
         assert_eq!(principal.role, Role::Developer);
-        assert_eq!(principal.issuer, IssuerKind::GitHub);
+        assert_eq!(
+            principal.issuer,
+            IssuerKind::GitHub {
+                default_branch: false
+            }
+        );
         assert_eq!(
             principal.membership.resolve("").unwrap().as_str(),
             "gh-rules-vite"
@@ -2977,7 +3345,12 @@ mod tests {
             "/unknown.v1.Future/Call",
         ];
 
-        for issuer in [IssuerKind::Primary, IssuerKind::GitHub] {
+        for issuer in [
+            IssuerKind::Primary,
+            IssuerKind::GitHub {
+                default_branch: false,
+            },
+        ] {
             let principal = Principal {
                 role: Role::ReadOnly,
                 name: "reader".to_string(),
@@ -3019,6 +3392,9 @@ mod tests {
                 max_cpu_minutes_per_day: None,
                 max_cas_bytes: None,
                 public_bes: false,
+                allow_execute: true,
+                allow_remote_downloader: false,
+                allow_warm_runners: false,
             }],
         };
         let state = Arc::new(AuthState::new(AuthConfig {
@@ -3030,6 +3406,8 @@ mod tests {
             required_group: None,
             static_tokens: vec![],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -3098,6 +3476,8 @@ mod tests {
             required_group: None,
             static_tokens: vec![],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -3162,6 +3542,8 @@ mod tests {
             required_group: None,
             static_tokens: vec!["pub-secret".to_string(), "client-secret".to_string()],
             readonly_tokens: vec!["pub-secret".to_string()],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![
                 "default-worker-secret".to_string(),
                 "@public:pub-secret".to_string(),
@@ -3223,6 +3605,8 @@ mod tests {
             required_group: None,
             static_tokens: vec![],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: combined,
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -3261,6 +3645,9 @@ mod tests {
                 max_cpu_minutes_per_day: None,
                 max_cas_bytes: None,
                 public_bes: true,
+                allow_execute: true,
+                allow_remote_downloader: false,
+                allow_warm_runners: false,
             }],
         };
         let state = Arc::new(AuthState::new(AuthConfig {
@@ -3272,6 +3659,8 @@ mod tests {
             required_group: None,
             static_tokens: vec!["ci-token".to_string()],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -3332,6 +3721,13 @@ mod tests {
             "/api/targets/%2F%2Fpkg%3At",
             "/api/tests",
             "/api/tests/%2F%2Fpkg%3Atest",
+            "/api/graphs",
+            "/api/graphs?tenant=gh-rules-vite",
+            "/api/graphs/rules-vite/status",
+            "/api/graphs/rules-vite/roots",
+            "/api/graphs/rules-vite/children?label=%2F%2Fpkg%3At",
+            "/api/graphs/rules-vite/parents?label=%2F%2Fpkg%3At",
+            "/api/graphs/rules-vite/hotspots",
         ];
         for path in allowed {
             let resp = send(Method::GET, path, None).await;
@@ -3354,12 +3750,14 @@ mod tests {
                 StatusCode::OK,
                 "anonymous HEAD {path} must be allowed"
             );
-            let post_resp = send(Method::POST, path, None).await;
-            assert_eq!(
-                post_resp.status(),
-                StatusCode::UNAUTHORIZED,
-                "anonymous POST {path} must be 401"
-            );
+            for method in [Method::POST, Method::PUT, Method::DELETE] {
+                let write_resp = send(method.clone(), path, None).await;
+                assert_eq!(
+                    write_resp.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "anonymous {method} {path} must be 401"
+                );
+            }
         }
 
         let denied = [
@@ -3377,6 +3775,8 @@ mod tests {
             "/api/warm-images",
             "/api/graph",
             "/api/graphs/ws",
+            "/api/graphs/ws/status/extra",
+            "/api/graphs/../workers",
             "/mcp",
             "/mcp/sse",
             "/api/builds/inv-1/blobs/abcd/12/extra",
@@ -3391,12 +3791,28 @@ mod tests {
             );
         }
 
+        for method in [Method::PUT, Method::DELETE] {
+            let resp = send(method.clone(), "/api/graphs/rules-vite", None).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "anonymous {method} /api/graphs/rules-vite must be 401"
+            );
+        }
+
         assert_eq!(
             send(Method::GET, "/api/builds", Some("Bearer bogus"))
                 .await
                 .status(),
             StatusCode::UNAUTHORIZED,
             "invalid bearer token must never fall back to anonymous"
+        );
+        assert_eq!(
+            send(Method::GET, "/api/graphs", Some("Bearer bogus"))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED,
+            "invalid bearer token on /api/graphs must never fall back to anonymous"
         );
         assert_eq!(
             send(Method::GET, "/api/builds", Some("Basic abc"))
@@ -3410,6 +3826,8 @@ mod tests {
         let gh_hdr = format!("Bearer {gh_jwt}");
         for path in [
             "/api/builds",
+            "/api/graphs",
+            "/api/graphs/rules-vite/roots",
             "/api/blobs/abcd/12",
             "/api/cas/urls",
             "/api/sandboxes",
@@ -3425,6 +3843,312 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn github_oidc_graph_publish_allows_only_default_branch_public_bes_put() {
+        let github_issuer = serve_issuer_with_key("gh-key", GITHUB_TEST_KEY_MODULUS).await;
+        let github_oidc = GitHubOidcConfig {
+            issuer: github_issuer.clone(),
+            audience: GITHUB_AUDIENCE.to_string(),
+            repos: vec![
+                rbe_core::github_oidc::GitHubRepoPolicy {
+                    tenant: "gh-rules-vite".to_string(),
+                    repository_id: "1398659858".to_string(),
+                    repository_owner_id: "13787208".to_string(),
+                    default_branch: "main".to_string(),
+                    allow_release_tags: false,
+                    pr_role: rbe_core::github_oidc::GitHubPrRole::Developer,
+                    allowed_workflow_ref_prefixes: vec![
+                        "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@".to_string(),
+                    ],
+                    disabled: false,
+                    max_cpu_minutes_per_day: None,
+                    max_cas_bytes: None,
+                    public_bes: true,
+                    allow_execute: true,
+                    allow_remote_downloader: false,
+                    allow_warm_runners: false,
+                },
+                rbe_core::github_oidc::GitHubRepoPolicy {
+                    tenant: "gh-private-repo".to_string(),
+                    repository_id: "999999999".to_string(),
+                    repository_owner_id: "13787208".to_string(),
+                    default_branch: "main".to_string(),
+                    allow_release_tags: false,
+                    pr_role: rbe_core::github_oidc::GitHubPrRole::Developer,
+                    allowed_workflow_ref_prefixes: vec![
+                        "xangcastle/private_repo/.github/workflows/ci.yml@".to_string(),
+                    ],
+                    disabled: false,
+                    max_cpu_minutes_per_day: None,
+                    max_cas_bytes: None,
+                    public_bes: false,
+                    allow_execute: true,
+                    allow_remote_downloader: false,
+                    allow_warm_runners: false,
+                },
+                rbe_core::github_oidc::GitHubRepoPolicy {
+                    tenant: "gh-disabled-pub".to_string(),
+                    repository_id: "777777777".to_string(),
+                    repository_owner_id: "13787208".to_string(),
+                    default_branch: "main".to_string(),
+                    allow_release_tags: false,
+                    pr_role: rbe_core::github_oidc::GitHubPrRole::Developer,
+                    allowed_workflow_ref_prefixes: vec![
+                        "xangcastle/disabled_pub/.github/workflows/ci.yml@".to_string(),
+                    ],
+                    disabled: true,
+                    max_cpu_minutes_per_day: None,
+                    max_cas_bytes: None,
+                    public_bes: true,
+                    allow_execute: true,
+                    allow_remote_downloader: false,
+                    allow_warm_runners: false,
+                },
+            ],
+        };
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec!["ci-token".to_string()],
+            readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(github_oidc),
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
+        }));
+
+        let echo = |principal: Option<axum::Extension<Principal>>| async move {
+            match principal {
+                Some(axum::Extension(p)) => {
+                    format!("{:?}:{}:{:?}", p.role, p.readonly, p.membership)
+                }
+                None => "none".to_string(),
+            }
+        };
+        let app = axum::Router::new()
+            .fallback(echo)
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+
+        let send = |method: Method, uri: &str, token: &str| {
+            let app = app.clone();
+            let uri = uri.to_string();
+            let hdr = format!("Bearer {token}");
+            async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, hdr)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let pub_main = github_jwt(&github_issuer, "push", "refs/heads/main");
+        let pub_dispatch = github_jwt(&github_issuer, "workflow_dispatch", "refs/heads/main");
+        let pub_pr = github_jwt(&github_issuer, "pull_request", "refs/pull/9/merge");
+        let now = unix_now();
+        let priv_main = signed_with(
+            GITHUB_TEST_KEY,
+            "gh-key",
+            serde_json::json!({
+                "iss": github_issuer,
+                "aud": GITHUB_AUDIENCE,
+                "nbf": now - 10,
+                "exp": now + 300,
+                "repository_id": "999999999",
+                "repository_owner_id": "13787208",
+                "event_name": "push",
+                "ref": "refs/heads/main",
+                "job_workflow_ref": "xangcastle/private_repo/.github/workflows/ci.yml@refs/heads/main",
+                "run_id": "5555",
+            }),
+        );
+        let disabled_main = signed_with(
+            GITHUB_TEST_KEY,
+            "gh-key",
+            serde_json::json!({
+                "iss": github_issuer,
+                "aud": GITHUB_AUDIENCE,
+                "nbf": now - 10,
+                "exp": now + 300,
+                "repository_id": "777777777",
+                "repository_owner_id": "13787208",
+                "event_name": "push",
+                "ref": "refs/heads/main",
+                "job_workflow_ref": "xangcastle/disabled_pub/.github/workflows/ci.yml@refs/heads/main",
+                "run_id": "6666",
+            }),
+        );
+
+        for token in [&pub_main, &pub_dispatch] {
+            let ok = send(Method::PUT, "/api/graphs/rules-vite", token).await;
+            assert_eq!(
+                ok.status(),
+                StatusCode::OK,
+                "default-branch public_bes GitHub JWT must be allowed on PUT /api/graphs/{{ws}}"
+            );
+            let body = axum::body::to_bytes(ok.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                text.contains("Client:false") && text.contains("gh-rules-vite"),
+                "unexpected principal for GitHub graph publish: {text}"
+            );
+        }
+
+        for (method, path) in [
+            (Method::DELETE, "/api/graphs/rules-vite"),
+            (Method::POST, "/api/graphs/rules-vite"),
+            (Method::GET, "/api/graphs/rules-vite"),
+            (Method::GET, "/api/graphs"),
+            (Method::GET, "/api/graphs/rules-vite/roots"),
+            (Method::PUT, "/api/graphs"),
+            (Method::PUT, "/api/graphs/rules-vite/status"),
+            (Method::PUT, "/api/graphs/rules-vite/extra"),
+            (Method::PUT, "/api/graphs/../workers"),
+            (Method::PUT, "/api/cas/blobs/abcd/12"),
+            (Method::POST, "/api/cas/urls"),
+            (Method::GET, "/api/builds"),
+            (Method::GET, "/api/workers"),
+            (Method::POST, "/mcp"),
+        ] {
+            let resp = send(method.clone(), path, &pub_main).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "GitHub JWT {method} {path} must remain 403"
+            );
+        }
+
+        for (label, token) in [
+            ("pull_request on public_bes repo", &pub_pr),
+            ("default-branch push on public_bes=false repo", &priv_main),
+            ("disabled public_bes repo", &disabled_main),
+        ] {
+            let resp = send(Method::PUT, "/api/graphs/rules-vite", token).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{label} must be 403 on PUT /api/graphs/{{ws}}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn github_oidc_graph_publish_rejects_pr_client_role_and_release_tags() {
+        let github_issuer = serve_issuer_with_key("gh-key", GITHUB_TEST_KEY_MODULUS).await;
+        let github_oidc = GitHubOidcConfig {
+            issuer: github_issuer.clone(),
+            audience: GITHUB_AUDIENCE.to_string(),
+            repos: vec![rbe_core::github_oidc::GitHubRepoPolicy {
+                tenant: "gh-rules-vite".to_string(),
+                repository_id: "1398659858".to_string(),
+                repository_owner_id: "13787208".to_string(),
+                default_branch: "main".to_string(),
+                allow_release_tags: true,
+                pr_role: rbe_core::github_oidc::GitHubPrRole::Client,
+                allowed_workflow_ref_prefixes: vec![
+                    "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@".to_string(),
+                ],
+                disabled: false,
+                max_cpu_minutes_per_day: None,
+                max_cas_bytes: None,
+                public_bes: true,
+                allow_execute: true,
+                allow_remote_downloader: false,
+                allow_warm_runners: false,
+            }],
+        };
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec![],
+            readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(github_oidc),
+            github_oidc_path: None,
+            public_bes_tenants: vec![],
+        }));
+
+        let app = axum::Router::new()
+            .fallback(|| async { StatusCode::OK })
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+
+        let send = |token: &str| {
+            let app = app.clone();
+            let hdr = format!("Bearer {token}");
+            async move {
+                app.oneshot(
+                    axum::http::Request::builder()
+                        .method(Method::PUT)
+                        .uri("/api/graphs/rules-vite")
+                        .header(header::AUTHORIZATION, hdr)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        let main_token = github_jwt(&github_issuer, "push", "refs/heads/main");
+        let pr_client_token = github_jwt(&github_issuer, "pull_request", "refs/pull/42/merge");
+        let tag_token = github_jwt(&github_issuer, "push", "refs/tags/v1.0.0");
+
+        let pr_principal = state.authorize(&pr_client_token).await.unwrap();
+        assert_eq!(pr_principal.role, Role::Client);
+        assert!(!pr_principal.readonly);
+
+        let tag_principal = state.authorize(&tag_token).await.unwrap();
+        assert_eq!(tag_principal.role, Role::Client);
+        assert!(!tag_principal.readonly);
+
+        assert_eq!(
+            send(&main_token).await.status(),
+            StatusCode::OK,
+            "default-branch push must still publish"
+        );
+        assert_eq!(
+            send(&pr_client_token).await.status(),
+            StatusCode::FORBIDDEN,
+            "pull_request with pr_role=client must remain 403 on PUT /api/graphs/{{ws}}"
+        );
+        assert_eq!(
+            send(&tag_token).await.status(),
+            StatusCode::FORBIDDEN,
+            "release tag push with allow_release_tags=true must remain 403 on PUT /api/graphs/{{ws}}"
+        );
+    }
+
     #[test]
     fn has_public_bes_is_false_when_http_auth_is_disabled() {
         let state = AuthState::new(AuthConfig {
@@ -3436,6 +4160,8 @@ mod tests {
             required_group: None,
             static_tokens: vec![],
             readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
             worker_tokens: vec![],
             tenancy: TenancyConfig::default(),
             sandbox_role: None,
@@ -3457,6 +4183,9 @@ mod tests {
                     max_cpu_minutes_per_day: None,
                     max_cas_bytes: None,
                     public_bes: true,
+                    allow_execute: true,
+                    allow_remote_downloader: false,
+                    allow_warm_runners: false,
                 }],
             }),
             github_oidc_path: None,
@@ -3466,6 +4195,615 @@ mod tests {
         assert!(
             !state.has_public_bes(),
             "PUBLIC_BES UI flag must stay false when HTTP auth is disabled"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_oidc_allow_execute_false_denies_execution_and_hot_reloads() {
+        let github_issuer = serve_issuer_with_key("gh-key", GITHUB_TEST_KEY_MODULUS).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("github-oidc.json");
+
+        let write_config = |allow_execute: Option<bool>| {
+            let mut repo = serde_json::json!({
+                "tenant": "gh-rules-vite",
+                "repository_id": "1398659858",
+                "repository_owner_id": "13787208",
+                "default_branch": "main",
+                "pr_role": "developer",
+                "allowed_workflow_ref_prefixes": [
+                    "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@"
+                ],
+            });
+            if let Some(value) = allow_execute {
+                repo["allow_execute"] = serde_json::json!(value);
+            }
+            let doc = serde_json::json!({
+                "issuer": github_issuer,
+                "audience": GITHUB_AUDIENCE,
+                "repos": [repo]
+            });
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+
+        write_config(None);
+        let initial = load_github_oidc_config(path.to_str().unwrap(), None).unwrap();
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec![],
+            readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(initial),
+            github_oidc_path: Some(path.clone()),
+            public_bes_tenants: vec![],
+        }));
+
+        let push_bearer = format!(
+            "Bearer {}",
+            github_jwt(&github_issuer, "push", "refs/heads/main")
+        );
+        let pr_bearer = format!(
+            "Bearer {}",
+            github_jwt(&github_issuer, "pull_request", "refs/pull/9/merge")
+        );
+        let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
+
+        for exec_path in GITHUB_EXEC_PATHS {
+            assert_eq!(
+                grpc_status_of(state.clone(), exec_path, Some(&push_bearer)).await,
+                None,
+                "allow_execute=true should admit {exec_path}"
+            );
+        }
+
+        write_config(Some(false));
+        state.reload_github_config_now();
+
+        for exec_path in GITHUB_EXEC_PATHS {
+            assert_eq!(
+                grpc_status_of(state.clone(), exec_path, Some(&push_bearer)).await,
+                denied,
+                "allow_execute=false must deny {exec_path} for cached push JWT"
+            );
+            assert_eq!(
+                grpc_status_of(state.clone(), exec_path, Some(&pr_bearer)).await,
+                denied,
+                "allow_execute=false must deny {exec_path} for PR JWT"
+            );
+        }
+
+        let cache_and_bes_paths = [
+            "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+            "/build.bazel.remote.execution.v2.ActionCache/GetActionResult",
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/FindMissingBlobs",
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+            "/google.bytestream.ByteStream/Read",
+            "/google.bytestream.ByteStream/Write",
+            "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream",
+        ];
+        for allowed_path in cache_and_bes_paths {
+            assert_eq!(
+                grpc_status_of(state.clone(), allowed_path, Some(&push_bearer)).await,
+                None,
+                "push JWT must retain cache/BES access on {allowed_path}"
+            );
+            assert_eq!(
+                grpc_status_of(state.clone(), allowed_path, Some(&pr_bearer)).await,
+                None,
+                "PR JWT must retain cache/BES access on {allowed_path}"
+            );
+        }
+        assert_eq!(
+            grpc_status_of(state.clone(), UPDATE_ACTION_RESULT_PATH, Some(&push_bearer)).await,
+            None,
+            "push JWT must retain ActionCache write"
+        );
+        assert_eq!(
+            grpc_status_of(state.clone(), UPDATE_ACTION_RESULT_PATH, Some(&pr_bearer)).await,
+            denied,
+            "PR JWT must still be denied ActionCache write"
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+                Some(&push_bearer),
+            )
+            .await,
+            denied,
+            "RemoteAsset must remain denied"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_oidc_allow_remote_downloader_gates_fetch_blob_and_hot_reloads() {
+        let github_issuer = serve_issuer_with_key("gh-key", GITHUB_TEST_KEY_MODULUS).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("github-oidc.json");
+
+        let write_config = |allow_remote_downloader: Option<bool>| {
+            let mut repo = serde_json::json!({
+                "tenant": "gh-rules-vite",
+                "repository_id": "1398659858",
+                "repository_owner_id": "13787208",
+                "default_branch": "main",
+                "pr_role": "developer",
+                "allowed_workflow_ref_prefixes": [
+                    "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@"
+                ],
+                "allow_execute": false
+            });
+            if let Some(value) = allow_remote_downloader {
+                repo["allow_remote_downloader"] = serde_json::json!(value);
+            }
+            let doc = serde_json::json!({
+                "issuer": github_issuer,
+                "audience": GITHUB_AUDIENCE,
+                "repos": [repo]
+            });
+            std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+        };
+
+        write_config(None);
+        let initial = load_github_oidc_config(path.to_str().unwrap(), None).unwrap();
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec![],
+            readonly_tokens: vec![],
+            warm_reader_tokens: vec![],
+            warm_producer_tokens: vec![],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(initial),
+            github_oidc_path: Some(path.clone()),
+            public_bes_tenants: vec![],
+        }));
+
+        let push_bearer = format!(
+            "Bearer {}",
+            github_jwt(&github_issuer, "push", "refs/heads/main")
+        );
+        let pr_bearer = format!(
+            "Bearer {}",
+            github_jwt(&github_issuer, "pull_request", "refs/pull/9/merge")
+        );
+        let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
+        let fetch_blob = "/build.bazel.remote.asset.v1.Fetch/FetchBlob";
+        let fetch_dir = "/build.bazel.remote.asset.v1.Fetch/FetchDirectory";
+        let push_blob = "/build.bazel.remote.asset.v1.Push/PushBlob";
+
+        assert_eq!(
+            grpc_status_of(state.clone(), fetch_blob, Some(&push_bearer)).await,
+            denied,
+            "FetchBlob must default to denied when allow_remote_downloader is omitted"
+        );
+        assert_eq!(
+            grpc_status_of(state.clone(), fetch_blob, Some(&pr_bearer)).await,
+            denied,
+            "PR JWT must be denied FetchBlob by default"
+        );
+
+        write_config(Some(true));
+        state.reload_github_config_now();
+
+        assert_eq!(
+            grpc_status_of(state.clone(), fetch_blob, Some(&push_bearer)).await,
+            None,
+            "allow_remote_downloader=true should admit FetchBlob for push JWT"
+        );
+        assert_eq!(
+            grpc_status_of(state.clone(), fetch_blob, Some(&pr_bearer)).await,
+            None,
+            "allow_remote_downloader=true should admit FetchBlob for PR developer JWT"
+        );
+        assert_eq!(
+            grpc_status_of(state.clone(), fetch_dir, Some(&push_bearer)).await,
+            denied,
+            "FetchDirectory must stay denied even when allow_remote_downloader=true"
+        );
+        assert_eq!(
+            grpc_status_of(state.clone(), push_blob, Some(&push_bearer)).await,
+            denied,
+            "PushBlob must stay denied even when allow_remote_downloader=true"
+        );
+
+        write_config(Some(false));
+        state.reload_github_config_now();
+
+        assert_eq!(
+            grpc_status_of(state.clone(), fetch_blob, Some(&push_bearer)).await,
+            denied,
+            "hot-reloading allow_remote_downloader=false must immediately deny FetchBlob"
+        );
+        assert_eq!(
+            grpc_status_of(state.clone(), fetch_blob, Some(&pr_bearer)).await,
+            denied,
+            "hot-reloading allow_remote_downloader=false must deny PR JWT too"
+        );
+    }
+
+    #[tokio::test]
+    async fn warm_reader_token_is_strictly_scoped_on_http_grpc_and_kill_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("github-oidc.json");
+        let write_config =
+            |disabled: bool, allow_warm_runners: bool, allow_execute: bool, allow_rd: bool| {
+                let body = serde_json::json!({
+                    "audience": "https://rbe.example.test",
+                    "repos": [{
+                        "tenant": "gh-a",
+                        "repository_id": "1001",
+                        "repository_owner_id": "2002",
+                        "default_branch": "main",
+                        "allowed_workflow_ref_prefixes": ["org/repo/.github/workflows/ci.yml@"],
+                        "disabled": disabled,
+                        "allow_warm_runners": allow_warm_runners,
+                        "allow_execute": allow_execute,
+                        "allow_remote_downloader": allow_rd,
+                    }]
+                });
+                std::fs::write(&cfg_path, body.to_string()).unwrap();
+            };
+        write_config(false, true, false, false);
+
+        let initial_gh = load_github_oidc_config(&cfg_path.to_string_lossy(), None).unwrap();
+        let state = Arc::new(AuthState::new(AuthConfig {
+            enabled: true,
+            grpc_enabled: true,
+            issuer: None,
+            allowed_clients: vec![],
+            required_role: None,
+            required_group: None,
+            static_tokens: vec!["gh-a:wr-secret".to_string(), "gh-a:wp-secret".to_string()],
+            readonly_tokens: vec![],
+            warm_reader_tokens: vec![
+                "gh-a:wr-secret".to_string(),
+                "unscoped-bad-token".to_string(),
+                ":bad-empty-tenant-token".to_string(),
+                "INVALID/TENANT:bad-chars-token".to_string(),
+            ],
+            warm_producer_tokens: vec![
+                "gh-a:wp-secret".to_string(),
+                "gh-a:wr-secret".to_string(),
+                "gh-unknown:wp-unknown".to_string(),
+                "unscoped-producer".to_string(),
+            ],
+            worker_tokens: vec![],
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: Some(initial_gh),
+            github_oidc_path: Some(cfg_path.clone()),
+            public_bes_tenants: vec![],
+        }));
+
+        assert!(state.is_warm_runners_allowed(&Tenant::parse("gh-a").unwrap()));
+        assert!(!state.is_warm_runners_allowed(&Tenant::parse("gh-other").unwrap()));
+
+        let app = axum::Router::new()
+            .route("/api/warm-images", axum::routing::get(|| async { "ok" }))
+            .route("/api/cas/urls", axum::routing::post(|| async { "ok" }))
+            .route("/api/warm-leases", axum::routing::post(|| async { "ok" }))
+            .route(
+                "/api/cas/blobs/abc/10",
+                axum::routing::put(|| async { "ok" }),
+            )
+            .route(
+                "/api/cas/blobs/a/b/c",
+                axum::routing::put(|| async { "ok" }),
+            )
+            .route("/api/blobs/abc/10", axum::routing::get(|| async { "ok" }))
+            .route("/api/ws", axum::routing::get(|| async { "ok" }))
+            .route("/api/graphs/default", axum::routing::put(|| async { "ok" }))
+            .route("/api/builds", axum::routing::get(|| async { "ok" }))
+            .route("/api/sandboxes", axum::routing::get(|| async { "ok" }))
+            .route("/mcp", axum::routing::post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                auth_middleware,
+            ));
+
+        let send = |method: &str, uri: &str, token: &str| {
+            let app = app.clone();
+            let method = method.to_string();
+            let uri = uri.to_string();
+            let token = token.to_string();
+            async move {
+                let req = axum::http::Request::builder()
+                    .method(method.as_str())
+                    .uri(&uri)
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                app.oneshot(req).await.unwrap().status()
+            }
+        };
+
+        assert_eq!(
+            send("GET", "/api/warm-images", "wr-secret").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send("POST", "/api/cas/urls", "wr-secret").await,
+            StatusCode::OK
+        );
+
+        for (method, uri) in [
+            ("POST", "/api/warm-leases"),
+            ("PUT", "/api/cas/blobs/abc/10"),
+            ("PUT", "/api/graphs/default"),
+            ("GET", "/api/builds"),
+            ("GET", "/api/sandboxes"),
+            ("POST", "/mcp"),
+        ] {
+            assert_eq!(
+                send(method, uri, "wr-secret").await,
+                StatusCode::FORBIDDEN,
+                "warm-reader must be forbidden on {method} {uri}"
+            );
+        }
+
+        assert_eq!(
+            send("GET", "/api/warm-images", "unscoped-bad-token").await,
+            StatusCode::UNAUTHORIZED,
+            "unscoped warm-reader entry must be rejected fail-closed"
+        );
+        assert_eq!(
+            send("GET", "/api/warm-images", "bad-empty-tenant-token").await,
+            StatusCode::UNAUTHORIZED,
+            "empty tenant warm-reader entry must be rejected fail-closed"
+        );
+        assert_eq!(
+            send("GET", "/api/warm-images", "bad-chars-token").await,
+            StatusCode::UNAUTHORIZED,
+            "invalid tenant warm-reader entry must be rejected fail-closed"
+        );
+        assert_eq!(
+            send("GET", "/api/warm-images", "gh-a:wr-secret").await,
+            StatusCode::UNAUTHORIZED,
+            "literal tenant:token in static_tokens must be stripped even with tenancy off"
+        );
+        assert_eq!(
+            send("POST", "/api/warm-leases", "gh-a:wp-secret").await,
+            StatusCode::UNAUTHORIZED,
+            "literal tenant:token for warm-producer in static_tokens must be stripped with tenancy off"
+        );
+        assert_eq!(
+            send("POST", "/api/warm-leases", "unscoped-producer").await,
+            StatusCode::UNAUTHORIZED,
+            "unscoped warm-producer entry must be rejected fail-closed"
+        );
+
+        let producer_principal = state.authorize("wp-secret").await.unwrap();
+        assert_eq!(producer_principal.role, Role::Client);
+        assert!(!producer_principal.readonly);
+        assert_eq!(
+            producer_principal.membership,
+            Membership::Of(vec![Tenant::parse("gh-a").unwrap()])
+        );
+        assert!(
+            !producer_principal.membership.sees_platform(),
+            "warm-producer must never gain platform/shared reach when tenancy groups are off"
+        );
+        assert_eq!(
+            send("POST", "/api/warm-leases", "wp-secret").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send("POST", "/api/cas/urls", "wp-secret").await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send("PUT", "/api/cas/blobs/abc/10", "wp-secret").await,
+            StatusCode::OK
+        );
+        for (method, uri) in [
+            ("POST", "/mcp"),
+            ("PUT", "/api/graphs/default"),
+            ("GET", "/api/blobs/abc/10"),
+            ("GET", "/api/builds"),
+            ("GET", "/api/ws"),
+            ("GET", "/api/sandboxes"),
+            ("GET", "/api/warm-images"),
+            ("PUT", "/api/cas/blobs/a/b/c"),
+        ] {
+            assert_eq!(
+                send(method, uri, "wp-secret").await,
+                StatusCode::FORBIDDEN,
+                "warm-producer must be forbidden on {method} {uri}"
+            );
+        }
+        assert_eq!(
+            send("POST", "/api/warm-leases", "wp-unknown").await,
+            StatusCode::FORBIDDEN,
+            "warm-producer for tenant absent from github_oidc config must fail closed"
+        );
+
+        let bearer = "Bearer wr-secret";
+        let prod_bearer = "Bearer wp-secret";
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
+                Some(bearer),
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/google.bytestream.ByteStream/Read",
+                Some(bearer),
+            )
+            .await,
+            None
+        );
+        let denied = Some("7".to_string());
+        for path in [
+            "/google.bytestream.ByteStream/Write",
+            "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+            "/build.bazel.remote.execution.v2.Execution/Execute",
+            "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream",
+        ] {
+            assert_eq!(
+                grpc_status_of(state.clone(), path, Some(bearer)).await,
+                denied,
+                "warm-reader must be denied gRPC {path}"
+            );
+        }
+
+        for path in [
+            "/google.bytestream.ByteStream/Write",
+            "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
+            "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult",
+            "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream",
+        ] {
+            assert_eq!(
+                grpc_status_of(state.clone(), path, Some(prod_bearer)).await,
+                None,
+                "warm-producer must be allowed gRPC {path}"
+            );
+        }
+        for path in [
+            "/build.bazel.remote.execution.v2.Execution/Execute",
+            "/build.bazel.remote.execution.v2.Execution/WaitExecution",
+            "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+            "/build.bazel.remote.asset.v1.Fetch/FetchDirectory",
+            "/ferris.rbe.worker.WorkerService/Work",
+        ] {
+            assert_eq!(
+                grpc_status_of(state.clone(), path, Some(prod_bearer)).await,
+                denied,
+                "warm-producer must be denied gRPC {path} when allow_execute=false and allow_remote_downloader=false"
+            );
+        }
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/google.bytestream.ByteStream/Write",
+                Some("Bearer wp-unknown"),
+            )
+            .await,
+            denied,
+            "warm-producer for unconfigured tenant must be denied on gRPC"
+        );
+
+        write_config(false, true, true, true);
+        state.reload_github_config_now();
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/build.bazel.remote.execution.v2.Execution/Execute",
+                Some(prod_bearer),
+            )
+            .await,
+            None,
+            "warm-producer with allow_execute=true may call Execute"
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+                Some(prod_bearer),
+            )
+            .await,
+            None,
+            "warm-producer with allow_remote_downloader=true may call FetchBlob"
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/build.bazel.remote.asset.v1.Fetch/FetchDirectory",
+                Some(prod_bearer),
+            )
+            .await,
+            denied,
+            "FetchDirectory must remain denied for warm-producer"
+        );
+
+        write_config(false, false, false, false);
+        state.reload_github_config_now();
+        assert_eq!(
+            send("GET", "/api/warm-images", "wr-secret").await,
+            StatusCode::FORBIDDEN,
+            "allow_warm_runners=false must reject warm-reader on HTTP"
+        );
+        assert_eq!(
+            send("POST", "/api/warm-leases", "wp-secret").await,
+            StatusCode::FORBIDDEN,
+            "allow_warm_runners=false must reject warm-producer on HTTP"
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/google.bytestream.ByteStream/Read",
+                Some(bearer),
+            )
+            .await,
+            denied,
+            "allow_warm_runners=false must reject warm-reader on gRPC"
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/google.bytestream.ByteStream/Write",
+                Some(prod_bearer),
+            )
+            .await,
+            denied,
+            "allow_warm_runners=false must reject warm-producer on gRPC"
+        );
+
+        write_config(true, true, true, true);
+        state.reload_github_config_now();
+        assert!(!state.is_warm_runners_allowed(&Tenant::parse("gh-a").unwrap()));
+        assert_eq!(
+            send("GET", "/api/warm-images", "wr-secret").await,
+            StatusCode::FORBIDDEN,
+            "kill switch must immediately reject warm-reader on HTTP"
+        );
+        assert_eq!(
+            grpc_status_of(
+                state.clone(),
+                "/google.bytestream.ByteStream/Read",
+                Some(bearer),
+            )
+            .await,
+            denied,
+            "kill switch must immediately reject warm-reader on gRPC"
+        );
+        assert_eq!(
+            send("POST", "/api/warm-leases", "wp-secret").await,
+            StatusCode::FORBIDDEN,
+            "kill switch must immediately reject warm-producer on HTTP"
+        );
+        assert_eq!(
+            grpc_status_of(
+                state,
+                "/google.bytestream.ByteStream/Write",
+                Some(prod_bearer),
+            )
+            .await,
+            denied,
+            "kill switch must immediately reject warm-producer on gRPC"
         );
     }
 }

@@ -1459,6 +1459,13 @@ impl BesStorage {
         self.metrics.as_deref().filter(|_| leads)
     }
 
+    /// Record one Build Event Service gRPC request handled for `tenant`.
+    pub(crate) fn record_tenant_bes_request(&self, tenant: &Tenant) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_tenant_request(tenant, "bes");
+        }
+    }
+
     /// Starts the housekeeping task: every `ABANDONED_CHECK_INTERVAL` it
     /// closes the builds whose stream ended without a finish, every
     /// `MAINTENANCE_INTERVAL` it evicts finished and idle invocations from

@@ -16,10 +16,19 @@ pub const ENV_ALLOWED_HOSTS: &str = "FERRIS_PROXY_ALLOWED_HOSTS";
 pub const ENV_PRIVATE_HOSTS: &str = "FERRIS_PROXY_PRIVATE_HOSTS";
 pub const ENV_MAX_BLOB_SIZE_MB: &str = "FERRIS_PROXY_MAX_BLOB_SIZE_MB";
 
+/// Environment variables read by [`ProxyConfig::public_from_env`].
+pub const ENV_PUBLIC_ENABLED: &str = "FERRIS_PUBLIC_PROXY_ENABLED";
+pub const ENV_PUBLIC_DIR: &str = "FERRIS_PUBLIC_PROXY_DIR";
+pub const ENV_PUBLIC_MAX_SIZE_GB: &str = "FERRIS_PUBLIC_PROXY_MAX_SIZE_GB";
+pub const ENV_PUBLIC_ALLOWED_HOSTS: &str = "FERRIS_PUBLIC_PROXY_ALLOWED_HOSTS";
+pub const ENV_PUBLIC_MAX_BLOB_SIZE_MB: &str = "FERRIS_PUBLIC_PROXY_MAX_BLOB_SIZE_MB";
+
 const DEFAULT_MAX_SIZE_GB: u64 = 50;
+const DEFAULT_PUBLIC_MAX_SIZE_GB: u64 = 3;
 const DEFAULT_MUTABLE_TTL_SECS: u64 = 300;
 const DEFAULT_UPSTREAM_TIMEOUT_SECS: u64 = 600;
 const DEFAULT_MAX_BLOB_SIZE_MB: u64 = 8 * 1024;
+const DEFAULT_PUBLIC_MAX_BLOB_SIZE_MB: u64 = 512;
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
 
@@ -44,6 +53,18 @@ pub struct ProxyConfig {
     pub private_hosts: Vec<String>,
     /// Blobs larger than this are streamed through but never cached.
     pub max_blob_size_bytes: u64,
+    /// When `true`, an empty `allowed_hosts` list denies every host instead of
+    /// permitting all public hosts.
+    pub deny_when_allowlist_empty: bool,
+    /// When `true`, `allowed_hosts` entries match exact hostnames only
+    /// (`host == allowed`) instead of permitting subdomains (`*.{allowed}`).
+    pub exact_host_match: bool,
+    /// When `true`, only `https://` requests and redirect targets are allowed.
+    pub require_https: bool,
+    /// When `true`, update the shared `/proxy/` disk gauges on warm-up and
+    /// writes. Disabled on isolated public downloader caches so they never
+    /// overwrite the shared proxy's gauges.
+    pub publish_proxy_metrics: bool,
 }
 
 impl ProxyConfig {
@@ -81,6 +102,54 @@ impl ProxyConfig {
             allowed_hosts,
             private_hosts,
             max_blob_size_bytes: parsed_or(ENV_MAX_BLOB_SIZE_MB, DEFAULT_MAX_BLOB_SIZE_MB) * MIB,
+            deny_when_allowlist_empty: false,
+            exact_host_match: false,
+            require_https: false,
+            publish_proxy_metrics: true,
+        }
+    }
+
+    /// Load fail-closed configuration for public GitHub OIDC remote downloader
+    /// traffic.
+    ///
+    /// Unlike [`Self::from_env`], this never reads `FERRIS_PROXY_PRIVATE_HOSTS`
+    /// (`private_hosts` is always empty), denies every host when
+    /// `FERRIS_PUBLIC_PROXY_ALLOWED_HOSTS` is unset or empty, matches exact
+    /// hostnames only, and requires `https://` on initial URLs and redirects.
+    pub fn public_from_env() -> Self {
+        let enabled = rbe_core::env::var(ENV_PUBLIC_ENABLED)
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let dir = rbe_core::env::var(ENV_PUBLIC_DIR)
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/var/cache/ferris-public-proxy"));
+        let allowed_hosts = rbe_core::env::var(ENV_PUBLIC_ALLOWED_HOSTS)
+            .map(|v| parse_host_list(&v))
+            .unwrap_or_default();
+
+        Self {
+            enabled,
+            dir,
+            max_size_bytes: parsed_or(ENV_PUBLIC_MAX_SIZE_GB, DEFAULT_PUBLIC_MAX_SIZE_GB) * GIB,
+            mutable_ttl: Duration::from_secs(parsed_or(
+                ENV_MUTABLE_TTL_SECS,
+                DEFAULT_MUTABLE_TTL_SECS,
+            )),
+            upstream_timeout: Duration::from_secs(parsed_or(
+                ENV_UPSTREAM_TIMEOUT_SECS,
+                DEFAULT_UPSTREAM_TIMEOUT_SECS,
+            )),
+            allowed_hosts,
+            private_hosts: Vec::new(),
+            max_blob_size_bytes: parsed_or(
+                ENV_PUBLIC_MAX_BLOB_SIZE_MB,
+                DEFAULT_PUBLIC_MAX_BLOB_SIZE_MB,
+            ) * MIB,
+            deny_when_allowlist_empty: true,
+            exact_host_match: true,
+            require_https: true,
+            publish_proxy_metrics: false,
         }
     }
 
@@ -109,11 +178,15 @@ impl ProxyConfig {
             return false;
         }
         if self.allowed_hosts.is_empty() {
-            return true;
+            return !self.deny_when_allowlist_empty;
         }
-        self.allowed_hosts
-            .iter()
-            .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
+        if self.exact_host_match {
+            self.allowed_hosts.contains(&host)
+        } else {
+            self.allowed_hosts
+                .iter()
+                .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
+        }
     }
 }
 
@@ -128,6 +201,10 @@ impl Default for ProxyConfig {
             allowed_hosts: Vec::new(),
             private_hosts: Vec::new(),
             max_blob_size_bytes: DEFAULT_MAX_BLOB_SIZE_MB * MIB,
+            deny_when_allowlist_empty: false,
+            exact_host_match: false,
+            require_https: false,
+            publish_proxy_metrics: true,
         }
     }
 }
@@ -280,6 +357,37 @@ mod tests {
     fn host_matching_ignores_case_and_trailing_dot() {
         let cfg = config_with_hosts(&["github.com"]);
         assert!(cfg.is_host_allowed("GitHub.com."));
+    }
+
+    #[test]
+    fn public_fail_closed_and_exact_host_match_deny_empty_and_subdomains() {
+        let empty = ProxyConfig {
+            allowed_hosts: Vec::new(),
+            deny_when_allowlist_empty: true,
+            exact_host_match: true,
+            require_https: true,
+            ..Default::default()
+        };
+        assert!(!empty.is_host_allowed("github.com"));
+        assert!(!empty.is_host_allowed("repo1.maven.org"));
+
+        let exact = ProxyConfig {
+            allowed_hosts: vec!["github.com".into(), "repo1.maven.org".into()],
+            deny_when_allowlist_empty: true,
+            exact_host_match: true,
+            require_https: true,
+            ..Default::default()
+        };
+        assert!(exact.is_host_allowed("github.com"));
+        assert!(exact.is_host_allowed("GitHub.com."));
+        assert!(exact.is_host_allowed("repo1.maven.org"));
+        assert!(
+            !exact.is_host_allowed("evil.github.com"),
+            "exact host match must refuse unlisted subdomains"
+        );
+        assert!(!exact.is_host_allowed("objects.github.com"));
+        assert!(!exact.is_host_allowed("169.254.169.254"));
+        assert!(!exact.is_host_allowed("localhost"));
     }
 
     #[test]

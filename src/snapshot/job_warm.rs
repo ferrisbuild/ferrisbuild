@@ -88,7 +88,6 @@ impl Settings {
         let path = |name: &str, default: &str| {
             PathBuf::from(rbe_core::env::var(name).unwrap_or_else(|_| default.to_string()))
         };
-        let text = |name: &str| rbe_core::env::var(name).unwrap_or_default();
         let lookup = rbe_core::env::non_empty;
         let central = path("FERRIS_CENTRAL_DIR", "/var/lib/ferris-central");
         let nbd_socket = nbd::socket_path(&central);
@@ -108,7 +107,16 @@ impl Settings {
                 .and_then(|size| volume::parse_size(&size).ok())
                 .unwrap_or(DEFAULT_MIN_FREE),
             api: rbe_core::env::non_empty("FERRIS_API_URL"),
-            token: text("FERRIS_CI_TOKEN"),
+            token: lookup("FERRIS_CI_TOKEN")
+                .or_else(|| {
+                    lookup("FERRIS_CI_TOKEN_FILE").and_then(|path| {
+                        std::fs::read_to_string(path)
+                            .ok()
+                            .map(|content| content.trim().to_string())
+                            .filter(|t| !t.is_empty())
+                    })
+                })
+                .unwrap_or_default(),
             job: renamed(lookup, "JOB_NAME", "CI_JOB_NAME"),
             repo: renamed(lookup, "REPO_URL", "CI_PROJECT_URL"),
             bazelrc: lookup("FERRIS_JOB_BAZELRC").map(PathBuf::from),
@@ -223,6 +231,35 @@ pub fn run(job_type: &str, force_lazy: bool) -> Result<()> {
     run_with_settings(&settings, job_type)
 }
 
+/// Runs a single restore on behalf of `ferris-runner warm-helper`, pinning the
+/// repository URL and bearer token supplied by the sidecar rather than reading
+/// untrusted job inputs or process environment tokens.
+pub fn run_for_helper(
+    job_type: &str,
+    repo: &str,
+    token: &str,
+    force_lazy: bool,
+) -> Result<crate::warm_helper::WarmOutcome> {
+    let mut settings = Settings::from_env();
+    settings.job = job_type.to_string();
+    settings.repo = repo.to_string();
+    settings.token = token.to_string();
+    settings.lazy_blocks |= force_lazy;
+    match run_with_settings(&settings, job_type) {
+        Ok(()) => {
+            let workspace_file = settings.scratch.join("workspace");
+            let workspace = std::fs::read_to_string(&workspace_file)
+                .map(|raw| raw.trim().to_string())
+                .unwrap_or_default();
+            Ok(crate::warm_helper::WarmOutcome::Restored { workspace })
+        }
+        Err(e) if e.downcast_ref::<NoImage>().is_some() => {
+            Ok(crate::warm_helper::WarmOutcome::Cold(e.to_string()))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 fn run_with_settings(settings: &Settings, job_type: &str) -> Result<()> {
     let started = Instant::now();
     let outcome = warm(settings, job_type);
@@ -297,7 +334,9 @@ fn record_generation_metadata(
     image: &str,
 ) -> Result<()> {
     let declared = if resume { image } else { "" };
-    std::fs::write(scratch.join("generation"), format!("{declared}\n"))?;
+    let generation_file = scratch.join("generation");
+    std::fs::write(&generation_file, format!("{declared}\n"))?;
+    let _ = std::fs::set_permissions(&generation_file, std::fs::Permissions::from_mode(0o644));
     if let Some(bazelrc) = bazelrc {
         if let Err(error) = crate::prepare::append_warm_image(bazelrc, declared) {
             eprintln!("ferris: could not record warm-image metadata: {error:#}");
@@ -427,8 +466,14 @@ fn central_generation(settings: &Settings, job_type: &str) -> Result<Generation>
                         Some(&nbd_client),
                     )?;
                     let base = newest_image(&settings.central, &profile, &file)?;
-                    let metadata =
-                        rt.block_on(image::pull_named(&image_name, &file, api, base.as_deref()))?;
+                    let token = (!settings.token.is_empty()).then_some(settings.token.as_str());
+                    let metadata = rt.block_on(image::pull_named(
+                        &image_name,
+                        &file,
+                        api,
+                        base.as_deref(),
+                        token,
+                    ))?;
                     let partial = meta_file.with_extension("partial");
                     std::fs::write(&partial, serde_json::to_vec(&metadata)?)?;
                     Ok(std::fs::rename(&partial, &meta_file)?)
@@ -460,10 +505,28 @@ fn central_generation(settings: &Settings, job_type: &str) -> Result<Generation>
             bail!("{image_name} was warmed for another cache directory");
         }
         let output_user_root = PathBuf::from(field("output_user_root")?);
-        std::fs::write(
-            settings.scratch.join("workspace"),
-            format!("{}\n", field("workspace")?),
-        )?;
+        let workspace_value = field("workspace")?;
+        let repo_root_value = metadata.get("repo_root").cloned();
+        let cache_str = settings.cache.display().to_string();
+        rbe_core::warm_protocol::validate_repo_root(
+            &workspace_value,
+            repo_root_value.as_deref(),
+            &cache_str,
+        )
+        .map_err(|err| {
+            anyhow::anyhow!("image {image_name} has invalid workspace/repo_root: {err}")
+        })?;
+        let workspace_file = settings.scratch.join("workspace");
+        std::fs::write(&workspace_file, format!("{workspace_value}\n"))?;
+        let _ = std::fs::set_permissions(&workspace_file, std::fs::Permissions::from_mode(0o644));
+        let repo_root_file = settings.scratch.join("repo_root");
+        if let Some(repo_root) = repo_root_value {
+            std::fs::write(&repo_root_file, format!("{repo_root}\n"))?;
+            let _ =
+                std::fs::set_permissions(&repo_root_file, std::fs::Permissions::from_mode(0o644));
+        } else {
+            let _ = std::fs::remove_file(&repo_root_file);
+        }
         if resume {
             let in_image = output_user_root
                 .strip_prefix(&settings.cache)

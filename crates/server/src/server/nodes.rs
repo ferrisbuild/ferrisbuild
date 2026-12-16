@@ -37,7 +37,7 @@ use tracing::{error, info, warn};
 
 use super::autoscale::{AutoscaleConfig, Fleet, KubeFleet};
 use super::aws::Aws;
-use super::snapshot::{SnapshotConfig, JOB_POD_SELECTOR};
+use super::snapshot::{SnapshotConfig, JOB_OSS_POD_SELECTOR, JOB_POD_SELECTOR};
 use rbe_core::role::Role;
 use rbe_kube::Kube;
 use rbe_metrics::Metrics;
@@ -104,6 +104,41 @@ impl NodegroupConfig {
             workers_per_node,
             namespace: jobs.namespace.clone(),
             pod_selector: JOB_POD_SELECTOR.to_string(),
+        }))
+    }
+
+    /// The isolated OSS producer jobs' node group: `None` unless both
+    /// `jobs.oss` and `FERRIS_SNAPSHOT_OSS_NODEGROUP` are configured.
+    pub fn for_oss_jobs(jobs: &SnapshotConfig) -> anyhow::Result<Option<Self>> {
+        Self::for_oss_jobs_from(jobs, rbe_core::env::non_empty)
+    }
+
+    fn for_oss_jobs_from(
+        jobs: &SnapshotConfig,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(oss) = jobs.oss.as_ref() else {
+            return Ok(None);
+        };
+        let Some(nodegroup) = var("FERRIS_SNAPSHOT_OSS_NODEGROUP") else {
+            return Ok(None);
+        };
+        let cluster = var("FERRIS_AUTOSCALE_EKS_CLUSTER").ok_or_else(|| {
+            anyhow::anyhow!("FERRIS_SNAPSHOT_OSS_NODEGROUP needs FERRIS_AUTOSCALE_EKS_CLUSTER")
+        })?;
+        let workers_per_node = match var("FERRIS_SNAPSHOT_OSS_JOBS_PER_NODE") {
+            Some(value) => value.parse::<usize>()?.max(1),
+            None => 1,
+        };
+        Ok(Some(Self {
+            cluster,
+            nodegroup,
+            workers_per_node,
+            namespace: oss
+                .namespace
+                .clone()
+                .unwrap_or_else(|| jobs.namespace.clone()),
+            pod_selector: JOB_OSS_POD_SELECTOR.to_string(),
         }))
     }
 
@@ -501,6 +536,21 @@ pub(crate) fn spawn_for_jobs(jobs: &SnapshotConfig, role: Role, metrics: Arc<Met
             tokio::spawn(run(config, pool, role, metrics));
         }
         Err(e) => error!("producer node autoscaler disabled: {e:#}"),
+    }
+}
+
+/// Starts the isolated OSS producer jobs' node autoscaler when enabled.
+pub(crate) fn spawn_for_oss_jobs(jobs: &SnapshotConfig, role: Role, metrics: Arc<Metrics>) {
+    let config = match NodegroupConfig::for_oss_jobs(jobs) {
+        Ok(Some(config)) => config,
+        Ok(None) => return,
+        Err(e) => return error!("oss producer node autoscaler disabled: {e:#}"),
+    };
+    match KubeNodePool::new(config.clone(), None) {
+        Ok(pool) => {
+            tokio::spawn(run(config, pool, role, metrics));
+        }
+        Err(e) => error!("oss producer node autoscaler disabled: {e:#}"),
     }
 }
 
@@ -1124,5 +1174,47 @@ mod tests {
             *pool.calls.lock().unwrap(),
             ["cordon b true", "cordon b false"]
         );
+    }
+
+    #[test]
+    fn oss_snapshot_nodegroup_targets_oss_namespace_and_selector() {
+        let mut jobs = SnapshotConfig {
+            namespace: "gitlab".to_string(),
+            template: std::path::PathBuf::new(),
+            max_jobs: 4,
+            branch: "main".to_string(),
+            interval: Duration::from_secs(60),
+            origins: vec![],
+            cache_dir: "/cache".to_string(),
+            min_builds: 0,
+            min_age: Duration::ZERO,
+            oss: None,
+        };
+        let env = |key: &str| match key {
+            "FERRIS_SNAPSHOT_OSS_NODEGROUP" => Some("oss-warm-snapshot-arm64-g2-1f".to_string()),
+            "FERRIS_AUTOSCALE_EKS_CLUSTER" => Some("cluster-test".to_string()),
+            _ => None,
+        };
+        assert!(NodegroupConfig::for_oss_jobs_from(&jobs, env)
+            .unwrap()
+            .is_none());
+
+        jobs.oss = Some(crate::server::snapshot::OssSnapshotConfig {
+            template: std::path::PathBuf::new(),
+            namespace: Some("ferris-oss-warm".to_string()),
+            max_jobs: 2,
+            branch: "main".to_string(),
+            cache_dir: "/home/runner/_work".to_string(),
+            min_builds: 2,
+            min_age: Duration::from_secs(1800),
+        });
+        let cfg = NodegroupConfig::for_oss_jobs_from(&jobs, env)
+            .unwrap()
+            .expect("OSS snapshot nodegroup config");
+        assert_eq!(cfg.cluster, "cluster-test");
+        assert_eq!(cfg.nodegroup, "oss-warm-snapshot-arm64-g2-1f");
+        assert_eq!(cfg.namespace, "ferris-oss-warm");
+        assert_eq!(cfg.pod_selector, JOB_OSS_POD_SELECTOR);
+        assert_eq!(cfg.workers_per_node, 1);
     }
 }

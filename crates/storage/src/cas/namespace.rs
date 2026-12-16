@@ -93,6 +93,20 @@ impl PublicCasConfig {
             metrics: None,
         }
     }
+
+    /// Object-store-only tenant namespaces under `remote` with zero local disk
+    /// usage.
+    pub fn s3_only(remote: Arc<ObjectStoreBackend>) -> Self {
+        Self {
+            disk_dir: None,
+            disk_max_bytes_per_tenant: 0,
+            remote: Some(remote),
+            byte_limits: TenantCasLimits::default(),
+            dynamic_limit: None,
+            refresh_after: None,
+            metrics: None,
+        }
+    }
 }
 
 /// Tracks committed and in-flight bytes for [`QuotaCasBackend`].
@@ -147,7 +161,7 @@ pub struct QuotaCasBackend {
     static_limit: Option<u64>,
     dynamic_limit: Option<DynamicCasLimitFn>,
     authoritative_inner_size: bool,
-    accounting: Mutex<QuotaAccounting>,
+    accounting: Arc<Mutex<QuotaAccounting>>,
 }
 
 impl QuotaCasBackend {
@@ -159,16 +173,34 @@ impl QuotaCasBackend {
         authoritative_inner_size: bool,
     ) -> Self {
         let initial_bytes = inner.size_bytes();
+        Self::with_accounting(
+            tenant,
+            inner,
+            static_limit,
+            dynamic_limit,
+            authoritative_inner_size,
+            Arc::new(Mutex::new(QuotaAccounting {
+                tracked_bytes: initial_bytes,
+                in_flight_bytes: 0,
+            })),
+        )
+    }
+
+    fn with_accounting(
+        tenant: Tenant,
+        inner: SharedCasBackend,
+        static_limit: Option<u64>,
+        dynamic_limit: Option<DynamicCasLimitFn>,
+        authoritative_inner_size: bool,
+        accounting: Arc<Mutex<QuotaAccounting>>,
+    ) -> Self {
         Self {
             tenant,
             inner,
             static_limit,
             dynamic_limit,
             authoritative_inner_size,
-            accounting: Mutex::new(QuotaAccounting {
-                tracked_bytes: initial_bytes,
-                in_flight_bytes: 0,
-            }),
+            accounting,
         }
     }
 
@@ -323,6 +355,8 @@ pub struct CasStore {
     shared: SharedCasBackend,
     public: Option<PublicCasConfig>,
     tenants: RwLock<HashMap<Tenant, SharedCasBackend>>,
+    tenant_blob_stores: RwLock<HashMap<Tenant, (Arc<ObjectStoreBackend>, SharedCasBackend)>>,
+    tenant_accounting: RwLock<HashMap<Tenant, Arc<Mutex<QuotaAccounting>>>>,
 }
 
 impl CasStore {
@@ -332,6 +366,8 @@ impl CasStore {
             shared,
             public: None,
             tenants: RwLock::new(HashMap::new()),
+            tenant_blob_stores: RwLock::new(HashMap::new()),
+            tenant_accounting: RwLock::new(HashMap::new()),
         }
     }
 
@@ -342,7 +378,64 @@ impl CasStore {
             shared,
             public: Some(public),
             tenants: RwLock::new(HashMap::new()),
+            tenant_blob_stores: RwLock::new(HashMap::new()),
+            tenant_accounting: RwLock::new(HashMap::new()),
         }
+    }
+
+    async fn accounting_for(
+        &self,
+        tenant: &Tenant,
+        initial_bytes: u64,
+    ) -> Arc<Mutex<QuotaAccounting>> {
+        if let Some(existing) = self.tenant_accounting.read().await.get(tenant) {
+            return existing.clone();
+        }
+        let mut map = self.tenant_accounting.write().await;
+        map.entry(tenant.clone())
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(QuotaAccounting {
+                    tracked_bytes: initial_bytes,
+                    in_flight_bytes: 0,
+                }))
+            })
+            .clone()
+    }
+
+    /// Returns the isolated public S3 blob store and its quota-enforcing
+    /// writer for a non-shared `tenant`, or `None` when `tenant` is shared or
+    /// no public S3 object store is configured. Never falls back to the shared
+    /// CAS. Shares quota accounting with [`Self::for_tenant`].
+    pub async fn public_blob_store_for_tenant(
+        &self,
+        tenant: &Tenant,
+    ) -> Option<(Arc<ObjectStoreBackend>, SharedCasBackend)> {
+        if tenant.is_shared() {
+            return None;
+        }
+        let public = self.public.as_ref()?;
+        let parent = public.remote.as_ref()?;
+        if let Some(existing) = self.tenant_blob_stores.read().await.get(tenant) {
+            return Some(existing.clone());
+        }
+        let accounting = self.accounting_for(tenant, 0).await;
+        let mut stores = self.tenant_blob_stores.write().await;
+        if let Some(existing) = stores.get(tenant) {
+            return Some(existing.clone());
+        }
+        let remote = Arc::new(parent.child(tenant.as_str()));
+        let static_limit = public.byte_limits.limit_bytes(tenant);
+        let writer: SharedCasBackend = Arc::new(QuotaCasBackend::with_accounting(
+            tenant.clone(),
+            remote.clone(),
+            static_limit,
+            public.dynamic_limit.clone(),
+            false,
+            accounting,
+        ));
+        let entry = (remote, writer);
+        stores.insert(tenant.clone(), entry.clone());
+        Some(entry)
     }
 
     /// The default shared CAS backend.
@@ -367,7 +460,7 @@ impl CasStore {
         if let Some(existing) = tenants.get(tenant) {
             return Ok(existing.clone());
         }
-        let backend = Self::open_tenant_backend(public, tenant).await?;
+        let backend = self.open_tenant_backend(public, tenant).await?;
         tenants.insert(tenant.clone(), backend.clone());
         Ok(backend)
     }
@@ -381,6 +474,7 @@ impl CasStore {
     }
 
     async fn open_tenant_backend(
+        &self,
         public: &PublicCasConfig,
         tenant: &Tenant,
     ) -> CasResult<SharedCasBackend> {
@@ -424,12 +518,14 @@ impl CasStore {
         };
 
         let static_limit = public.byte_limits.limit_bytes(tenant);
-        Ok(Arc::new(QuotaCasBackend::new(
+        let accounting = self.accounting_for(tenant, inner.size_bytes()).await;
+        Ok(Arc::new(QuotaCasBackend::with_accounting(
             tenant.clone(),
             inner,
             static_limit,
             public.dynamic_limit.clone(),
             authoritative_inner_size,
+            accounting,
         )))
     }
 }
@@ -680,5 +776,106 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[tokio::test]
+    async fn public_blob_store_isolates_tenants_enforces_quota_and_never_touches_shared() {
+        let dir = TempDir::new().unwrap();
+        let shared_object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let public_object_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        let shared_disk = Arc::new(
+            DiskBackend::with_max_size_bytes(dir.path().join("shared-cas"), 1024 * 1024)
+                .await
+                .unwrap(),
+        );
+        let shared_remote = Arc::new(ObjectStoreBackend::new(shared_object_store.clone(), "prod"));
+        let shared_tiered: SharedCasBackend =
+            Arc::new(TieredBackend::new(shared_disk, shared_remote));
+
+        let public_remote = Arc::new(ObjectStoreBackend::new(public_object_store.clone(), "pub"));
+        let (byte_limits, invalid) = TenantCasLimits::parse("gh-a=16");
+        assert!(invalid.is_empty());
+        let mut public_config = PublicCasConfig::s3_only(public_remote);
+        public_config.byte_limits = byte_limits;
+
+        let store = CasStore::new(shared_tiered, public_config);
+        assert!(store
+            .public_blob_store_for_tenant(&Tenant::shared())
+            .await
+            .is_none());
+
+        let tenant_a = Tenant::parse("gh-a").unwrap();
+        let tenant_b = Tenant::parse("gh-b").unwrap();
+        let (remote_a, writer_a) = store
+            .public_blob_store_for_tenant(&tenant_a)
+            .await
+            .expect("tenant A must get a public blob store");
+        let (remote_b, _writer_b) = store
+            .public_blob_store_for_tenant(&tenant_b)
+            .await
+            .expect("tenant B must get a public blob store");
+
+        let small = Bytes::from_static(b"chunk-a-01");
+        let small_digest = DigestInfo::from_bytes(&small);
+        writer_a.write(&small_digest, small).await.unwrap();
+
+        assert!(remote_a.contains(&small_digest).await.unwrap());
+        assert!(!remote_b.contains(&small_digest).await.unwrap());
+
+        let shared_keys: Vec<_> = shared_object_store.list(None).try_collect().await.unwrap();
+        assert!(
+            shared_keys.is_empty(),
+            "shared S3 bucket must stay completely untouched"
+        );
+        let public_keys: Vec<String> = public_object_store
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|meta| meta.location.to_string())
+            .collect();
+        assert_eq!(public_keys.len(), 1);
+        assert!(
+            public_keys[0].starts_with("pub/gh-a/cas/"),
+            "unexpected public S3 key: {}",
+            public_keys[0]
+        );
+
+        let over_quota = Bytes::from_static(b"chunk-a-over-limit");
+        let over_digest = DigestInfo::from_bytes(&over_quota);
+        let err = writer_a.write(&over_digest, over_quota).await.unwrap_err();
+        assert!(matches!(
+            err,
+            CasError::QuotaExceeded {
+                limit_bytes: 16,
+                ..
+            }
+        ));
+
+        let cas_a = store.for_tenant(&tenant_a).await.unwrap();
+        let grpc_over = Bytes::from_static(b"7777777");
+        let grpc_over_digest = DigestInfo::from_bytes(&grpc_over);
+        let err = cas_a.write(&grpc_over_digest, grpc_over).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CasError::QuotaExceeded {
+                    limit_bytes: 16,
+                    ..
+                }
+            ),
+            "for_tenant must share quota accounting with public_blob_store_for_tenant"
+        );
+
+        cas_a.delete(&small_digest).await.unwrap();
+
+        let after_gc = Bytes::from_static(b"chunk-a-after-gc");
+        let after_gc_digest = DigestInfo::from_bytes(&after_gc);
+        writer_a
+            .write(&after_gc_digest, after_gc)
+            .await
+            .expect("delete via for_tenant must reclaim quota for public_blob_store_for_tenant");
     }
 }

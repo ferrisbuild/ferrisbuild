@@ -957,6 +957,13 @@ impl Producer {
         Ok(answer.profile.map(|profile| (profile, answer.image)))
     }
 
+    fn repo_root<'a>(&self, profile: &'a WarmProfile) -> Result<&'a str> {
+        let cache = self.settings.cache.display().to_string();
+        profile
+            .effective_repo_root(&cache)
+            .map_err(|err| anyhow::anyhow!("invalid repo_root for {}: {err}", profile.id))
+    }
+
     fn round(&mut self) -> Result<()> {
         let Some(profile) = self.lease().context("could not lease a profile")? else {
             log(format!("no profile leased to {}", self.settings.pod));
@@ -973,13 +980,14 @@ impl Producer {
             self.state.profile = Some(profile.id.clone());
             self.state.save(&self.settings.dir)?;
         }
-        let workspace = Path::new(&profile.workspace);
-        let head = workspace
+        let repo_root = self.repo_root(&profile)?.to_string();
+        let repo_dir = Path::new(&repo_root);
+        let head = repo_dir
             .join(".git")
             .is_dir()
             .then(|| {
                 run(
-                    git(&["-C", &profile.workspace, "ls-remote", "origin", "HEAD"]),
+                    git(&["-C", &repo_root, "ls-remote", "origin", "HEAD"]),
                     "git ls-remote",
                 )
                 .ok()
@@ -1007,20 +1015,22 @@ impl Producer {
     /// sees such a change (the local modules reached through
     /// `local_path_override`) when a command stats every file again.
     fn checkout(&self, profile: &WarmProfile) -> Result<bool> {
+        let repo_root = self.repo_root(profile)?;
+        let repo_dir = Path::new(repo_root);
         let workspace = Path::new(&profile.workspace);
-        let before = workspace
+        let before = repo_dir
             .join(".git")
             .is_dir()
             .then(|| {
                 run(
-                    git(&["-C", &profile.workspace, "rev-parse", "HEAD"]),
+                    git(&["-C", repo_root, "rev-parse", "HEAD"]),
                     "git rev-parse",
                 )
                 .ok()
             })
             .flatten();
-        if !workspace.join(".git").is_dir() {
-            let parent = workspace.parent().context("the workspace has no parent")?;
+        if !repo_dir.join(".git").is_dir() {
+            let parent = repo_dir.parent().context("the repo root has no parent")?;
             std::fs::create_dir_all(parent)?;
             std::os::unix::fs::chown(parent, Some(job_user().uid), Some(job_user().gid))?;
             run(
@@ -1029,45 +1039,24 @@ impl Producer {
                     "-q",
                     CLONE_DEPTH,
                     &clone_url(&profile.repo_url),
-                    &profile.workspace,
+                    repo_root,
                 ]),
                 "git clone",
             )?;
         }
         run(
-            git(&[
-                "-C",
-                &profile.workspace,
-                "fetch",
-                "-q",
-                CLONE_DEPTH,
-                "origin",
-            ]),
+            git(&["-C", repo_root, "fetch", "-q", CLONE_DEPTH, "origin"]),
             "git fetch",
         )?;
         run(
-            git(&[
-                "-C",
-                &profile.workspace,
-                "reset",
-                "-q",
-                "--hard",
-                "origin/HEAD",
-            ]),
+            git(&["-C", repo_root, "reset", "-q", "--hard", "origin/HEAD"]),
             "git reset",
         )?;
         let Some(before) = before else {
             return Ok(false);
         };
         let changed = run(
-            git(&[
-                "-C",
-                &profile.workspace,
-                "diff",
-                "--name-only",
-                &before,
-                "HEAD",
-            ]),
+            git(&["-C", repo_root, "diff", "--name-only", &before, "HEAD"]),
             "git diff",
         )?;
         let ignore = std::fs::read_to_string(workspace.join(".bazelignore")).unwrap_or_default();
@@ -1215,8 +1204,9 @@ impl Producer {
         let generation = unix_now();
         let started = Instant::now();
         let (output_base, root) = output_dirs(profile)?;
+        let repo_root = self.repo_root(profile)?;
         let head = run(
-            git(&["-C", &profile.workspace, "rev-parse", "HEAD"]),
+            git(&["-C", repo_root, "rev-parse", "HEAD"]),
             "git rev-parse",
         )?;
         std::thread::sleep(self.settings.idle_gc);
@@ -1296,6 +1286,9 @@ impl Producer {
                 download_outputs(profile).to_string(),
             ),
         ]);
+        if let Some(repo_root) = &profile.repo_root {
+            metadata.insert("repo_root".to_string(), repo_root.clone());
+        }
         if let Some(previous) = previous {
             metadata.insert("previous".to_string(), previous);
         }
@@ -1360,6 +1353,7 @@ impl Producer {
             log(format!("no profile leased to {}", self.settings.pod));
             return Ok(());
         };
+        self.repo_root(&profile)?;
         self.state.profile = Some(profile.id.clone());
         let head = remote_head(&profile)?;
         let latest = base_image_name(served.as_ref(), &profile.id);
@@ -1372,6 +1366,16 @@ impl Producer {
             {
                 log(format!(
                     "{latest} holds the outputs of another download mode, warming {} cold",
+                    profile.id
+                ));
+                None
+            }
+            Ok(metadata)
+                if metadata.get("repo_root").map(String::as_str)
+                    != profile.repo_root.as_deref() =>
+            {
+                log(format!(
+                    "{latest} holds another repo root layout, warming {} cold",
                     profile.id
                 ));
                 None
@@ -1403,7 +1407,7 @@ impl Producer {
             let api = self.settings.api.clone();
             match self
                 .runtime()?
-                .block_on(image::pull_named(&latest, &pulled, &api, None))
+                .block_on(image::pull_named(&latest, &pulled, &api, None, None))
             {
                 Ok(_) => match image::clone_image(&pulled, &file) {
                     Ok(true) => push_base = Some(pulled.clone()),
@@ -1492,8 +1496,9 @@ impl Producer {
         let generation = unix_now();
         let started = Instant::now();
         let (output_base, _) = output_dirs(profile)?;
+        let repo_root = self.repo_root(profile)?;
         let head = run(
-            git(&["-C", &profile.workspace, "rev-parse", "HEAD"]),
+            git(&["-C", repo_root, "rev-parse", "HEAD"]),
             "git rev-parse",
         )?;
         std::thread::sleep(self.settings.idle_gc);
@@ -1944,5 +1949,90 @@ local_path_override(
         assert!(resolve_chunk_bytes(Some(3 << 20), None).is_err());
         assert!(resolve_chunk_bytes(None, Some("not-a-number".into())).is_err());
         assert!(resolve_chunk_bytes(Some(256 << 20), None).is_err());
+    }
+
+    #[test]
+    fn producer_repo_root_validates_untrusted_paths_and_records_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings {
+            dir: dir.path().to_path_buf(),
+            scratch: dir.path().join("scratch"),
+            cache: PathBuf::from("/home/runner/_work/app"),
+            metrics: dir.path().join("metrics"),
+            interval: Duration::from_secs(60),
+            idle_gc: Duration::from_secs(0),
+            pool_size: 1 << 30,
+            api: "https://app.ferris.build".to_string(),
+            token: String::new(),
+            origins: vec![],
+            bes_backend: None,
+            want: None,
+            credential_helper: None,
+            replay_env: vec![],
+            chunk_bytes: 1 << 20,
+            pod: "p-0".to_string(),
+            ordinal: "0".to_string(),
+        };
+        let producer = Producer {
+            settings,
+            state: State::default(),
+            gauges: Gauges {
+                file: dir.path().join("g.prom"),
+                values: BTreeMap::new(),
+            },
+            runtime: None,
+            warm_secs: 0.0,
+        };
+
+        let mut profile = WarmProfile {
+            id: "abc".to_string(),
+            workspace: "/home/runner/_work/app/app/e2e/web".to_string(),
+            repo_root: Some("/home/runner/_work/app/app".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            producer.repo_root(&profile).unwrap(),
+            "/home/runner/_work/app/app"
+        );
+        let meta = producer.image_metadata(
+            &profile,
+            42,
+            "deadbeef",
+            Path::new("/home/runner/_work/app/.cache/bazel"),
+            "/home/runner/_work/app/.cache/bazel/ob".to_string(),
+            None,
+        );
+        assert_eq!(
+            meta.get("workspace").map(String::as_str),
+            Some("/home/runner/_work/app/app/e2e/web")
+        );
+        assert_eq!(
+            meta.get("repo_root").map(String::as_str),
+            Some("/home/runner/_work/app/app")
+        );
+
+        profile.repo_root = Some("/home/runner/_work/app/../etc".to_string());
+        assert!(producer.repo_root(&profile).is_err());
+
+        profile.repo_root = Some("/etc".to_string());
+        assert!(producer.repo_root(&profile).is_err());
+
+        profile.repo_root = Some("/home/runner/_work/app/other".to_string());
+        assert!(producer.repo_root(&profile).is_err());
+
+        profile.repo_root = None;
+        assert_eq!(
+            producer.repo_root(&profile).unwrap(),
+            "/home/runner/_work/app/app/e2e/web"
+        );
+        let root_meta = producer.image_metadata(
+            &profile,
+            42,
+            "deadbeef",
+            Path::new("/home/runner/_work/app/.cache/bazel"),
+            "/home/runner/_work/app/.cache/bazel/ob".to_string(),
+            None,
+        );
+        assert!(!root_meta.contains_key("repo_root"));
     }
 }

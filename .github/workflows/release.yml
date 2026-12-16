@@ -29,9 +29,54 @@ jobs:
       - name: Test amd64 worker with bubblewrap
         run: bazel test --config=linux-amd64 --test_env=RBE_PRIVILEGED_TESTS=1 //crates/worker:worker_test
 
+      - name: Build linux/amd64 CLI archive
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bazel build --config=linux-amd64 -c opt //:ferris-cli
+          bin=$(bazel info --config=linux-amd64 -c opt bazel-bin)
+          mkdir -p dist/stage-amd64
+          cp "$bin/ferris-cli" dist/stage-amd64/
+          tar -C dist/stage-amd64 -czf "dist/ferrisrbe-$version-linux-amd64.tar.gz" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux-amd64
+          path: dist/ferrisrbe-*-linux-amd64.tar.gz
+
+  build-darwin-cli:
+    name: Build darwin/arm64 CLI archive
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bazel
+        uses: bazelbuild/setup-bazelisk@v3
+
+      - name: Mount Bazel cache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/bazel
+          key: ${{ runner.os }}-arm64-bazel-${{ hashFiles('MODULE.bazel.lock', 'ui/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-arm64-bazel-
+
+      - name: Build darwin/arm64 CLI archive
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          bazel build -c opt //:ferris-cli
+          bin=$(bazel info -c opt bazel-bin)
+          mkdir -p dist/stage-darwin-arm64
+          cp "$bin/ferris-cli" dist/stage-darwin-arm64/
+          COPYFILE_DISABLE=1 tar -C dist/stage-darwin-arm64 -czf "dist/ferrisrbe-$version-darwin-arm64.tar.gz" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-darwin-arm64
+          path: dist/ferrisrbe-*-darwin-arm64.tar.gz
+
   release:
     name: Images and release archives
-    needs: verify-amd64
+    needs: [verify-amd64, build-darwin-cli]
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
@@ -68,6 +113,12 @@ jobs:
             bazel run --config=linux-arm64 "//oci:${image}.image.push" -- "${tags[@]}"
           done
 
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: dist
+
       - name: Release archives
         run: |
           version="${GITHUB_REF_NAME#v}"
@@ -93,4 +144,4 @@ jobs:
             docker pull ghcr.io/ferrisbuild/ferris-server:${{ github.ref_name }}
             docker pull ghcr.io/ferrisbuild/ferris-worker:${{ github.ref_name }}
             ```
-            The container images are multi-platform (`linux/amd64` and `linux/arm64`). The release archive `ferrisrbe-*-linux-arm64.tar.gz` is `linux/arm64` and holds `ferris-server`, `ferris-worker`, `ferris-cli`, `ferris-runner` and the `criu` they were tested with; CRIU is GPL-2.0 and its source is `criu-source-*.tar.gz`.
+            The container images are multi-platform (`linux/amd64` and `linux/arm64`). The `ferrisrbe-*-linux-arm64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli`, `ferris-runner` and the `criu` they were tested with (CRIU is GPL-2.0 and its source is `criu-source-*.tar.gz`). The `ferrisrbe-*-linux-amd64.tar.gz` and `ferrisrbe-*-darwin-arm64.tar.gz` archives hold `ferris-cli`.

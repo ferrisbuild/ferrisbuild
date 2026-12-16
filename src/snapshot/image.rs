@@ -1183,14 +1183,19 @@ pub(super) fn clone_image(base: &Path, target: &Path) -> Result<bool> {
 #[cfg(target_os = "linux")]
 /// Pulls image `name` into `target`, reading its chunks from S3 through the
 /// HTTP API at `api_url` or from the earlier image `base`, and returns its
-/// metadata.
+/// metadata. When `token` is provided, it overrides any environment token
+/// without exporting secrets into process environment variables.
 pub(super) async fn pull_named(
     name: &str,
     target: &Path,
     api_url: &str,
     base: Option<&Path>,
+    token: Option<&str>,
 ) -> Result<BTreeMap<String, String>> {
-    let mut remote = Remote::connect().await?;
+    let mut remote = match token {
+        Some(token) => Remote::connect_with_token(Some(token.to_string())).await?,
+        None => Remote::connect().await?,
+    };
     remote.api_url = Some(api_url.trim_end_matches('/').to_string());
     Ok(pull(&remote, name, target, DEFAULT_PULL_JOBS, base, None)
         .await?

@@ -46,6 +46,10 @@ pub enum ProxyError {
         actual: String,
     },
 
+    /// The tenant's CAS byte quota was exceeded while storing the fetched blob.
+    #[error("Tenant storage quota exceeded: {0}")]
+    QuotaExceeded(String),
+
     /// The on-disk cache could not be read or written.
     #[error("Cache storage error: {0}")]
     Storage(String),
@@ -67,6 +71,7 @@ impl ProxyError {
             ProxyError::BadRequest(_) => 400,
             ProxyError::HostNotAllowed(_) => 403,
             ProxyError::BlobTooLarge { .. } => 413,
+            ProxyError::QuotaExceeded(_) => 429,
             ProxyError::UpstreamStatus { status, .. } if (400..500).contains(status) => *status,
             ProxyError::UpstreamStatus { .. } => 502,
             ProxyError::Upstream { .. } | ProxyError::ChecksumMismatch { .. } => 502,
@@ -85,6 +90,7 @@ impl ProxyError {
             ProxyError::UpstreamTimeout(_) => "upstream_timeout",
             ProxyError::BlobTooLarge { .. } => "too_large",
             ProxyError::ChecksumMismatch { .. } => "checksum_mismatch",
+            ProxyError::QuotaExceeded(_) => "quota_exceeded",
             ProxyError::Storage(_) | ProxyError::Io(_) => "storage_error",
         }
     }

@@ -33,6 +33,10 @@ pub use rbe_core::warm_protocol::{WarmProfile, Warmed};
 /// The build metadata key that names the CI job of an invocation.
 pub const JOB_NAME_KEY: &str = "JOB_NAME";
 
+/// The build metadata key that names the git repository root when Bazel runs
+/// in a sub-workspace directory.
+pub const REPO_ROOT_KEY: &str = "REPO_ROOT";
+
 /// The build metadata key a producer sets to the profile it replays.
 pub const PRODUCER_KEY: &str = "FERRIS_PROFILE";
 
@@ -410,11 +414,20 @@ fn profile_of(job: &JobBuilds, sample: &Sample) -> WarmProfile {
         .collect();
     args.push("--".to_string());
     args.extend(sample.build.pattern.iter().cloned());
+    let workspace = sample.build.workspace.clone();
+    let workspace_trimmed = workspace.trim_end_matches('/');
+    let repo_root = sample
+        .build
+        .metadata
+        .get(REPO_ROOT_KEY)
+        .map(|root| root.trim_end_matches('/').to_string())
+        .filter(|root| !root.is_empty() && root != workspace_trimmed);
     WarmProfile {
         id: hex::encode(&hasher.finalize()[..8]),
         tenant: job.tenant.clone(),
         repo_url: job.repo_url.clone(),
-        workspace: sample.build.workspace.clone(),
+        workspace,
+        repo_root,
         bazel,
         startup_options,
         command: sample.build.command.clone(),
@@ -1355,5 +1368,39 @@ pub(crate) mod tests {
         assert!(shapes_analysis("--nolegacy_external_runfiles"));
         assert!(!shapes_analysis("--show_timestamps"));
         assert!(!shapes_analysis("--remote_download_outputs=minimal"));
+    }
+
+    #[test]
+    fn repo_root_metadata_is_recorded_for_sub_workspaces_and_omitted_for_root() {
+        let mut sub = sample("test", LINT, &[], &["//..."]);
+        sub.build.workspace = "/cache/app/e2e/web".to_string();
+        sub.build
+            .metadata
+            .insert(REPO_ROOT_KEY.to_string(), "/cache/app/".to_string());
+        let sub_profiles = classify(24, vec![job("warm-web", 3, vec![sub])]);
+        assert_eq!(
+            sub_profiles.profiles[0].repo_root.as_deref(),
+            Some("/cache/app")
+        );
+
+        let mut root = sample("test", LINT, &[], &["//..."]);
+        root.build.workspace = "/cache/app".to_string();
+        root.build
+            .metadata
+            .insert(REPO_ROOT_KEY.to_string(), "/cache/app/".to_string());
+        let root_profiles = classify(24, vec![job("warm-root", 3, vec![root])]);
+        assert_eq!(root_profiles.profiles[0].repo_root, None);
+
+        let mut forged = sample("test", LINT, &[], &["//..."]);
+        forged.build.workspace = "/cache/app/e2e/web".to_string();
+        forged
+            .build
+            .metadata
+            .insert(REPO_ROOT_KEY.to_string(), "/etc".to_string());
+        let forged_profiles = classify(24, vec![job("warm-evil", 3, vec![forged])]);
+        assert_eq!(
+            forged_profiles.profiles[0].repo_root.as_deref(),
+            Some("/etc")
+        );
     }
 }

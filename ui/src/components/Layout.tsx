@@ -55,7 +55,7 @@ const NAV = [
   { to: "/tests", label: "Tests", icon: FlaskConicalIcon, public: true },
   { to: "/workers", label: "Workers", icon: ServerIcon, public: false },
   { to: "/externals", label: "Externals", icon: GlobeIcon, public: false },
-  { to: "/graph", label: "Graph", icon: NetworkIcon, public: false },
+  { to: "/graph", label: "Graph", icon: NetworkIcon, public: true },
 ];
 
 function pageTitle(pathname: string) {

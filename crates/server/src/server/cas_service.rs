@@ -193,6 +193,7 @@ impl ContentAddressableStorage for CasService {
         let start = Instant::now();
         let method = "FindMissingBlobs";
         let tenant = cas_request_tenant(&request, &request.get_ref().instance_name)?;
+        self.metrics.record_tenant_request(&tenant, "cas");
         let req = request.into_inner();
         let requested_count = req.blob_digests.len();
 
@@ -250,6 +251,7 @@ impl ContentAddressableStorage for CasService {
         let start = Instant::now();
         let method = "BatchUpdateBlobs";
         let tenant = cas_request_tenant(&request, &request.get_ref().instance_name)?;
+        self.metrics.record_tenant_request(&tenant, "cas");
         if self
             .tenant_disabled
             .as_ref()
@@ -269,7 +271,9 @@ impl ContentAddressableStorage for CasService {
         let mut ordered_digests = Vec::with_capacity(req.requests.len());
         let mut items: Vec<(DigestInfo, Bytes)> = Vec::with_capacity(req.requests.len());
         let mut refused: HashMap<String, String> = HashMap::new();
+        let mut wire_bytes: u64 = 0;
         for blob_req in req.requests {
+            wire_bytes = wire_bytes.saturating_add(blob_req.data.len() as u64);
             let digest = blob_req
                 .digest
                 .clone()
@@ -341,6 +345,8 @@ impl ContentAddressableStorage for CasService {
             };
 
         self.metrics
+            .record_tenant_cas_bytes(&tenant, "write", wire_bytes);
+        self.metrics
             .record_grpc_request("cas", method, start.elapsed(), "ok");
         self.update_cas_stats().await;
         Ok(Response::new(BatchUpdateBlobsResponse { responses }))
@@ -356,6 +362,7 @@ impl ContentAddressableStorage for CasService {
         let start = Instant::now();
         let method = "BatchReadBlobs";
         let tenant = cas_request_tenant(&request, &request.get_ref().instance_name)?;
+        self.metrics.record_tenant_request(&tenant, "cas");
         let backend = self
             .cas
             .for_tenant(&tenant)
@@ -464,6 +471,11 @@ impl ContentAddressableStorage for CasService {
             }
         };
 
+        let wire_bytes: u64 = responses
+            .iter()
+            .fold(0u64, |sum, r| sum.saturating_add(r.data.len() as u64));
+        self.metrics
+            .record_tenant_cas_bytes(&tenant, "read", wire_bytes);
         self.metrics
             .record_grpc_request("cas", method, start.elapsed(), "ok");
         Ok(Response::new(BatchReadBlobsResponse { responses }))
@@ -482,6 +494,7 @@ impl ContentAddressableStorage for CasService {
         let start = Instant::now();
         let method = "GetTree";
         let tenant = cas_request_tenant(&request, &request.get_ref().instance_name)?;
+        self.metrics.record_tenant_request(&tenant, "cas");
         let backend = self
             .cas
             .for_tenant(&tenant)

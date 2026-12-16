@@ -10,6 +10,8 @@ bes="${FERRIS_SETUP_BES-true}"
 remote_cache="${FERRIS_SETUP_REMOTE_CACHE-false}"
 remote_exec="${FERRIS_SETUP_REMOTE_EXEC-false}"
 write_summary="${FERRIS_SETUP_WRITE_SUMMARY-true}"
+remote_download_outputs="${FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS-minimal}"
+jobs="${FERRIS_SETUP_JOBS-64}"
 
 validate_bool() {
   local name="$1"
@@ -24,6 +26,19 @@ validate_bool "bes" "$bes"
 validate_bool "remote-cache" "$remote_cache"
 validate_bool "remote-execution" "$remote_exec"
 validate_bool "write-summary" "$write_summary"
+
+case "$remote_download_outputs" in
+  minimal | toplevel | all) ;;
+  *)
+    echo "::error::invalid value for remote-download-outputs: '${remote_download_outputs}' (expected 'minimal', 'toplevel', or 'all')"
+    exit 1
+    ;;
+esac
+
+if [[ -n "$jobs" && ! "$jobs" =~ ^[1-9][0-9]*$ ]]; then
+  echo "::error::invalid value for jobs: '${jobs}' (expected a positive integer or empty)"
+  exit 1
+fi
 
 if [[ "$remote_exec" == "true" && "$remote_cache" != "true" ]]; then
   echo "::error::remote-execution requires remote-cache to be enabled (set remote-cache: true)"
@@ -40,7 +55,10 @@ for value in \
   "${FERRIS_SETUP_BES_URL:-}" \
   "${FERRIS_SETUP_AUDIENCE:-}" \
   "${FERRIS_SETUP_CACHE_DURATION:-}" \
-  "${FERRIS_SETUP_BAZELRC:-}"; do
+  "${FERRIS_SETUP_BAZELRC:-}" \
+  "${FERRIS_SETUP_PR_HEAD_SHA:-}" \
+  "${remote_download_outputs}" \
+  "${jobs}"; do
   if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
     echo "::error::configuration input must not contain newlines"
     exit 1
@@ -105,6 +123,14 @@ else
     echo "::error::set inputs.version (release tag) or inputs.ferris-cli when ferris-cli is not pre-installed"
     exit 1
   fi
+  case "$(uname -s)" in
+    Linux) os="linux" ;;
+    Darwin) os="darwin" ;;
+    *)
+      echo "::error::unsupported operating system: $(uname -s)"
+      exit 1
+      ;;
+  esac
   case "$(uname -m)" in
     aarch64 | arm64) arch="arm64" ;;
     x86_64 | amd64) arch="amd64" ;;
@@ -114,7 +140,7 @@ else
       ;;
   esac
   ver="${FERRIS_SETUP_VERSION#v}"
-  archive="ferrisrbe-${ver}-linux-${arch}.tar.gz"
+  archive="ferrisrbe-${ver}-${os}-${arch}.tar.gz"
   base_url="${FERRIS_SETUP_RELEASE_BASE_URL:-https://github.com/${FERRIS_SETUP_RELEASE_REPO:-ferrisbuild/ferrisrbe}/releases/download/${FERRIS_SETUP_VERSION}}"
   dl_dir="${temp_root}/ferris-download"
   mkdir -p "$dl_dir"
@@ -152,12 +178,32 @@ printf '#!/usr/bin/env bash\nset -euo pipefail\nexec %q credential-helper "$@" -
   "$cli_path" "$audience" > "$helper_path"
 chmod 0755 "$helper_path"
 
+commit_sha="${GITHUB_SHA:-}"
+if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request" && -n "${FERRIS_SETUP_PR_HEAD_SHA:-}" ]]; then
+  commit_sha="${FERRIS_SETUP_PR_HEAD_SHA}"
+fi
+
 {
   printf 'common --credential_helper=%s=%s\n' "$grpc_host" "$helper_path"
   printf 'common --credential_helper_cache_duration=%s\n' "$cache_duration"
   if [[ "$remote_cache" == "true" ]]; then
     printf 'common --remote_cache=%s\n' "$grpc_endpoint"
     printf 'common --remote_instance_name=%s\n' "$FERRIS_SETUP_TENANT"
+    case "$remote_download_outputs" in
+      minimal)
+        printf 'common --remote_download_minimal\n'
+        ;;
+      toplevel)
+        printf 'common --remote_download_toplevel\n'
+        ;;
+      all)
+        printf 'common --remote_download_outputs=all\n'
+        ;;
+    esac
+    printf 'common --remote_cache_compression\n'
+    if [[ -n "$jobs" ]]; then
+      printf 'common --jobs=%s\n' "$jobs"
+    fi
   fi
   if [[ "$remote_exec" == "true" ]]; then
     printf 'common --remote_executor=%s\n' "$grpc_endpoint"
@@ -175,18 +221,29 @@ chmod 0755 "$helper_path"
     printf 'common --bes_backend=%s\n' "$grpc_endpoint"
     printf 'common --bes_instance_name=%s\n' "$FERRIS_SETUP_TENANT"
     printf 'common --bes_results_url=%s/builds/\n' "$bes_base"
+    printf 'common --bes_upload_mode=nowait_for_upload_complete\n'
     printf 'common --build_metadata=REPO_URL=%s\n' "$repo_url"
+    repo_root="${GITHUB_WORKSPACE:-}"
+    repo_root="${repo_root//$'\r'/}"
+    repo_root="${repo_root//$'\n'/}"
+    repo_root="${repo_root%/}"
+    if [[ -n "$repo_root" ]]; then
+      printf 'common --build_metadata=REPO_ROOT=%s\n' "$repo_root"
+    fi
     if [[ -n "$branch_name" ]]; then
       printf 'common --build_metadata=BRANCH_NAME=%s\n' "$branch_name"
     fi
-    if [[ -n "${GITHUB_SHA:-}" ]]; then
-      printf 'common --build_metadata=COMMIT_SHA=%s\n' "$GITHUB_SHA"
+    if [[ -n "$commit_sha" ]]; then
+      printf 'common --build_metadata=COMMIT_SHA=%s\n' "$commit_sha"
     fi
     if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
       printf 'common --build_metadata=GITHUB_RUN_ID=%s\n' "$GITHUB_RUN_ID"
     fi
-    if [[ -n "${GITHUB_JOB:-}" ]]; then
-      printf 'common --build_metadata=JOB_NAME=%s\n' "$GITHUB_JOB"
+    job_name="${FERRIS_SETUP_JOB_NAME:-${JOB_NAME:-${GITHUB_JOB:-}}}"
+    job_name="${job_name//$'\r'/}"
+    job_name="${job_name//$'\n'/}"
+    if [[ -n "$job_name" ]]; then
+      printf 'common --build_metadata=JOB_NAME=%s\n' "$job_name"
     fi
     if [[ -n "$pr_number" ]]; then
       printf 'common --build_metadata=PR_NUMBER=%s\n' "$pr_number"
@@ -198,12 +255,12 @@ builds_url=""
 if [[ "$bes" == "true" ]]; then
   bes_base="${bes_url%/}"
   builds_url="${bes_base}/builds?tenant=${FERRIS_SETUP_TENANT}"
-  if [[ -n "${GITHUB_SHA:-}" ]]; then
-    builds_url="${builds_url}&commit=${GITHUB_SHA}"
+  if [[ -n "$commit_sha" ]]; then
+    builds_url="${builds_url}&commit=${commit_sha}"
   fi
   if [[ "$write_summary" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     printf '### FerrisRBE builds\n\n- [View builds for `%s` on `%s`](%s)\n' \
-      "$FERRIS_SETUP_TENANT" "${GITHUB_SHA:-HEAD}" "$builds_url" >> "$GITHUB_STEP_SUMMARY"
+      "$FERRIS_SETUP_TENANT" "${commit_sha:-HEAD}" "$builds_url" >> "$GITHUB_STEP_SUMMARY"
   fi
 fi
 

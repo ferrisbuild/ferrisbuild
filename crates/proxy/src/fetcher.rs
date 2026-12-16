@@ -86,6 +86,7 @@ impl reqwest::dns::Resolve for PublicResolver {
 #[derive(Debug, Clone)]
 pub struct Fetcher {
     client: reqwest::Client,
+    require_https: bool,
 }
 
 impl Fetcher {
@@ -101,7 +102,10 @@ impl Fetcher {
             .build()
             .map_err(|e| ProxyError::Storage(format!("building upstream client: {e}")))?;
 
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            require_https: config.require_https,
+        })
     }
 
     /// Fetch `url` with `headers`, returning the body as a stream.
@@ -109,6 +113,15 @@ impl Fetcher {
     /// Any non-success status is an [`ProxyError::UpstreamStatus`]; nothing
     /// but a 2xx response is ever handed to the caller.
     pub async fn get(&self, url: &str, headers: &HeaderMap) -> ProxyResult<UpstreamResponse> {
+        if self.require_https {
+            let parsed = reqwest::Url::parse(url)
+                .map_err(|_| ProxyError::BadRequest(format!("invalid upstream URL: {url}")))?;
+            if parsed.scheme() != "https" {
+                return Err(ProxyError::BadRequest(format!(
+                    "upstream URL must use https: {url}"
+                )));
+            }
+        }
         let response = self
             .client
             .get(url)
@@ -152,6 +165,10 @@ fn redirect_policy(config: ProxyConfig) -> redirect::Policy {
     redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= MAX_REDIRECTS {
             return attempt.error("too many redirects");
+        }
+        if config.require_https && attempt.url().scheme() != "https" {
+            let scheme = attempt.url().scheme().to_string();
+            return attempt.error(format!("redirect to non-https scheme: {scheme}"));
         }
         let host = attempt.url().host_str().map(str::to_owned);
         match host {
@@ -425,5 +442,77 @@ mod tests {
     fn client_builds_with_the_configured_policy() {
         let config = ProxyConfig::default();
         assert!(Fetcher::new(&config).is_ok());
+    }
+
+    #[tokio::test]
+    async fn require_https_refuses_plain_http_urls() {
+        let config = ProxyConfig {
+            allowed_hosts: vec!["github.com".into()],
+            deny_when_allowlist_empty: true,
+            exact_host_match: true,
+            require_https: true,
+            ..ProxyConfig::default()
+        };
+        let fetcher = Fetcher::new(&config).unwrap();
+        let err = fetcher
+            .get(
+                "http://github.com/org/repo/archive.tar.gz",
+                &HeaderMap::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProxyError::BadRequest(_)));
+    }
+
+    #[tokio::test]
+    async fn redirect_to_disallowed_or_private_host_is_refused() {
+        use axum::{response::Redirect, routing::get, Router};
+
+        let app = Router::new()
+            .route(
+                "/to-imds",
+                get(|| async { Redirect::temporary("http://169.254.169.254/latest/meta-data") }),
+            )
+            .route(
+                "/to-subdomain",
+                get(|| async { Redirect::temporary("https://evil.github.com/a.tar.gz") }),
+            )
+            .route(
+                "/to-http",
+                get(|| async { Redirect::temporary("http://github.com/a.tar.gz") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let config = ProxyConfig {
+            allowed_hosts: vec!["github.com".into()],
+            private_hosts: vec!["127.0.0.1".into()],
+            deny_when_allowlist_empty: true,
+            exact_host_match: true,
+            require_https: false,
+            ..ProxyConfig::default()
+        };
+        let fetcher = Fetcher::new(&config).unwrap();
+
+        for (path, expected_needle) in [
+            ("/to-imds", "redirect to disallowed host: 169.254.169.254"),
+            (
+                "/to-subdomain",
+                "redirect to disallowed host: evil.github.com",
+            ),
+        ] {
+            let err = fetcher
+                .get(&format!("http://{addr}{path}"), &HeaderMap::new())
+                .await
+                .unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains(expected_needle),
+                "{path} error {text:?} should mention {expected_needle:?}"
+            );
+        }
     }
 }

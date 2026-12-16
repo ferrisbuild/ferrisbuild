@@ -84,9 +84,36 @@ pub enum IssuerKind {
     /// (`FERRIS_OIDC_ISSUER` / Keycloak).
     #[default]
     Primary,
-    /// A GitHub Actions OIDC token: gRPC-only (refused on HTTP with `403`)
-    /// and restricted to an explicit REAPI + BES allowlist.
-    GitHub,
+    /// A GitHub Actions OIDC token: restricted on gRPC to an explicit REAPI +
+    /// BES allowlist and refused on HTTP with `403`, except that tokens minted
+    /// directly on a `public_bes: true` repository's `default_branch`
+    /// (`default_branch: true`) may publish dependency graph snapshots via
+    /// `PUT /api/graphs/{workspace}`.
+    GitHub {
+        /// Whether the token was minted for a `push` or `workflow_dispatch`
+        /// event directly on the repository's configured `default_branch`
+        /// (`false` for `pull_request` events, even when `pr_role: "client"`,
+        /// and for `refs/tags/*` release pushes).
+        default_branch: bool,
+    },
+}
+
+impl IssuerKind {
+    /// Whether this credential came from GitHub Actions OIDC.
+    pub fn is_github(self) -> bool {
+        matches!(self, Self::GitHub { .. })
+    }
+
+    /// Whether this credential is a GitHub Actions OIDC token minted directly
+    /// on the repository's configured default branch.
+    pub fn is_github_default_branch(self) -> bool {
+        matches!(
+            self,
+            Self::GitHub {
+                default_branch: true
+            }
+        )
+    }
 }
 
 /// The credential behind a call: its [`Role`], the tenants it may act for,

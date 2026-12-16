@@ -237,6 +237,23 @@ impl PullThroughCache {
         expected: Option<&str>,
         headers: &HeaderMap,
     ) -> ProxyResult<Arc<BlobMeta>> {
+        self.resolve_with_hit(url, scope, expected, headers)
+            .await
+            .map(|(meta, _)| meta)
+    }
+
+    /// Like [`Self::resolve`], also returning whether the artifact was served
+    /// from cache/coalescing (`true`) or fetched from upstream (`false`).
+    ///
+    /// When `expected` is given, an upstream response whose SHA-256 does not
+    /// match is rejected before committing to the on-disk store.
+    pub async fn resolve_with_hit(
+        self: &Arc<Self>,
+        url: &str,
+        scope: Option<&str>,
+        expected: Option<&str>,
+        headers: &HeaderMap,
+    ) -> ProxyResult<(Arc<BlobMeta>, bool)> {
         let key = ProxyStore::scoped_key(url, scope);
         let class = if expected.is_some() {
             AssetClass::Immutable
@@ -250,7 +267,7 @@ impl PullThroughCache {
                     self.metrics.record_proxy_hit(class.as_str());
                     self.metrics.record_proxy_cache_hit_bytes(meta.size);
                     self.index.record_download(&key);
-                    return Ok(meta);
+                    return Ok((meta, true));
                 }
                 self.index.invalidate(&key).await;
                 None
@@ -261,7 +278,7 @@ impl PullThroughCache {
                     self.metrics.record_proxy_hit(class.as_str());
                     self.metrics.record_proxy_cache_hit_bytes(meta.size);
                     self.index.record_download(&key);
-                    return Ok(meta);
+                    return Ok((meta, true));
                 }
                 Some(meta)
             }
@@ -271,13 +288,19 @@ impl PullThroughCache {
         match self.flights.begin(&key) {
             Flight::Leader(guard) => {
                 self.metrics.record_proxy_miss(class.as_str());
-                let outcome = match self.fetch_to_disk(url, class, &key, None, headers).await {
-                    Err(e) => self.stale_if_origin_failed(&key, stale, e).await,
-                    outcome => outcome,
+                let (outcome, from_cache) = match self
+                    .fetch_to_disk(url, class, &key, None, headers, expected)
+                    .await
+                {
+                    Err(e) => match self.stale_if_origin_failed(&key, stale, e).await {
+                        Ok(meta) => (Ok(meta), true),
+                        Err(err) => (Err(err), false),
+                    },
+                    outcome => (outcome, false),
                 };
                 let meta = self.settle(guard, &key, outcome).await?;
                 self.index.record_download(&key);
-                Ok(meta)
+                Ok((meta, from_cache))
             }
             Flight::Follower(rx) => {
                 self.metrics.record_proxy_coalesced();
@@ -286,7 +309,7 @@ impl PullThroughCache {
                     .map_err(|failure| follower_error(url, failure))?;
                 self.metrics.record_proxy_cache_hit_bytes(meta.size);
                 self.index.record_download(&key);
-                Ok(meta)
+                Ok((meta, true))
             }
         }
     }
@@ -414,7 +437,7 @@ impl PullThroughCache {
         self.index.record_download(&key);
         tokio::spawn(async move {
             let outcome = this
-                .stream_body(&url, class, &key, response, Some(tx))
+                .stream_body(&url, class, &key, response, Some(tx), None)
                 .await;
             let _ = this.settle(guard, &key, outcome).await;
         });
@@ -461,17 +484,19 @@ impl PullThroughCache {
         key: &str,
         client: Option<mpsc::Sender<ProxyResult<Bytes>>>,
         headers: &HeaderMap,
+        expected_sha256: Option<&str>,
     ) -> ProxyResult<Arc<BlobMeta>> {
         let response = self.fetcher.get(url, headers).await?;
-        self.stream_body(url, class, key, response, client).await
+        self.stream_body(url, class, key, response, client, expected_sha256)
+            .await
     }
 
     /// Consume an upstream body, writing to disk and optionally to a client.
     ///
     /// The client is detached the first time a send fails (it hung up); the
     /// disk write always continues. A body larger than the cacheable limit,
-    /// or a transport error, aborts the write and is relayed to a still
-    /// attached client before being returned.
+    /// a checksum mismatch against `expected_sha256`, or a transport error
+    /// aborts before commit.
     async fn stream_body(
         self: &Arc<Self>,
         url: &str,
@@ -479,10 +504,21 @@ impl PullThroughCache {
         key: &str,
         response: crate::fetcher::UpstreamResponse,
         client: Option<mpsc::Sender<ProxyResult<Bytes>>>,
+        expected_sha256: Option<&str>,
     ) -> ProxyResult<Arc<BlobMeta>> {
         let content_type = response.content_type.clone();
         let etag = response.etag.clone();
         let finished = self.write_body(url, response, client).await?;
+        if let Some(expected) = expected_sha256 {
+            if !expected.eq_ignore_ascii_case(&finished.sha256_hex) {
+                let _ = std::fs::remove_file(finished.path());
+                return Err(ProxyError::ChecksumMismatch {
+                    url: url.to_string(),
+                    expected: expected.to_string(),
+                    actual: finished.sha256_hex,
+                });
+            }
+        }
         let meta = build_meta(
             url,
             class,
@@ -588,8 +624,10 @@ impl PullThroughCache {
     }
 
     async fn publish_disk_metrics(&self) {
-        self.metrics
-            .record_proxy_disk(self.index.disk_bytes(), self.index.entry_count().await);
+        if self.config.publish_proxy_metrics {
+            self.metrics
+                .record_proxy_disk(self.index.disk_bytes(), self.index.entry_count().await);
+        }
     }
 }
 
@@ -1213,5 +1251,58 @@ mod tests {
     async fn coalesced_followers_map_upstream_server_error_to_bad_gateway() {
         run_coalesced_get_failure(503, 502).await;
         run_coalesced_resolve_failure(503, 502).await;
+    }
+
+    #[tokio::test]
+    async fn resolve_with_hit_rejects_checksum_mismatch_without_committing() {
+        let (_d, cache) = cache_with_ttl(86_400).await;
+        let app = Router::new().route("/file.bin", get(|| async { "actual-content" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}/file.bin");
+        let wrong_sha = "0".repeat(64);
+
+        let err = cache
+            .resolve_with_hit(&url, None, Some(&wrong_sha), &HeaderMap::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProxyError::ChecksumMismatch { .. }));
+        assert!(matches!(
+            cache.index.get(&ProxyStore::cache_key(&url)).await,
+            Lookup::Miss
+        ));
+    }
+
+    #[tokio::test]
+    async fn resolve_with_hit_distinguishes_upstream_fetch_from_cache_hit() {
+        use sha2::{Digest as _, Sha256};
+
+        let (_d, cache) = cache_with_ttl(86_400).await;
+        let payload = b"maven-jar-bytes";
+        let expected_sha = hex::encode(Sha256::digest(payload));
+        let app = Router::new().route("/a.jar", get(move || async move { payload.as_slice() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://{addr}/a.jar");
+
+        let (meta1, from_cache1) = cache
+            .resolve_with_hit(&url, None, Some(&expected_sha), &HeaderMap::new())
+            .await
+            .unwrap();
+        assert!(!from_cache1);
+        assert_eq!(meta1.sha256_hex, expected_sha);
+
+        let (meta2, from_cache2) = cache
+            .resolve_with_hit(&url, None, Some(&expected_sha), &HeaderMap::new())
+            .await
+            .unwrap();
+        assert!(from_cache2);
+        assert_eq!(meta2.sha256_hex, expected_sha);
     }
 }

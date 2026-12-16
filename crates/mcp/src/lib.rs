@@ -576,8 +576,10 @@ impl BesMcp {
     )]
     async fn rbe_blob(
         &self,
+        McpCaller(caller): McpCaller,
         Parameters(BlobParams { hash, size }): Parameters<BlobParams>,
     ) -> Result<CallToolResult, McpError> {
+        require_platform(&caller)?;
         let Some(cas) = &self.cas else {
             return Err(McpError::internal_error("no CAS backend configured", None));
         };
@@ -2085,13 +2087,71 @@ rbe_proxy_requests_total{outcome=\"hit\"} 5
     async fn blob_tool_without_cas_is_an_internal_error() {
         let (_temp, mcp) = bes_mcp().await;
         let error = mcp
-            .rbe_blob(Parameters(BlobParams {
-                hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-                    .to_string(),
-                size: 0,
-            }))
+            .rbe_blob(
+                McpCaller(Membership::Unscoped),
+                Parameters(BlobParams {
+                    hash: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                        .to_string(),
+                    size: 0,
+                }),
+            )
             .await
             .unwrap_err();
         assert!(error.to_string().contains("CAS"));
+    }
+
+    #[tokio::test]
+    async fn blob_tool_rejects_tenant_scoped_callers() {
+        use rbe_storage::cas::CasBackend;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(rbe_bes::config::BesConfig {
+            data_dir: temp.path().join("bes"),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let cas = Arc::new(
+            rbe_storage::cas::backends::DiskBackend::new(temp.path().join("cas"))
+                .await
+                .unwrap(),
+        );
+        let payload = axum::body::Bytes::from_static(b"private-shared-cas-secret");
+        let digest = DigestInfo::from_bytes(&payload);
+        cas.write(&digest, payload).await.unwrap();
+
+        let mcp = BesMcp::new(storage, Some(cas), None, None, Arc::new(Metrics::new()));
+        let tenant = rbe_core::tenant::Tenant::parse("gh-a").unwrap();
+        let denied = mcp
+            .rbe_blob(
+                McpCaller(Membership::Of(vec![tenant])),
+                Parameters(BlobParams {
+                    hash: digest.hash_to_string(),
+                    size: digest.size,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            denied.to_string().contains("operators"),
+            "tenant-scoped caller must be denied rbe_blob: {denied}"
+        );
+
+        let allowed = mcp
+            .rbe_blob(
+                McpCaller(Membership::Operator),
+                Parameters(BlobParams {
+                    hash: digest.hash_to_string(),
+                    size: digest.size,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(allowed.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("private-shared-cas-secret"));
     }
 }

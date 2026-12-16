@@ -31,7 +31,7 @@ git_override(
         "//third_party/patches:rules_vite-0001-vite-build-in-a-dependency-module.patch",
         "//third_party/patches:rules_vite-0002-vitest-test-in-a-dependency-module.patch",
     ],
-    remote = "https://github.com/xangcastle/rules_vite.git",
+    remote = "https://github.com/itstar-tech/rules_vite.git",
 )
 
 single_version_override(

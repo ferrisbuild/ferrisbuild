@@ -636,7 +636,18 @@ impl GraphStore {
         .await
         .map_err(|e| GraphStoreError::Task(e.to_string()))??;
 
-        let summary = index.summary();
+        let mut summary = index.summary();
+        if let Some(warning) = summary.meta.warning.as_mut() {
+            if let std::borrow::Cow::Owned(redacted) = crate::redact::url_credentials(warning) {
+                *warning = redacted;
+            }
+        }
+        if let Some(modules_error) = summary.meta.modules_error.as_mut() {
+            if let std::borrow::Cow::Owned(redacted) = crate::redact::url_credentials(modules_error)
+            {
+                *modules_error = redacted;
+            }
+        }
         let memory_bytes = index.memory_bytes();
         let meta = GraphMeta {
             tenant: tenant.as_str().to_string(),

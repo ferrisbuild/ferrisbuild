@@ -40,6 +40,7 @@ import {
   resolveSelectedWorkspace,
   shortCommit,
 } from "@/api/graph";
+import { isAnonymousPublic } from "@/auth/oidc";
 import GraphBreadcrumb from "@/components/graph/GraphBreadcrumb";
 import GraphCanvas from "@/components/graph/GraphCanvas";
 import HotspotsView from "@/components/graph/HotspotsView";
@@ -759,6 +760,7 @@ export default function Graph() {
   );
 
   const refreshing = listLoading || statusLoading;
+  const readOnlyPublic = isAnonymousPublic();
 
   return (
     <div className="space-y-4">
@@ -787,10 +789,12 @@ export default function Graph() {
           />
           Reload
         </Button>
-        <PublishPopover
-          workspace={activeWorkspaceName}
-          tenant={activeTenant}
-        />
+        {!readOnlyPublic && (
+          <PublishPopover
+            workspace={activeWorkspaceName}
+            tenant={activeTenant}
+          />
+        )}
       </PageHeader>
 
       {listError ? (
@@ -825,12 +829,15 @@ export default function Graph() {
               icon={NetworkIcon}
               title="No dependency graphs published yet"
             >
-              Publish a compact snapshot from any Bazel checkout or CI pipeline
-              to explore targets, Bzlmod modules, and dependency hotspots.
+              {readOnlyPublic
+                ? "No public dependency graphs are available to inspect yet."
+                : "Publish a compact snapshot from any Bazel checkout or CI pipeline to explore targets, Bzlmod modules, and dependency hotspots."}
             </EmptyState>
-            <div className="mx-auto max-w-lg pb-6">
-              <CopyCommandBlock command={publishCommand()} />
-            </div>
+            {!readOnlyPublic && (
+              <div className="mx-auto max-w-lg pb-6">
+                <CopyCommandBlock command={publishCommand()} />
+              </div>
+            )}
           </CardContent>
         </Card>
       ) : (
@@ -1067,11 +1074,13 @@ export default function Graph() {
                     )}
                   </div>
                 </div>
-                <div className="max-w-lg">
-                  <CopyCommandBlock
-                    command={publishCommand(activeWorkspaceName, activeTenant)}
-                  />
-                </div>
+                {!readOnlyPublic && (
+                  <div className="max-w-lg">
+                    <CopyCommandBlock
+                      command={publishCommand(activeWorkspaceName, activeTenant)}
+                    />
+                  </div>
+                )}
               </CardContent>
             </Card>
           ) : activeStatus?.state === "empty" || !summary ? (
@@ -1081,14 +1090,17 @@ export default function Graph() {
                   icon={NetworkIcon}
                   title={`No snapshot found for "${activeWorkspaceName}"`}
                 >
-                  Publish this workspace from a Bazel checkout or pick another
-                  workspace from the selector above.
+                  {readOnlyPublic
+                    ? "Pick another workspace from the selector above."
+                    : "Publish this workspace from a Bazel checkout or pick another workspace from the selector above."}
                 </EmptyState>
-                <div className="mx-auto max-w-lg pb-6">
-                  <CopyCommandBlock
-                    command={publishCommand(activeWorkspaceName, activeTenant)}
-                  />
-                </div>
+                {!readOnlyPublic && (
+                  <div className="mx-auto max-w-lg pb-6">
+                    <CopyCommandBlock
+                      command={publishCommand(activeWorkspaceName, activeTenant)}
+                    />
+                  </div>
+                )}
               </CardContent>
             </Card>
           ) : (

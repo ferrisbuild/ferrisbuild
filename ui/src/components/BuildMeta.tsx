@@ -5,16 +5,33 @@ export function invocationTitle(build: BuildSummary) {
   return `${build.command}${pattern}`;
 }
 
+function isGitHubRepoUrl(url?: string): boolean {
+  if (!url) return false;
+  try {
+    return new URL(url).hostname.toLowerCase() === "github.com";
+  } catch {
+    return false;
+  }
+}
+
 export function mergeRequestUrl(meta: Record<string, string>) {
   if (meta.PR_URL) return meta.PR_URL;
-  if (meta.REPO_URL && meta.PR_NUMBER)
-    return `${meta.REPO_URL}/-/merge_requests/${meta.PR_NUMBER}`;
+  if (meta.REPO_URL && meta.PR_NUMBER) {
+    const base = meta.REPO_URL.replace(/\/+$/, "");
+    return isGitHubRepoUrl(base)
+      ? `${base}/pull/${meta.PR_NUMBER}`
+      : `${base}/-/merge_requests/${meta.PR_NUMBER}`;
+  }
   return undefined;
 }
 
 export function commitUrl(meta: Record<string, string>) {
-  if (meta.REPO_URL && meta.COMMIT_SHA)
-    return `${meta.REPO_URL}/-/commit/${meta.COMMIT_SHA}`;
+  if (meta.REPO_URL && meta.COMMIT_SHA) {
+    const base = meta.REPO_URL.replace(/\/+$/, "");
+    return isGitHubRepoUrl(base)
+      ? `${base}/commit/${meta.COMMIT_SHA}`
+      : `${base}/-/commit/${meta.COMMIT_SHA}`;
+  }
   return undefined;
 }
 
@@ -43,13 +60,15 @@ export function BuildOrigin({ build }: { build: BuildSummary }) {
   const meta = build.metadata ?? {};
   const user = meta.USER || meta.USER_LOGIN;
   const branch = meta.PR_SOURCE_BRANCH_NAME || meta.BRANCH_NAME;
+  const prPrefix = isGitHubRepoUrl(meta.REPO_URL) ? "#" : "!";
   if (!user && !meta.PR_NUMBER && !branch) return null;
   return (
     <span className="inline-flex flex-wrap items-center gap-x-2 text-sm text-foreground/80">
       {user && <span>{user}</span>}
       {meta.PR_NUMBER && (
         <ExternalLink href={mergeRequestUrl(meta)}>
-          !{meta.PR_NUMBER}
+          {prPrefix}
+          {meta.PR_NUMBER}
         </ExternalLink>
       )}
       {branch && (
@@ -117,6 +136,8 @@ export function BuildOriginCard({ build }: { build: BuildSummary }) {
     );
   }
   const branch = meta.PR_SOURCE_BRANCH_NAME || meta.BRANCH_NAME;
+  const github = isGitHubRepoUrl(meta.REPO_URL);
+  const prPrefix = github ? "#" : "!";
   return (
     <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
       {(meta.USER || meta.USER_LOGIN) && (
@@ -128,9 +149,10 @@ export function BuildOriginCard({ build }: { build: BuildSummary }) {
         </Field>
       )}
       {meta.PR_NUMBER && (
-        <Field label="Merge request">
+        <Field label={github ? "Pull request" : "Merge request"}>
           <ExternalLink href={mergeRequestUrl(meta)}>
-            !{meta.PR_NUMBER}
+            {prPrefix}
+            {meta.PR_NUMBER}
           </ExternalLink>
           {meta.PR_TARGET_BRANCH_NAME && (
             <span className="text-muted-foreground">
