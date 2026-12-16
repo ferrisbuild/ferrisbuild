@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A local FerrisRBE: the server on this machine and a Linux worker in podman.
-# Usage: bazel run --noenable_platform_specific_config @ferrisrbe//local:up   (Ctrl-C stops both; the flag keeps build:macos's Apple cc toolchain, which drops ring's C objects, off a Mac server)
+# A local FerrisBuild: the server on this machine and a Linux worker in podman.
+# Usage: bazel run --noenable_platform_specific_config @ferrisbuild//local:up   (Ctrl-C stops both; the flag keeps build:macos's Apple cc toolchain, which drops ring's C objects, off a Mac server)
 set -euo pipefail
 
 server_bin="$(realpath "$1")"
@@ -8,12 +8,12 @@ worker_bin="$(realpath "$2")"
 # Without a bwrap (conformance/ci.sh passes none) the actions run unsandboxed.
 bwrap_bin="${3:+$(realpath "$3")}"
 
-state="${FERRIS_LOCAL_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisrbe-local}"
+state="${FERRIS_LOCAL_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisbuild-local}"
 grpc_port="${FERRIS_LOCAL_GRPC_PORT:-9094}"
 http_port="${FERRIS_LOCAL_HTTP_PORT:-8088}"
 slots="${FERRIS_LOCAL_SLOTS:-16}"
-container="ferrisrbe-local-worker"
-volume="ferrisrbe-local-workspace"
+container="ferrisbuild-local-worker"
+volume="ferrisbuild-local-workspace"
 
 # A podman machine VM reaches the host by name; native podman shares the host network instead.
 if [[ "$(podman info --format '{{.Host.ServiceIsRemote}}')" == true ]]; then

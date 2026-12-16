@@ -1,4 +1,4 @@
-//! Credentials a gRPC client presents to a FerrisRBE server.
+//! Credentials a gRPC client presents to a FerrisBuild server.
 //!
 //! [`BearerAuth`] attaches `authorization: Bearer <token>` to every request of
 //! the client it intercepts; without a token it passes requests through

@@ -220,9 +220,9 @@ pub(crate) fn api_url(
         }
     };
     let url = url.trim_end_matches('/').to_string();
-    let parsed = reqwest::Url::parse(&url).context("invalid FerrisRBE API URL")?;
+    let parsed = reqwest::Url::parse(&url).context("invalid FerrisBuild API URL")?;
     if !matches!(parsed.scheme(), "http" | "https") {
-        bail!("FerrisRBE API URL must use http or https")
+        bail!("FerrisBuild API URL must use http or https")
     }
     Ok(url)
 }
@@ -251,7 +251,7 @@ async fn remote_report(args: ReportArgs) -> anyhow::Result<Report> {
         .body(serde_json::to_vec(&request)?)
         .send()
         .await
-        .context("calling the FerrisRBE report API")?;
+        .context("calling the FerrisBuild report API")?;
     let status = response.status();
     let body = response
         .text()

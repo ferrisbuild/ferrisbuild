@@ -70,7 +70,7 @@ impl Role {
             Ok(())
         } else {
             Err(Status::unavailable(
-                "this FerrisRBE replica is not the leader",
+                "this FerrisBuild replica is not the leader",
             ))
         }
     }
@@ -79,7 +79,7 @@ impl Role {
     pub fn require_executions(&self) -> Result<(), Status> {
         self.require_leader()?;
         if self.draining.load(Ordering::Acquire) {
-            return Err(Status::unavailable("FerrisRBE is shutting down"));
+            return Err(Status::unavailable("FerrisBuild is shutting down"));
         }
         Ok(())
     }
@@ -103,7 +103,7 @@ impl Role {
 
     /// The `UNAVAILABLE` a stream ends with when [`Self::closed`] fires.
     pub fn closed_status() -> Status {
-        Status::unavailable("FerrisRBE is shutting down; retry against the leader")
+        Status::unavailable("FerrisBuild is shutting down; retry against the leader")
     }
 }
 

@@ -172,7 +172,7 @@ export default function Layout() {
                     <ZapIcon className="size-4" />
                   </span>
                   <span className="grid flex-1 text-left leading-tight">
-                    <span className="truncate font-semibold">FerrisRBE</span>
+                    <span className="truncate font-semibold">FerrisBuild</span>
                     <span className="truncate text-xs text-muted-foreground">
                       Remote build execution
                     </span>

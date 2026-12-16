@@ -1,4 +1,4 @@
-//! FerrisRBE execution worker.
+//! FerrisBuild execution worker.
 //!
 //! Holds a bidirectional gRPC stream to the scheduler, registers its
 //! capabilities, and executes up to `MAX_CONCURRENT` [`WorkAssignment`]s at
@@ -1734,7 +1734,9 @@ fn oom_notice(usage: &cgroup::Usage, memory_bytes: u64, cgroups: Option<&Delegat
         (own, None) => format!(" (its Memory limit is {} MiB)", own >> 20),
         (own, Some(shared)) => format!(" (its Memory limit is {} MiB; {shared})", own >> 20),
     };
-    format!("\nFerrisRBE: the action ran out of memory and the OOM killer ended it{peak}{limit}.\n")
+    format!(
+        "\nFerrisBuild: the action ran out of memory and the OOM killer ended it{peak}{limit}.\n"
+    )
 }
 
 /// Appends `notice` to a captured stream, past its capture limit if need be.

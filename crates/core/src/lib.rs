@@ -1,4 +1,4 @@
-//! The types every FerrisRBE crate shares.
+//! The types every FerrisBuild crate shares.
 
 pub mod env;
 pub mod exec_path;

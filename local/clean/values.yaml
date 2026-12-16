@@ -3,7 +3,7 @@
 # the server's worker autoscaler between one worker and three.
 server:
   image:
-    repository: docker.io/ferrisrbe/server
+    repository: docker.io/ferrisbuild/ferris-server
     pullPolicy: Never
   cacheMaxSizeGB: 5
   persistence:
@@ -14,7 +14,7 @@ server:
     httpNodePort: 31080
 worker:
   image:
-    repository: docker.io/ferrisrbe/worker
+    repository: docker.io/ferrisbuild/ferris-worker
     pullPolicy: Never
   autoscale:
     enabled: true

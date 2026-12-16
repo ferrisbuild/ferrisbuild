@@ -1,4 +1,4 @@
-//! Tenants: the organizations that share one FerrisRBE deployment.
+//! Tenants: the organizations that share one FerrisBuild deployment.
 //!
 //! Tenancy is on when `FERRIS_TENANT_GROUP_PREFIX` or `FERRIS_TENANT_GROUPS` is
 //! set. A user of the OIDC issuer then belongs to the tenant of each of its

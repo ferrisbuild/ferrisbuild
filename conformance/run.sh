@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A remote-apis-testing client against the local FerrisRBE (@ferrisrbe//local:up); see README.md.
-# Usage: bazel run @ferrisrbe//conformance:run -- <worker-image|bazel> [bazel args...]
+# A remote-apis-testing client against the local FerrisBuild (@ferrisbuild//local:up); see README.md.
+# Usage: bazel run @ferrisbuild//conformance:run -- <worker-image|bazel> [bazel args...]
 set -euo pipefail
 
 # Versions of matrix.yml at remote-apis-testing 575ce53.
@@ -17,19 +17,19 @@ else
   endpoint="localhost:${FERRIS_LOCAL_GRPC_PORT:-9094}"
   network=(--network=host)
 fi
-worker_image="localhost/ferrisrbe-conformance-worker"
+worker_image="localhost/ferrisbuild-conformance-worker"
 client="${1:?usage: run <worker-image|bazel> [bazel args...]}"
 shift
 
 image() {
-  podman build --quiet --target "$1" --tag "localhost/ferrisrbe-conformance-$1" \
+  podman build --quiet --target "$1" --tag "localhost/ferrisbuild-conformance-$1" \
     --build-arg BAZEL_VERSION="$BAZEL_VERSION" \
     "$here" >/dev/null
-  echo "localhost/ferrisrbe-conformance-$1"
+  echo "localhost/ferrisbuild-conformance-$1"
 }
 
 if [[ "$client" != worker-image ]]; then
-  running="$(podman inspect --format '{{.ImageName}}' ferrisrbe-local-worker 2>/dev/null || true)"
+  running="$(podman inspect --format '{{.ImageName}}' ferrisbuild-local-worker 2>/dev/null || true)"
   if [[ "${running%:latest}" != "$worker_image" ]]; then
     echo "The local worker runs '${running:-nothing}'; the matrix clients expect the toolchain of its build_env:" >&2
     echo "  bazel run //conformance:run -- worker-image" >&2

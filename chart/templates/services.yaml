@@ -1,15 +1,15 @@
-{{- $fullname := include "ferrisrbe.fullname" . -}}
+{{- $fullname := include "ferrisbuild.fullname" . -}}
 {{- $server := dict "root" . "component" "server" -}}
 apiVersion: v1
 kind: Service
 metadata:
   name: {{ $fullname }}
   labels:
-    {{- include "ferrisrbe.labels" . | nindent 4 }}
+    {{- include "ferrisbuild.labels" . | nindent 4 }}
 spec:
   type: {{ .Values.server.service.type }}
   selector:
-    {{- include "ferrisrbe.selector" $server | nindent 4 }}
+    {{- include "ferrisbuild.selector" $server | nindent 4 }}
     role: leader
   ports:
     - name: grpc
@@ -30,11 +30,11 @@ kind: Service
 metadata:
   name: {{ $fullname }}-peers
   labels:
-    {{- include "ferrisrbe.labels" . | nindent 4 }}
+    {{- include "ferrisbuild.labels" . | nindent 4 }}
 spec:
   clusterIP: None
   selector:
-    {{- include "ferrisrbe.selector" $server | nindent 4 }}
+    {{- include "ferrisbuild.selector" $server | nindent 4 }}
   ports:
     - name: grpc
       port: 9094
@@ -44,10 +44,10 @@ kind: Service
 metadata:
   name: {{ $fullname }}-data
   labels:
-    {{- include "ferrisrbe.labels" . | nindent 4 }}
+    {{- include "ferrisbuild.labels" . | nindent 4 }}
 spec:
   selector:
-    {{- include "ferrisrbe.selector" $server | nindent 4 }}
+    {{- include "ferrisbuild.selector" $server | nindent 4 }}
   ports:
     - name: grpc
       port: 9094

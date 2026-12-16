@@ -1,4 +1,4 @@
-//! Runs on FerrisRBE's sandbox API (`bazel/rbe/docs/sandboxes.md`), backed by
+//! Runs on FerrisBuild's sandbox API (`bazel/rbe/docs/sandboxes.md`), backed by
 //! the shared [`rbe_runner`] crate.
 
 use rbe_runner::{ClientConfig, RunExecutor, SandboxClient};
@@ -7,7 +7,7 @@ use crate::config::Config;
 
 pub use rbe_runner::{Outcome, Progress, Timeouts};
 
-/// FerrisRBE's sandbox API client backed by [`RunExecutor`].
+/// FerrisBuild's sandbox API client backed by [`RunExecutor`].
 pub struct Client {
     executor: RunExecutor,
 }

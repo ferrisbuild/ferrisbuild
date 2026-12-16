@@ -1,11 +1,11 @@
-# Local FerrisRBE
+# Local FerrisBuild
 
 The server on this machine and a Linux worker in podman, to reproduce a
 worker bug and check its fix before anything is deployed.
 
 Labels and paths here are this module's: run them from its root. Inside
-Cosmos the module is `bazel/rbe` and its labels take the `@ferrisrbe` prefix
-(`bazel run @ferrisrbe//local:up` from the repository root); the scripts find
+Cosmos the module is `bazel/rbe` and its labels take the `@ferrisbuild` prefix
+(`bazel run @ferrisbuild//local:up` from the repository root); the scripts find
 which of the two they run in (`local/workspace.sh`).
 
 ```bash
@@ -22,13 +22,13 @@ platform for `linux/arm64`, a separate output base, and
 `--noremote_accept_cached` so nothing comes from the cache:
 
 ```bash
-bazel --output_base=$HOME/.cache/ferrisrbe-local/output_base \
+bazel --output_base=$HOME/.cache/ferrisbuild-local/output_base \
   build --config=rbe-local --noremote_accept_cached --keep_going //your:target
 ```
 
 - The server listens on `0.0.0.0:9094` (gRPC) and `:8088` (HTTP: `/readyz`,
   `/metrics`, UI), without authentication; its log and data live in
-  `~/.cache/ferrisrbe-local` (`FERRIS_LOCAL_DIR`).
+  `~/.cache/ferrisbuild-local` (`FERRIS_LOCAL_DIR`).
 - The worker is the `linux/arm64` binary on `debian:bookworm-slim`, the base
   of the production image, with 16 slots (`FERRIS_LOCAL_SLOTS`) and
   `/workspace` on a podman volume recreated on every run: an empty blob cache,
@@ -78,6 +78,28 @@ redirect and a post-logout redirect URI ([docs/oidc.md](../docs/oidc.md)).
 Keycloak with two tenants, the server with tenancy and auth on, and a worker,
 then Bazel builds as each user; it checks what each tenant may read and
 exits 1 on any failure. See [docs/tenancy.md](../docs/tenancy.md#checking-it).
+
+## Remote downloader for public tenants: `downloader/e2e.sh`
+
+A fake GitHub OIDC issuer, the server in podman with the public pull-through
+cache on, and Bazel builds as a public tenant with
+`--experimental_remote_downloader` and its local fallback, the flags
+`github/setup` writes. It fetches from the real upstreams (Maven Central, npm,
+GitHub releases, archives and raw files), so it needs network, and exits 1 on
+any failure. It checks that:
+
+- an asset with a `sha256` is fetched by the server, lands in the tenant's
+  public CAS and is served from the cache the second time;
+- an asset without a `sha256`, or from a host off
+  `FERRIS_PUBLIC_PROXY_ALLOWED_HOSTS`, is refused and Bazel downloads it
+  itself;
+- a tenant whose `allow_remote_downloader` is turned off while the server
+  runs gets `PERMISSION_DENIED` and Bazel downloads the asset itself;
+- nothing is written to the private CAS or the private proxy cache.
+
+Every build also sends Bazel's own downloads (its registry and the archives
+of its built-in modules) through the downloader, so the fetch counters move
+by more than one per build.
 
 ## Ephemeral runners
 

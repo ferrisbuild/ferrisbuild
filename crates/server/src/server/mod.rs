@@ -1,4 +1,4 @@
-//! The FerrisRBE server process: every gRPC service (REAPI CAS, Action
+//! The FerrisBuild server process: every gRPC service (REAPI CAS, Action
 //! Cache, ByteStream, Execution, Capabilities, Remote Asset, worker control
 //! and BES) on one port, and the HTTP surface (BES API, embedded UI,
 //! pull-through proxy, MCP, metrics and probes) on another.
@@ -1035,7 +1035,7 @@ impl RbeServer {
             format!("{}:{}", self.config.bind_address, self.config.port).parse()?;
 
         info!(
-            "FerrisRBE listening on {} (CAS, ActionCache, Remote Asset, Execution, WorkerService, BES); embedded_ui={}",
+            "FerrisBuild listening on {} (CAS, ActionCache, Remote Asset, Execution, WorkerService, BES); embedded_ui={}",
             addr,
             self.config.ui_assets.is_some()
         );
@@ -1406,7 +1406,7 @@ impl RbeServer {
         }
         self.proxy_cache.flush_downloads().await;
         self.public_proxy_cache.flush_downloads().await;
-        info!("FerrisRBE stopped");
+        info!("FerrisBuild stopped");
         Ok(())
     }
 

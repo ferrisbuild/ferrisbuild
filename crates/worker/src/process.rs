@@ -614,7 +614,7 @@ mod tests {
         assert_eq!(env, vec!["ONLY=this", &format!("PATH={DEFAULT_PATH}")[..]]);
     }
 
-    /// Namespaces need a privileged host (the CI pod), which a FerrisRBE
+    /// Namespaces need a privileged host (the CI pod), which a FerrisBuild
     /// worker is not; `RBE_PRIVILEGED_TESTS` opts in.
     #[cfg(target_os = "linux")]
     fn unprivileged() -> bool {

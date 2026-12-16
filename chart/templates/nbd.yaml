@@ -1,5 +1,5 @@
 {{- if .Values.nbd.enabled -}}
-{{- $fullname := include "ferrisrbe.fullname" . -}}
+{{- $fullname := include "ferrisbuild.fullname" . -}}
 {{- $nbd := dict "root" . "component" "nbd-daemon" -}}
 {{- if not .Values.runner.image.repository -}}
 {{- fail "nbd runs in runner.image: the image with ferris-runner in it" -}}
@@ -11,16 +11,16 @@ kind: DaemonSet
 metadata:
   name: {{ $fullname }}-nbd
   labels:
-    {{- include "ferrisrbe.labels" $ | nindent 4 }}
+    {{- include "ferrisbuild.labels" $ | nindent 4 }}
     app.kubernetes.io/component: nbd-daemon
 spec:
   selector:
     matchLabels:
-      {{- include "ferrisrbe.selector" $nbd | nindent 6 }}
+      {{- include "ferrisbuild.selector" $nbd | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "ferrisrbe.selector" $nbd | nindent 8 }}
+        {{- include "ferrisbuild.selector" $nbd | nindent 8 }}
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/port: {{ .metricsPort | quote }}
@@ -78,7 +78,7 @@ spec:
           imagePullPolicy: {{ $.Values.runner.image.pullPolicy }}
           command: [{{ $.Values.runner.binary | quote }}, nbd-daemon]
           env:
-            {{- include "ferrisrbe.runnerEnv" $ | nindent 12 }}
+            {{- include "ferrisbuild.runnerEnv" $ | nindent 12 }}
             - name: FERRIS_CENTRAL_DIR
               value: {{ $centralDir | quote }}
             - name: FERRIS_CENTRAL_MIN_FREE
@@ -91,7 +91,7 @@ spec:
               value: {{ .urlWindow | quote }}
             - name: FERRIS_NBD_METRICS_ADDR
               value: {{ printf "0.0.0.0:%v" .metricsPort | quote }}
-            {{- include "ferrisrbe.env" .env | nindent 12 }}
+            {{- include "ferrisbuild.env" .env | nindent 12 }}
           ports:
             - name: metrics
               containerPort: {{ .metricsPort }}

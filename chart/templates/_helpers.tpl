@@ -1,4 +1,4 @@
-{{- define "ferrisrbe.fullname" -}}
+{{- define "ferrisbuild.fullname" -}}
 {{- if .Values.fullnameOverride -}}
 {{- .Values.fullnameOverride | trunc 50 | trimSuffix "-" -}}
 {{- else -}}
@@ -11,30 +11,30 @@
 {{- end -}}
 {{- end -}}
 
-{{- define "ferrisrbe.labels" -}}
+{{- define "ferrisbuild.labels" -}}
 app.kubernetes.io/name: {{ default .Chart.Name .Values.nameOverride }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
-{{- define "ferrisrbe.selector" -}}
+{{- define "ferrisbuild.selector" -}}
 app.kubernetes.io/name: {{ default .root.Chart.Name .root.Values.nameOverride }}
 app.kubernetes.io/instance: {{ .root.Release.Name }}
 app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
-{{- define "ferrisrbe.tokensSecret" -}}
-{{- default (printf "%s-tokens" (include "ferrisrbe.fullname" .)) .Values.auth.existingSecret -}}
+{{- define "ferrisbuild.tokensSecret" -}}
+{{- default (printf "%s-tokens" (include "ferrisbuild.fullname" .)) .Values.auth.existingSecret -}}
 {{- end -}}
 
-{{- define "ferrisrbe.env" -}}
+{{- define "ferrisbuild.env" -}}
 {{- range $key, $value := . }}
 - name: {{ $key }}
   value: {{ $value | toString | quote }}
 {{- end }}
 {{- end -}}
 
-{{- define "ferrisrbe.serviceAccount" -}}
-{{- default (include "ferrisrbe.fullname" .) .Values.server.serviceAccount.name -}}
+{{- define "ferrisbuild.serviceAccount" -}}
+{{- default (include "ferrisbuild.fullname" .) .Values.server.serviceAccount.name -}}
 {{- end -}}

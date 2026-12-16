@@ -1,6 +1,6 @@
-# FerrisRBE MCP
+# FerrisBuild MCP
 
-FerrisRBE expone un servidor MCP en `/mcp`, en su puerto HTTP: 20 herramientas
+FerrisBuild expone un servidor MCP en `/mcp`, en su puerto HTTP: 20 herramientas
 read-only sobre los datos de builds (`rbe_builds`, `rbe_build`,
 `rbe_build_events`, `rbe_build_log`, `rbe_build_profile`, `rbe_build_misses`,
 `rbe_build_targets`, `rbe_build_inputs`, `rbe_targets`, `rbe_target_history`,

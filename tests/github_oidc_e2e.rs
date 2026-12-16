@@ -1280,7 +1280,7 @@ async fn setup_action_and_real_ferris_cli_authenticate_reapi_and_bes_against_rea
         .env("FERRIS_SETUP_AUDIENCE", AUDIENCE)
         .env("FERRIS_SETUP_VERSION", "")
         .env("FERRIS_SETUP_SHA256", "")
-        .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisrbe")
+        .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisbuild")
         .env("FERRIS_SETUP_CLI", &cli_bin)
         .env("FERRIS_SETUP_BAZELRC", &bazelrc)
         .env("FERRIS_SETUP_CACHE_DURATION", "180s")
@@ -1492,7 +1492,7 @@ async fn setup_action_opt_in_bes_only_and_cache_exec_authenticate_against_real_s
         .env("FERRIS_SETUP_AUDIENCE", AUDIENCE)
         .env("FERRIS_SETUP_VERSION", "")
         .env("FERRIS_SETUP_SHA256", "")
-        .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisrbe")
+        .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisbuild")
         .env("FERRIS_SETUP_CLI", &cli_bin)
         .env("FERRIS_SETUP_BAZELRC", &bes_rc)
         .env("FERRIS_SETUP_CACHE_DURATION", "180s")
@@ -1700,7 +1700,7 @@ async fn setup_action_opt_in_bes_only_and_cache_exec_authenticate_against_real_s
         .env("FERRIS_SETUP_AUDIENCE", AUDIENCE)
         .env("FERRIS_SETUP_VERSION", "")
         .env("FERRIS_SETUP_SHA256", "")
-        .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisrbe")
+        .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisbuild")
         .env("FERRIS_SETUP_CLI", &cli_bin)
         .env("FERRIS_SETUP_BAZELRC", &exec_rc)
         .env("FERRIS_SETUP_CACHE_DURATION", "180s")
@@ -3269,7 +3269,7 @@ async fn real_server_allows_default_branch_github_oidc_graph_publish_for_public_
 }
 
 #[tokio::test]
-async fn single_host_builds_ferrisrbe_dev_default_authenticates_against_real_server() {
+async fn single_host_builds_ferrisbuild_dev_default_authenticates_against_real_server() {
     let public_audience = "https://app.ferris.build";
     let (issuer, token_url, token_calls) = start_mock_github_oidc_with_token_endpoint().await;
     let bin = PathBuf::from(std::env::var("RBE_SERVER_BIN").expect("RBE_SERVER_BIN is not set"));

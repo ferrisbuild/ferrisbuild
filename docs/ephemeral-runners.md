@@ -80,7 +80,7 @@ Every pod loaded 0 packages; after a change to one `BUILD` file each analyzed
 - Fetch failures are not cached: Bazel retries them on every command. An
   unreachable `cosmo.zip` cost about 110 s per command until the scale run
   blocked it in `block.cfg`, so the golden must be produced with the same
-  proxies as CI (the FerrisRBE remote downloader).
+  proxies as CI (the FerrisBuild remote downloader).
 
 ## Across Graviton generations
 
@@ -266,7 +266,7 @@ image read-only as the overlay's lower layer and resumes the server from it.
 
 ### Block images in the CAS
 
-`ferris-runner image push --name <name> <device>` keeps a volume in FerrisRBE
+`ferris-runner image push --name <name> <device>` keeps a volume in FerrisBuild
 itself, without a bucket of its own: `e2image -ra` copies the used blocks
 into a sparse file, which is cut into 64 MiB chunks at fixed offsets, and
 each chunk holding data is compressed and stored in the CAS unless it is
@@ -287,7 +287,7 @@ whose URL fails, comes over ByteStream.
 
 ### Leases and images
 
-Producers take their profiles from FerrisRBE instead of by ordinal. `POST
+Producers take their profiles from FerrisBuild instead of by ordinal. `POST
 /api/warm-leases` with `{"producer", "current", "repos", "cache_dir",
 "published"}` leases one of the profiles the caller may see whose repository
 is in `repos` and whose workspace and output base lie under `cache_dir`. A

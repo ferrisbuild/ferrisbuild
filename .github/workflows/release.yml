@@ -36,12 +36,12 @@ jobs:
           bin=$(bazel info --config=linux-amd64 -c opt bazel-bin)
           mkdir -p dist/stage-amd64
           cp "$bin/ferris-cli" dist/stage-amd64/
-          tar -C dist/stage-amd64 -czf "dist/ferrisrbe-$version-linux-amd64.tar.gz" .
+          tar -C dist/stage-amd64 -czf "dist/ferrisbuild-$version-linux-amd64.tar.gz" .
 
       - uses: actions/upload-artifact@v4
         with:
           name: cli-linux-amd64
-          path: dist/ferrisrbe-*-linux-amd64.tar.gz
+          path: dist/ferrisbuild-*-linux-amd64.tar.gz
 
   build-darwin-cli:
     name: Build darwin/arm64 CLI archive
@@ -67,12 +67,12 @@ jobs:
           bin=$(bazel info -c opt bazel-bin)
           mkdir -p dist/stage-darwin-arm64
           cp "$bin/ferris-cli" dist/stage-darwin-arm64/
-          COPYFILE_DISABLE=1 tar -C dist/stage-darwin-arm64 -czf "dist/ferrisrbe-$version-darwin-arm64.tar.gz" .
+          COPYFILE_DISABLE=1 tar -C dist/stage-darwin-arm64 -czf "dist/ferrisbuild-$version-darwin-arm64.tar.gz" .
 
       - uses: actions/upload-artifact@v4
         with:
           name: cli-darwin-arm64
-          path: dist/ferrisrbe-*-darwin-arm64.tar.gz
+          path: dist/ferrisbuild-*-darwin-arm64.tar.gz
 
   release:
     name: Images and release archives
@@ -128,7 +128,7 @@ jobs:
           mkdir -p dist/stage
           cp "$bin/ferris-server" "$bin/ferris-worker" "$bin/ferris-cli" "$bin/ferris-runner" dist/stage/
           cp "$(bazel info --config=linux-arm64 -c opt execution_root)/$criu" dist/stage/criu
-          tar -C dist/stage -czf "dist/ferrisrbe-$version-linux-arm64.tar.gz" .
+          tar -C dist/stage -czf "dist/ferrisbuild-$version-linux-arm64.tar.gz" .
           git archive --format=tar.gz --prefix="criu-$version/" -o "dist/criu-source-$version.tar.gz" HEAD third_party/criu
           (cd dist && sha256sum ./*.tar.gz > SHA256SUMS)
 
@@ -144,4 +144,4 @@ jobs:
             docker pull ghcr.io/ferrisbuild/ferris-server:${{ github.ref_name }}
             docker pull ghcr.io/ferrisbuild/ferris-worker:${{ github.ref_name }}
             ```
-            The container images are multi-platform (`linux/amd64` and `linux/arm64`). The `ferrisrbe-*-linux-arm64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli`, `ferris-runner` and the `criu` they were tested with (CRIU is GPL-2.0 and its source is `criu-source-*.tar.gz`). The `ferrisrbe-*-linux-amd64.tar.gz` and `ferrisrbe-*-darwin-arm64.tar.gz` archives hold `ferris-cli`.
+            The container images are multi-platform (`linux/amd64` and `linux/arm64`). The `ferrisbuild-*-linux-arm64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli`, `ferris-runner` and the `criu` they were tested with (CRIU is GPL-2.0 and its source is `criu-source-*.tar.gz`). The `ferrisbuild-*-linux-amd64.tar.gz` and `ferrisbuild-*-darwin-arm64.tar.gz` archives hold `ferris-cli`.

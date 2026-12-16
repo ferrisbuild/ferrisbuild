@@ -1,6 +1,6 @@
 # Roadmap
 
-What FerrisRBE does not do yet, and what would make each item worth doing.
+What FerrisBuild does not do yet, and what would make each item worth doing.
 Nothing here is scheduled: an item starts when its trigger shows up in
 production data, and is validated on the [local stack](../local/README.md)
 before it ships.

@@ -28,7 +28,7 @@ const PLACES: {
   {
     place: "workers",
     title: "RBE workers",
-    detail: "Executed remotely by the FerrisRBE worker pool.",
+    detail: "Executed remotely by the FerrisBuild worker pool.",
     icon: ServerIcon,
     bar: "bg-primary",
   },

@@ -155,7 +155,7 @@ struct BlobUrls {
     urls: Vec<BlobUrl>,
 }
 
-/// Production [`ChunkFetcher`] backed by FerrisRBE's HTTP API and gRPC CAS.
+/// Production [`ChunkFetcher`] backed by FerrisBuild's HTTP API and gRPC CAS.
 pub(super) struct RemoteChunkFetcher {
     remote: Arc<Remote>,
     client: reqwest::Client,

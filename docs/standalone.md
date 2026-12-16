@@ -1,8 +1,8 @@
-# FerrisRBE on its own
+# FerrisBuild on its own
 
-FerrisRBE is a Bazel module, `ferrisrbe`, that builds with this directory as
+FerrisBuild is a Bazel module, `ferrisbuild`, that builds with this directory as
 the workspace. Cosmos, the monorepo it grew in, keeps it in `bazel/rbe` and
-names it `@ferrisrbe`, a dependency wired with `local_path_override`; here it
+names it `@ferrisbuild`, a dependency wired with `local_path_override`; here it
 is the main repository.
 
 ```bash
@@ -21,7 +21,7 @@ the same 4.2.1 the product ships.
 ## What only applies here
 
 `MODULE.bazel` carries what a dependency's module cannot impose on the one that
-uses it, and Bazel ignores when FerrisRBE is not the root:
+uses it, and Bazel ignores when FerrisBuild is not the root:
 
 - `local_path_override` of `criu` to `third_party/criu` (`../criu` inside
   Cosmos);
@@ -54,4 +54,4 @@ common --credential_helper=<host>=<helper>
 ## CI
 
 Cosmos's `rbe:standalone` job runs those three commands whenever the module or
-CRIU changes, against the cluster's FerrisRBE.
+CRIU changes, against the cluster's FerrisBuild.

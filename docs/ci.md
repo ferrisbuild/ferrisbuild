@@ -23,7 +23,7 @@ comment on the patch revision, signed with the node's identity.
 
 | Variable                                                                 | Meaning                                                                          |
 | ------------------------------------------------------------------------ | -------------------------------------------------------------------------------- |
-| `FERRIS_API_URL`                                                         | FerrisRBE's HTTP API                                                             |
+| `FERRIS_API_URL`                                                         | FerrisBuild's HTTP API                                                             |
 | `FERRIS_CI_JOBS`                                                         | The jobs file, below                                                             |
 | `FERRIS_CI_SOCKET`                                                       | The node's control socket (`/root/.radicle/node/control.sock`)                   |
 | `FERRIS_CI_RAD`                                                          | The `rad` executable (`rad`)                                                     |
@@ -33,12 +33,12 @@ comment on the patch revision, signed with the node's identity.
 | `MATTERMOST_API_BASE`, `MATTERMOST_BOT_TOKEN`, `MATTERMOST_CI_CHANNEL_ID` | The bot and the CI channel; without all three there are no posts                |
 | `FERRIS_CI_MAX_RUNS`                                                     | How many runs it keeps at once (2); a full quota (`429`) waits                   |
 
-FerrisRBE's sandbox quota (`FERRIS_SANDBOX_MAX`) is shared with its other users:
+FerrisBuild's sandbox quota (`FERRIS_SANDBOX_MAX`) is shared with its other users:
 when it is full, ferris-ci asks again with backoff until the queue timeout
 instead of failing the revision. Runs over `FERRIS_CI_MAX_RUNS` wait in
 ferris-ci itself, without a limit.
 
-A FerrisRBE that cannot answer (a network error, a 5xx, a leader change) is
+A FerrisBuild that cannot answer (a network error, a 5xx, a leader change) is
 asked again for up to 2 minutes before the run ends in error. A creation whose
 answer was lost is looked up by its `run_id` before it is sent again, so it
 never runs twice.
@@ -124,4 +124,4 @@ and keeps editing it. The bot must be a member of the channel.
 
 Its unit tests cover the reports, the attempts, the retries and the post.
 An end-to-end test against real Radicle nodes in podman, with a fake sandbox
-API, needs a Radicle build and is kept in the monorepo FerrisRBE grew in.
+API, needs a Radicle build and is kept in the monorepo FerrisBuild grew in.

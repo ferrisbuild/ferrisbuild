@@ -1,5 +1,5 @@
 {{- if and .Values.publicWorker.enabled .Values.publicWorker.networkPolicy.enabled -}}
-{{- $fullname := include "ferrisrbe.fullname" . -}}
+{{- $fullname := include "ferrisbuild.fullname" . -}}
 {{- $worker := dict "root" . "component" "worker-public" -}}
 {{- $server := dict "root" . "component" "server" -}}
 apiVersion: networking.k8s.io/v1
@@ -7,12 +7,12 @@ kind: NetworkPolicy
 metadata:
   name: {{ $fullname }}-worker-public
   labels:
-    {{- include "ferrisrbe.labels" . | nindent 4 }}
+    {{- include "ferrisbuild.labels" . | nindent 4 }}
     app.kubernetes.io/component: worker-public
 spec:
   podSelector:
     matchLabels:
-      {{- include "ferrisrbe.selector" $worker | nindent 6 }}
+      {{- include "ferrisbuild.selector" $worker | nindent 6 }}
   policyTypes:
     - Ingress
     - Egress
@@ -21,7 +21,7 @@ spec:
     - to:
         - podSelector:
             matchLabels:
-              {{- include "ferrisrbe.selector" $server | nindent 14 }}
+              {{- include "ferrisbuild.selector" $server | nindent 14 }}
       ports:
         - protocol: TCP
           port: 9094

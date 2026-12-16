@@ -1,6 +1,6 @@
-# Installing FerrisRBE on EKS
+# Installing FerrisBuild on EKS
 
-FerrisRBE is a remote cache and remote executor for Bazel, plus warm CI jobs:
+FerrisBuild is a remote cache and remote executor for Bazel, plus warm CI jobs:
 a producer keeps a dumped Bazel server per CI job, and job pods resume it
 instead of analyzing from scratch. This guide installs it with the
 [chart](../chart/README.md) in an EKS cluster you already have. The cache and
@@ -73,10 +73,10 @@ and its name). Otherwise put the role's ARN in
 ## 2. The images
 
 ```bash
-bazel run --config=linux-arm64 //oci:server.arm64.image.load   # ferrisrbe/server:latest
-bazel run --config=linux-arm64 //oci:worker.arm64.image.load   # ferrisrbe/worker:latest
-podman push ferrisrbe/server:latest <registry>/ferrisrbe/server:<tag>
-podman push ferrisrbe/worker:latest <registry>/ferrisrbe/worker:<tag>
+bazel run --config=linux-arm64 //oci:server.arm64.image.load   # ferrisbuild/ferris-server:latest
+bazel run --config=linux-arm64 //oci:worker.arm64.image.load   # ferrisbuild/ferris-worker:latest
+podman push ferrisbuild/ferris-server:latest <registry>/ferrisbuild/ferris-server:<tag>
+podman push ferrisbuild/ferris-worker:latest <registry>/ferrisbuild/ferris-worker:<tag>
 ```
 
 For `linux/amd64` nodes, use `//oci:server.amd64.image.load` and
@@ -96,21 +96,21 @@ made it, so the producer, the prefetch and the jobs run that same image.
 ```yaml
 # values.yaml
 server:
-  image: {repository: <registry>/ferrisrbe/server, tag: <tag>}
-  serviceAccount: {create: false, name: ferrisrbe}
+  image: {repository: <registry>/ferrisbuild/ferris-server, tag: <tag>}
+  serviceAccount: {create: false, name: ferrisbuild}
 worker:
-  image: {repository: <registry>/ferrisrbe/worker, tag: <tag>}
+  image: {repository: <registry>/ferrisbuild/ferris-worker, tag: <tag>}
   autoscale: {enabled: true, minWorkers: 1, maxWorkers: 8}
 s3: {bucket: <bucket>, prefix: ferris/, region: <region>}
 ```
 
 ```bash
-helm install ferrisrbe chart -n ferris --create-namespace -f values.yaml
-kubectl -n ferris get secret ferrisrbe-tokens -o jsonpath='{.data.client}' | base64 -d
+helm install ferrisbuild chart -n ferris --create-namespace -f values.yaml
+kubectl -n ferris get secret ferrisbuild-tokens -o jsonpath='{.data.client}' | base64 -d
 ```
 
 The chart made up the tokens; that one is for Bazel clients. Expose the
-Service `ferrisrbe` (gRPC 9094, HTTP 8080) the way your cluster does it: the
+Service `ferrisbuild` (gRPC 9094, HTTP 8080) the way your cluster does it: the
 chart has no Ingress, since gRPC needs one that speaks HTTP/2 to the backend.
 
 ## 4. Point Bazel at it
@@ -157,7 +157,7 @@ eval "$(ferris-runner prepare)"          # the commit checked out where the serv
 how the server learns the job's profile and the head of the default branch.
 
 - **GitLab Runner** (Kubernetes executor): `privileged = true`, the runner
-  image as `image`, `FERRIS_API_URL` (`http://ferrisrbe.<namespace>:8080`),
+  image as `image`, `FERRIS_API_URL` (`http://ferrisbuild.<namespace>:8080`),
   `FERRIS_ENDPOINT` and `FERRIS_TOKEN_ENV=FERRIS_CI_TOKEN` in `environment`, the
   client token as the CI variable `FERRIS_CI_TOKEN`, host paths
   `/var/lib/ferris-central` and `/var/lib/ferris-metrics` mounted at the same

@@ -90,7 +90,7 @@ pub mod google {
     }
 }
 
-/// FerrisRBE's own worker protocol.
+/// FerrisBuild's own worker protocol.
 pub mod ferris {
     pub mod rbe {
         pub mod worker {

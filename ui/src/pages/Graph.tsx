@@ -227,7 +227,7 @@ function PublishPopover({
               <p className="text-sm font-medium">Publish from checkout</p>
               <p className="mt-1 text-xs text-muted-foreground">
                 Run this command inside a Bazel checkout or CI job to extract
-                and upload a compressed graph snapshot. FerrisRBE does not store
+                and upload a compressed graph snapshot. FerrisBuild does not store
                 Git credentials or local checkouts on the server.
               </p>
             </div>

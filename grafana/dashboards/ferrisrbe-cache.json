@@ -1,6 +1,6 @@
 {
   "uid": "ferrisrbe-cache",
-  "title": "FerrisRBE Overview",
+  "title": "FerrisBuild Overview",
   "tags": [
     "ferrisrbe",
     "rbe",
@@ -225,7 +225,7 @@
     },
     {
       "type": "stat",
-      "title": "Firing FerrisRBE alerts",
+      "title": "Firing FerrisBuild alerts",
       "id": 5,
       "datasource": {
         "type": "prometheus",

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs FerrisRBE in a kind cluster of its own from the chart (../../chart, values.yaml), with no Cosmos value, and checks what a first user would: how long
+# Installs FerrisBuild in a kind cluster of its own from the chart (../../chart, values.yaml), with no Cosmos value, and checks what a first user would: how long
 # from `apply` to a remote build, that the tokens are needed, that a build survives a leader change, that the workers scale with the queue,
 # that results are cached, and that nothing asks for a Cosmos host. The cluster's DNS answers NXDOMAIN to those, and logs every question; a
 # probe shows it does. Needs podman machine, kind and helm; `down` deletes the cluster.
@@ -8,7 +8,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/../workspace.sh"
 repo=$ferris_workspace
 bzl() { (cd "$repo" && COSMOS_REMOTE=${COSMOS_REMOTE:-off} bazel "$1" --noenable_platform_specific_config "${@:2}"); }
-state=${FERRIS_CLEAN_DIR:-$HOME/.cache/ferrisrbe-clean}
+state=${FERRIS_CLEAN_DIR:-$HOME/.cache/ferrisbuild-clean}
 cluster=ferris-clean
 blocked=${FERRIS_BLOCKED_DOMAINS:-blocked.invalid}
 mkdir -p "$state"
@@ -57,10 +57,10 @@ k rollout status deploy/seaweedfs --timeout=180s > /dev/null
 for _ in $(seq 30); do k exec deploy/seaweedfs -- sh -c 'echo "s3.bucket.create -name ferris" | weed shell' 2>&1 | grep -qiE 'created|exist' && break || sleep 2; done
 asked_before=$(asked)
 started=$(date +%s)
-helm upgrade --install ferrisrbe "$here/../../chart" -n ferris -f "$here/values.yaml" --wait --timeout=600s > /dev/null
+helm upgrade --install ferrisbuild "$here/../../chart" -n ferris -f "$here/values.yaml" --wait --timeout=600s > /dev/null
 for _ in $(seq 60); do curl -fs -o /dev/null "http://127.0.0.1:31080/readyz" && break || sleep 1; done
 
-secret() { k get secret ferrisrbe-tokens -o "jsonpath={.data.$1}" | base64 -d; }
+secret() { k get secret ferrisbuild-tokens -o "jsonpath={.data.$1}" | base64 -d; }
 token=$(secret client)
 ws=$state/ws ob=$state/ob run=$RANDOM$RANDOM
 mkdir -p "$ws"
@@ -91,13 +91,13 @@ check "a build with a wrong token" "$(reject wrong)" refused
 check "a worker's token is not a client's" "$(reject "$(secret worker)")" refused
 check "the API without a token" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:31080/api/bes/stats)" 401
 
-selector=$(k get sts ferrisrbe -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FERRIS_LEADER_POD_SELECTOR")].value}')
+selector=$(k get sts ferrisbuild -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FERRIS_LEADER_POD_SELECTOR")].value}')
 check "the election's pod selector picks the two replicas" "$(k get pods -l "$selector" -o name | grep -c . || true)" 2
 leader() { k get pods -l app.kubernetes.io/component=server,role=leader -o jsonpath='{.items[0].metadata.name}' 2> /dev/null; }
 before=$(leader)
 (sleep 8; k delete pod "$before" --wait=false > /dev/null) &
 rm -f "$state/peak"
-(for _ in $(seq 120); do k get deploy ferrisrbe-worker -o jsonpath='{.spec.replicas}{"\n"}' >> "$state/peak" 2> /dev/null; sleep 1; done) &
+(for _ in $(seq 120); do k get deploy ferrisbuild-worker -o jsonpath='{.spec.replicas}{"\n"}' >> "$state/peak" 2> /dev/null; sleep 1; done) &
 watcher=$!
 AUTH=$token build //... > "$state/leader.log" 2>&1 && survived=yes || survived=no
 { kill "$watcher" && wait "$watcher"; } 2> /dev/null || true
@@ -109,8 +109,8 @@ log "leader before $before, after $after"
 AUTH=$token build //... > "$state/cached.log" 2>&1 || true
 check "a rebuild is served from the remote cache" "$(grep -oE '[0-9]+ remote cache hit' "$state/cached.log" | head -1)" "48 remote cache hit"
 
-for _ in $(seq 90); do [[ $(k get deploy ferrisrbe-worker -o jsonpath='{.spec.replicas}') == 1 ]] && break || sleep 2; done
-check "idle, it goes back to its minimum" "$(k get deploy ferrisrbe-worker -o jsonpath='{.spec.replicas}')" 1
+for _ in $(seq 90); do [[ $(k get deploy ferrisbuild-worker -o jsonpath='{.spec.replicas}') == 1 ]] && break || sleep 2; done
+check "idle, it goes back to its minimum" "$(k get deploy ferrisbuild-worker -o jsonpath='{.spec.replicas}')" 1
 
 asked_after=$(asked)
 probe=$(kubectl run probe --image="$seaweed" --image-pull-policy=Never --restart=Never -q --rm -i --command -- sh -c "nslookup probe.${blocked%% *} 2>&1; nslookup kubernetes.default.svc.cluster.local 2>&1 | grep -c Address" 2>&1 || true)

@@ -1,4 +1,4 @@
-# FerrisRBE in kind
+# FerrisBuild in kind
 
 Two `rbe-cache` replicas with leader election, one worker and SeaweedFS as
 S3, built from this checkout. It reproduces what the [local stack](../README.md)
@@ -19,8 +19,8 @@ cd local/kind
 ```
 
 The cluster is `ferris` and its state (kubeconfig, output bases, logs) lives
-in `~/.cache/ferrisrbe-kind` (`FERRIS_KIND_DIR`). `kubectl -n ferris` works
-with `KUBECONFIG=~/.cache/ferrisrbe-kind/kubeconfig`.
+in `~/.cache/ferrisbuild-kind` (`FERRIS_KIND_DIR`). `kubectl -n ferris` works
+with `KUBECONFIG=~/.cache/ferrisbuild-kind/kubeconfig`.
 
 | Port  | Reaches                                   |
 | ----- | ----------------------------------------- |

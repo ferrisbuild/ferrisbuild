@@ -6,7 +6,7 @@ source "$here/../workspace.sh"
 repo=$ferris_workspace
 # Built on this machine; build:macos's Apple cc toolchain leaves ring's C objects out of the link.
 bzl() { (cd "$repo" && COSMOS_REMOTE=off bazel "$1" --noenable_platform_specific_config "${@:2}"); }
-state="${FERRIS_KIND_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisrbe-kind}"
+state="${FERRIS_KIND_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisbuild-kind}"
 cluster="${FERRIS_KIND_CLUSTER:-ferris}"
 node="$cluster-control-plane"
 mkdir -p "$state"

@@ -1,5 +1,5 @@
 {{- if or .Values.snapshots.enabled .Values.prefetch.enabled .Values.sandboxes.enabled -}}
-{{- $fullname := include "ferrisrbe.fullname" . -}}
+{{- $fullname := include "ferrisbuild.fullname" . -}}
 {{- if not .Values.runner.image.repository -}}
 {{- fail "snapshots, prefetch and sandboxes run in runner.image: the image of your CI jobs with ferris-runner and criu in it" -}}
 {{- end -}}
@@ -8,16 +8,16 @@ kind: ConfigMap
 metadata:
   name: {{ $fullname }}-jobs
   labels:
-    {{- include "ferrisrbe.labels" . | nindent 4 }}
+    {{- include "ferrisbuild.labels" . | nindent 4 }}
 data:
   {{- if .Values.snapshots.enabled }}
-  snapshot-job.json: {{ include "ferrisrbe.producerJob" . | fromYaml | toJson | quote }}
+  snapshot-job.json: {{ include "ferrisbuild.producerJob" . | fromYaml | toJson | quote }}
   {{- end }}
   {{- if .Values.prefetch.enabled }}
-  prefetch-job.json: {{ include "ferrisrbe.prefetchJob" . | fromYaml | toJson | quote }}
+  prefetch-job.json: {{ include "ferrisbuild.prefetchJob" . | fromYaml | toJson | quote }}
   {{- end }}
   {{- if .Values.sandboxes.enabled }}
-  sandbox-pod.json: {{ include "ferrisrbe.sandboxPod" . | fromYaml | toJson | quote }}
+  sandbox-pod.json: {{ include "ferrisbuild.sandboxPod" . | fromYaml | toJson | quote }}
   {{- end }}
 {{- if .Values.sandboxes.enabled }}
 ---
@@ -26,7 +26,7 @@ kind: ConfigMap
 metadata:
   name: {{ $fullname }}-sandbox
   labels:
-    {{- include "ferrisrbe.labels" . | nindent 4 }}
+    {{- include "ferrisbuild.labels" . | nindent 4 }}
 data:
   sandbox.sh: {{ .Files.Get "files/sandbox.sh" | quote }}
   sandbox-user.sh: {{ .Files.Get "files/sandbox-user.sh" | quote }}

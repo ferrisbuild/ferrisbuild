@@ -1,4 +1,4 @@
-# FerrisRBE with this directory as the workspace (docs/standalone.md); a site's remote cache or executor goes in user.bazelrc.
+# FerrisBuild with this directory as the workspace (docs/standalone.md); a site's remote cache or executor goes in user.bazelrc.
 common --incompatible_enable_proto_toolchain_resolution
 build --incompatible_strict_action_env
 build --nolegacy_external_runfiles

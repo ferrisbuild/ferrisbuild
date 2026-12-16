@@ -113,7 +113,7 @@ run_setup() {
     "FERRIS_SETUP_AUDIENCE=" \
     "FERRIS_SETUP_VERSION=" \
     "FERRIS_SETUP_SHA256=" \
-    "FERRIS_SETUP_RELEASE_REPO=ferrisbuild/ferrisrbe" \
+    "FERRIS_SETUP_RELEASE_REPO=ferrisbuild/ferrisbuild" \
     "FERRIS_SETUP_CLI=${fake_cli}" \
     "FERRIS_SETUP_BAZELRC=${last_rc}" \
     "FERRIS_SETUP_CACHE_DURATION=180s" \
@@ -142,6 +142,7 @@ assert_file_not_contains "$last_rc" "--remote_instance_name" "default-bes-only n
 assert_file_not_contains "$last_rc" "--remote_download" "default-bes-only no remote_download"
 assert_file_not_contains "$last_rc" "--jobs=" "default-bes-only no jobs"
 assert_file_not_contains "$last_rc" "--remote_executor" "default-bes-only no remote_executor"
+assert_file_not_contains "$last_rc" "remote_downloader" "default-bes-only no remote_downloader"
 assert_file_contains "$last_out" "enabled=true" "default-bes-only enabled"
 assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "default-bes-only builds-url"
 assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "default-bes-only summary"
@@ -162,6 +163,7 @@ assert_file_contains "$last_rc" "common --remote_download_minimal" "cache-only r
 assert_file_contains "$last_rc" "common --remote_cache_compression" "cache-only remote_cache_compression"
 assert_file_contains "$last_rc" "common --jobs=64" "cache-only jobs"
 assert_file_not_contains "$last_rc" "--remote_executor" "cache-only no remote_executor"
+assert_file_not_contains "$last_rc" "remote_downloader" "cache-only no remote_downloader"
 assert_file_not_contains "$last_rc" "--bes_backend" "cache-only no bes_backend"
 assert_file_not_contains "$last_rc" "--bes_upload_mode" "cache-only no bes_upload_mode"
 assert_file_not_contains "$last_rc" "--bes_instance_name" "cache-only no bes_instance_name"
@@ -208,6 +210,41 @@ assert_file_not_contains "$last_rc" "--build_metadata" "cache-and-exec no build_
 assert_file_contains "$last_out" "enabled=true" "cache-and-exec enabled"
 assert_file_not_contains "$last_out" "builds-url=http" "cache-and-exec empty builds-url"
 assert_file_empty "$last_summary" "cache-and-exec empty summary"
+
+run_setup "cache-and-downloader" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=true" \
+  "FERRIS_SETUP_REMOTE_DOWNLOADER=true" \
+  "FERRIS_SETUP_BES_URL="
+assert_eq "$last_status" "0" "cache-and-downloader exit"
+assert_file_contains "$last_rc" "common --credential_helper=rbe-grpc.example.com=" "cache-and-downloader helper"
+assert_file_contains "$last_rc" "common --remote_cache=grpcs://rbe-grpc.example.com:443" "cache-and-downloader remote_cache"
+assert_file_contains "$last_rc" "common --remote_instance_name=gh-rules-vite" "cache-and-downloader remote_instance_name"
+assert_file_contains "$last_rc" "common --experimental_remote_downloader=grpcs://rbe-grpc.example.com:443" "cache-and-downloader remote_downloader"
+assert_eq "$(grep -Fxc -- "common --experimental_remote_downloader_local_fallback" "$last_rc")" "1" "cache-and-downloader local fallback"
+assert_file_not_contains "$last_rc" "--remote_executor" "cache-and-downloader no remote_executor"
+assert_file_not_contains "$last_rc" "--bes_" "cache-and-downloader no bes flags"
+assert_file_contains "$last_out" "enabled=true" "cache-and-downloader enabled"
+
+run_setup "downloader-explicit-false" \
+  "FERRIS_SETUP_BES=true" \
+  "FERRIS_SETUP_REMOTE_CACHE=true" \
+  "FERRIS_SETUP_REMOTE_EXEC=true" \
+  "FERRIS_SETUP_REMOTE_DOWNLOADER=false"
+assert_eq "$last_status" "0" "downloader-explicit-false exit"
+assert_file_contains "$last_rc" "common --remote_cache=grpcs://rbe-grpc.example.com:443" "downloader-explicit-false remote_cache"
+assert_file_not_contains "$last_rc" "remote_downloader" "downloader-explicit-false no remote_downloader"
+
+run_setup "all-four" \
+  "FERRIS_SETUP_BES=true" \
+  "FERRIS_SETUP_REMOTE_CACHE=true" \
+  "FERRIS_SETUP_REMOTE_EXEC=true" \
+  "FERRIS_SETUP_REMOTE_DOWNLOADER=true"
+assert_eq "$last_status" "0" "all-four exit"
+assert_file_contains "$last_rc" "common --remote_executor=grpcs://rbe-grpc.example.com:443" "all-four remote_executor"
+assert_file_contains "$last_rc" "common --experimental_remote_downloader=grpcs://rbe-grpc.example.com:443" "all-four remote_downloader"
+assert_file_contains "$last_rc" "common --experimental_remote_downloader_local_fallback" "all-four local fallback"
+assert_file_contains "$last_rc" "common --bes_backend=grpcs://rbe-grpc.example.com:443" "all-four bes_backend"
 
 run_setup "all-three-pr" \
   "GITHUB_EVENT_NAME=pull_request" \
@@ -295,8 +332,26 @@ run_setup "exec-without-cache-bes-false" \
 assert_eq "$last_status" "1" "exec-without-cache-bes-false exit"
 assert_file_contains "$last_stdout" "::error::" "exec-without-cache-bes-false error annotation"
 
+run_setup "downloader-without-cache-bes-true" \
+  "FERRIS_SETUP_BES=true" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_DOWNLOADER=true"
+assert_eq "$last_status" "1" "downloader-without-cache-bes-true exit"
+assert_file_contains "$last_stdout" "::error::remote-downloader requires remote-cache" "downloader-without-cache-bes-true message"
+if [[ -e "$last_rc" ]]; then
+  fail "downloader-without-cache-bes-true must not write a bazelrc"
+fi
+
+run_setup "downloader-without-cache-bes-false" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_DOWNLOADER=true"
+assert_eq "$last_status" "1" "downloader-without-cache-bes-false exit"
+assert_file_contains "$last_stdout" "::error::remote-downloader requires remote-cache" "downloader-without-cache-bes-false message"
+
 for bad_case in \
   "bad-bes:FERRIS_SETUP_BES=yes" \
+  "bad-downloader:FERRIS_SETUP_REMOTE_DOWNLOADER=on" \
   "bad-cache:FERRIS_SETUP_REMOTE_CACHE=1" \
   "bad-exec-empty:FERRIS_SETUP_REMOTE_EXEC=" \
   "bad-summary:FERRIS_SETUP_WRITE_SUMMARY=maybe" \
@@ -364,7 +419,8 @@ run_setup "no-oidc-fork-pr" \
   "FERRIS_SETUP_VERSION=v9.9.9" \
   "FERRIS_SETUP_BES=true" \
   "FERRIS_SETUP_REMOTE_CACHE=true" \
-  "FERRIS_SETUP_REMOTE_EXEC=true"
+  "FERRIS_SETUP_REMOTE_EXEC=true" \
+  "FERRIS_SETUP_REMOTE_DOWNLOADER=true"
 assert_eq "$last_status" "0" "no-oidc-fork-pr exit"
 assert_file_empty "$last_rc" "no-oidc-fork-pr empty bazelrc"
 assert_file_contains "$last_out" "enabled=false" "no-oidc-fork-pr enabled=false"
@@ -406,17 +462,26 @@ platform_fixtures="${work_root}/platform-fixtures"
 platform_stage="${work_root}/platform-stage"
 mkdir -p "$platform_fixtures" "$platform_stage"
 cp "$fake_cli" "${platform_stage}/ferris-cli"
-: > "${platform_fixtures}/SHA256SUMS"
+: > "${platform_fixtures}/SHA256SUMS.primary"
+: > "${platform_fixtures}/SHA256SUMS.legacy"
 for pair in "linux-amd64" "linux-arm64" "darwin-arm64"; do
-  archive="ferrisrbe-3.1.1-${pair}.tar.gz"
-  tar -C "$platform_stage" -czf "${platform_fixtures}/${archive}" ./ferris-cli
-  if command -v sha256sum >/dev/null 2>&1; then
-    digest="$(sha256sum "${platform_fixtures}/${archive}" | awk '{ print $1 }')"
-  else
-    digest="$(shasum -a 256 "${platform_fixtures}/${archive}" | awk '{ print $1 }')"
-  fi
-  printf '%s  ./%s\n' "$digest" "$archive" >> "${platform_fixtures}/SHA256SUMS"
+  for brand in ferrisbuild ferrisrbe; do
+    archive="${brand}-3.1.1-${pair}.tar.gz"
+    tar -C "$platform_stage" -czf "${platform_fixtures}/${archive}" ./ferris-cli
+    if command -v sha256sum >/dev/null 2>&1; then
+      digest="$(sha256sum "${platform_fixtures}/${archive}" | awk '{ print $1 }')"
+    else
+      digest="$(shasum -a 256 "${platform_fixtures}/${archive}" | awk '{ print $1 }')"
+    fi
+    if [[ "$brand" == ferrisbuild ]]; then
+      checksum_kind=primary
+    else
+      checksum_kind=legacy
+    fi
+    printf '%s  ./%s\n' "$digest" "$archive" >> "${platform_fixtures}/SHA256SUMS.${checksum_kind}"
+  done
 done
+cp "${platform_fixtures}/SHA256SUMS.primary" "${platform_fixtures}/SHA256SUMS"
 
 platform_bin="${work_root}/platform-bin"
 mkdir -p "$platform_bin"
@@ -426,16 +491,31 @@ cat > "${platform_bin}/curl" <<EOF
 set -euo pipefail
 out=""
 url=""
+http_code=""
 while [[ \$# -gt 0 ]]; do
   case "\$1" in
     -o) out="\$2"; shift 2 ;;
+    -w) http_code="\$2"; shift 2 ;;
     --retry|--retry-delay) shift 2 ;;
     -*) shift ;;
     *) url="\$1"; shift ;;
   esac
 done
 printf '%s\n' "\$url" >> "${platform_curl_log}"
-cp "${platform_fixtures}/\$(basename "\$url")" "\$out"
+status=200
+if [[ "\$url" == *"/ferrisbuild-"* ]]; then
+  status="\${FERRIS_TEST_PRIMARY_HTTP:-200}"
+fi
+if [[ "\$status" != 200 ]]; then
+  printf 'HTTP %s\n' "\$status" > "\$out"
+elif [[ "\$url" == */SHA256SUMS ]]; then
+  cp "${platform_fixtures}/SHA256SUMS" "\$out"
+else
+  cp "${platform_fixtures}/\$(basename "\$url")" "\$out"
+fi
+if [[ -n "\$http_code" ]]; then
+  printf '%s' "\$status"
+fi
 EOF
 cat > "${platform_bin}/uname" <<'EOF'
 #!/usr/bin/env bash
@@ -448,9 +528,9 @@ EOF
 chmod 0755 "${platform_bin}/curl" "${platform_bin}/uname"
 
 for spec in \
-  "os-linux-amd64:Linux:x86_64:ferrisrbe-3.1.1-linux-amd64.tar.gz" \
-  "os-linux-arm64:Linux:aarch64:ferrisrbe-3.1.1-linux-arm64.tar.gz" \
-  "os-darwin-arm64:Darwin:arm64:ferrisrbe-3.1.1-darwin-arm64.tar.gz"; do
+  "os-linux-amd64:Linux:x86_64:ferrisbuild-3.1.1-linux-amd64.tar.gz" \
+  "os-linux-arm64:Linux:aarch64:ferrisbuild-3.1.1-linux-arm64.tar.gz" \
+  "os-darwin-arm64:Darwin:arm64:ferrisbuild-3.1.1-darwin-arm64.tar.gz"; do
   IFS=':' read -r case_id fake_s fake_m expected_archive <<< "$spec"
   : > "$platform_curl_log"
   run_setup "$case_id" \
@@ -464,8 +544,74 @@ for spec in \
     "FERRIS_SETUP_BES=true"
   assert_eq "$last_status" "0" "${case_id} exit"
   assert_file_contains "$platform_curl_log" "/v3.1.1/${expected_archive}" "${case_id} archive url"
+  assert_file_not_contains "$platform_curl_log" "/v3.1.1/ferrisrbe-" "${case_id} does not request legacy"
   assert_file_contains "$last_out" "enabled=true" "${case_id} enabled"
 done
+
+cp "${platform_fixtures}/SHA256SUMS.legacy" "${platform_fixtures}/SHA256SUMS"
+for spec in \
+  "legacy-sums-linux-amd64:Linux:x86_64:ferrisrbe-3.1.1-linux-amd64.tar.gz" \
+  "legacy-sums-linux-arm64:Linux:aarch64:ferrisrbe-3.1.1-linux-arm64.tar.gz" \
+  "legacy-sums-darwin-arm64:Darwin:arm64:ferrisrbe-3.1.1-darwin-arm64.tar.gz"; do
+  IFS=':' read -r case_id fake_s fake_m expected_archive <<< "$spec"
+  : > "$platform_curl_log"
+  run_setup "$case_id" \
+    "PATH=${platform_bin}:${PATH}" \
+    "FAKE_UNAME_S=${fake_s}" \
+    "FAKE_UNAME_M=${fake_m}" \
+    "GITHUB_REPOSITORY=org/app" \
+    "FERRIS_SETUP_TENANT=gh-app" \
+    "FERRIS_SETUP_CLI=" \
+    "FERRIS_SETUP_VERSION=v3.1.1" \
+    "FERRIS_SETUP_BES=true"
+  assert_eq "$last_status" "0" "${case_id} exit"
+  assert_file_contains "$platform_curl_log" "/v3.1.1/${expected_archive}" "${case_id} legacy archive url"
+  assert_file_not_contains "$platform_curl_log" "/v3.1.1/ferrisbuild-" "${case_id} avoids a primary 404"
+  assert_file_contains "$last_out" "enabled=true" "${case_id} enabled"
+done
+
+if command -v sha256sum >/dev/null 2>&1; then
+  darwin_legacy_digest="$(sha256sum "${platform_fixtures}/ferrisrbe-3.1.1-darwin-arm64.tar.gz" | awk '{ print $1 }')"
+  linux_legacy_digest="$(sha256sum "${platform_fixtures}/ferrisrbe-3.1.1-linux-amd64.tar.gz" | awk '{ print $1 }')"
+else
+  darwin_legacy_digest="$(shasum -a 256 "${platform_fixtures}/ferrisrbe-3.1.1-darwin-arm64.tar.gz" | awk '{ print $1 }')"
+  linux_legacy_digest="$(shasum -a 256 "${platform_fixtures}/ferrisrbe-3.1.1-linux-amd64.tar.gz" | awk '{ print $1 }')"
+fi
+: > "$platform_curl_log"
+run_setup "legacy-explicit-404-darwin" \
+  "PATH=${platform_bin}:${PATH}" \
+  "FAKE_UNAME_S=Darwin" \
+  "FAKE_UNAME_M=arm64" \
+  "FERRIS_TEST_PRIMARY_HTTP=404" \
+  "GITHUB_REPOSITORY=org/app" \
+  "FERRIS_SETUP_TENANT=gh-app" \
+  "FERRIS_SETUP_CLI=" \
+  "FERRIS_SETUP_VERSION=v3.1.1" \
+  "FERRIS_SETUP_SHA256=${darwin_legacy_digest}" \
+  "FERRIS_SETUP_BES=true"
+assert_eq "$last_status" "0" "legacy-explicit-404-darwin exit"
+assert_file_contains "$platform_curl_log" "/v3.1.1/ferrisbuild-3.1.1-darwin-arm64.tar.gz" "legacy-explicit-404-darwin primary attempt"
+assert_file_contains "$platform_curl_log" "/v3.1.1/ferrisrbe-3.1.1-darwin-arm64.tar.gz" "legacy-explicit-404-darwin legacy fallback"
+assert_file_contains "$last_out" "enabled=true" "legacy-explicit-404-darwin enabled"
+
+: > "$platform_curl_log"
+run_setup "explicit-500-no-fallback" \
+  "PATH=${platform_bin}:${PATH}" \
+  "FAKE_UNAME_S=Linux" \
+  "FAKE_UNAME_M=x86_64" \
+  "FERRIS_TEST_PRIMARY_HTTP=500" \
+  "GITHUB_REPOSITORY=org/app" \
+  "FERRIS_SETUP_TENANT=gh-app" \
+  "FERRIS_SETUP_CLI=" \
+  "FERRIS_SETUP_VERSION=v3.1.1" \
+  "FERRIS_SETUP_SHA256=${linux_legacy_digest}" \
+  "FERRIS_SETUP_BES=true"
+assert_eq "$last_status" "1" "explicit-500-no-fallback exit"
+assert_file_contains "$last_stdout" "failed with HTTP 500" "explicit-500-no-fallback error"
+assert_file_not_contains "$platform_curl_log" "/v3.1.1/ferrisrbe-" "explicit-500-no-fallback never requests legacy"
+if [[ -e "${last_runner_temp}/ferris-bin/ferris-cli" ]]; then
+  fail "explicit-500-no-fallback must not extract the CLI"
+fi
 
 run_setup "os-unsupported-freebsd" \
   "PATH=${platform_bin}:${PATH}" \
@@ -480,12 +626,15 @@ assert_eq "$last_status" "1" "os-unsupported-freebsd exit"
 assert_file_contains "$last_stdout" "::error::unsupported operating system: FreeBSD" "os-unsupported-freebsd error"
 
 assert_file_contains "$action_yml" 'exec bash "${GITHUB_ACTION_PATH}/setup.sh"' "action.yml invokes setup.sh"
+assert_file_contains "$action_yml" "default: ferrisbuild/ferrisbuild" "action.yml release repo default"
+assert_file_not_contains "$action_yml" "default: ferrisbuild/ferrisrbe" "action.yml removes old release repo default"
 assert_file_contains "$action_yml" "FERRIS_SETUP_JOB_NAME:" "action.yml wires job-name"
 assert_file_contains "$action_yml" "FERRIS_SETUP_BES:" "action.yml wires bes"
 assert_file_contains "$action_yml" "FERRIS_SETUP_REMOTE_CACHE:" "action.yml wires remote-cache"
 assert_file_contains "$action_yml" "FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS:" "action.yml wires remote-download-outputs"
 assert_file_contains "$action_yml" "FERRIS_SETUP_JOBS:" "action.yml wires jobs"
 assert_file_contains "$action_yml" "FERRIS_SETUP_REMOTE_EXEC:" "action.yml wires remote-execution"
+assert_file_contains "$action_yml" 'FERRIS_SETUP_REMOTE_DOWNLOADER: ${{ inputs.remote-downloader }}' "action.yml wires remote-downloader"
 assert_file_contains "$action_yml" 'FERRIS_SETUP_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}' "action.yml wires pr head sha"
 
 awk '
@@ -495,6 +644,7 @@ awk '
   /^  remote-download-outputs:$/ { block="remote-download-outputs"; next }
   /^  jobs:$/ { block="jobs"; next }
   /^  remote-execution:$/ { block="remote-execution"; next }
+  /^  remote-downloader:$/ { block="remote-downloader"; next }
   /^  [a-z]/ { block="" }
   block != "" && /^    default:/ {
     val=$2
@@ -508,6 +658,7 @@ awk '
     if (defaults["remote-execution"] != "false") exit 13
     if (defaults["remote-download-outputs"] != "minimal") exit 14
     if (defaults["jobs"] != "64") exit 15
+    if (defaults["remote-downloader"] != "false") exit 16
   }
 ' "$action_yml" || fail "action.yml input defaults mismatch"
 

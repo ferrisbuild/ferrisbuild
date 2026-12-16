@@ -1,6 +1,6 @@
 # GitHub Actions
 
-FerrisRBE ships two composite GitHub Actions:
+FerrisBuild ships two composite GitHub Actions:
 
 - `github/setup`: configures opt-in Bazel Build Event Service (BES), remote cache, and remote execution on GitHub-hosted runners using short-lived GitHub Actions OIDC tokens with zero stored secrets.
 - `github/prepare`: checks out a repository onto a warm ARC runner (restoring a CRIU warm Bazel server generation).
@@ -13,18 +13,19 @@ Add a `try-import` line to the repository's `.bazelrc`:
 try-import %workspace%/.bazelrc.ferris
 ```
 
-Each repository chooses which FerrisRBE features to enable through three boolean inputs (`"true"` or `"false"`):
+Each repository chooses which FerrisBuild features to enable through four boolean inputs (`"true"` or `"false"`):
 
 - `bes` (default `"true"`): writes `--bes_backend`, `--bes_instance_name`, `--bes_results_url`, `--bes_upload_mode=nowait_for_upload_complete`, and `--build_metadata` (using `github.event.pull_request.head.sha` as `COMMIT_SHA` on `pull_request` events), appends the filtered link to `$GITHUB_STEP_SUMMARY` (when `write-summary: true`), and sets `outputs.builds-url`.
 - `remote-cache` (default `"false"`): writes `--remote_cache`, `--remote_instance_name`, `--remote_download_minimal` (overridable via `remote-download-outputs: minimal|toplevel|all`), `--remote_cache_compression`, and `--jobs=64` (overridable via `jobs`, or `""` to keep Bazel's default). On 4-vCPU GitHub-hosted runners these defaults avoid serializing hundreds of uncompressed cache checks and intermediate downloads over 4 lanes while keeping local CPU-bound execution capped at host CPUs.
 - `remote-execution` (default `"false"`): writes `--remote_executor`; requires `remote-cache: true` (setting `remote-execution: true` without `remote-cache: true` fails with `::error::`).
+- `remote-downloader` (default `"false"`): writes `--experimental_remote_downloader` and `--experimental_remote_downloader_local_fallback`, so Bazel asks FerrisBuild for external downloads first and falls back to a direct HTTP download when the server declines one; requires `remote-cache: true` and a tenant whose policy allows the downloader.
 
-`--credential_helper` and `--credential_helper_cache_duration` are written whenever at least one of the three inputs is `"true"`. Setting all three to `"false"` writes an empty `.bazelrc.ferris` with `outputs.enabled=false` without requesting an OIDC token or downloading `ferris-cli`.
+`--credential_helper` and `--credential_helper_cache_duration` are written whenever at least one of `bes`, `remote-cache`, or `remote-execution` is `"true"`. Setting those three to `"false"` writes an empty `.bazelrc.ferris` with `outputs.enabled=false` without requesting an OIDC token or downloading `ferris-cli`.
 
 ### Example: BES only (default)
 
 ```yaml
-name: Bazel (FerrisRBE BES)
+name: Bazel (FerrisBuild BES)
 
 on:
   push:
@@ -41,7 +42,7 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - uses: ferrisbuild/ferrisrbe/github/setup@<version>
+      - uses: ferrisbuild/ferrisbuild/github/setup@<version>
         with:
           tenant: gh-example-repo
           version: <release-tag>
@@ -54,7 +55,7 @@ By default `grpc-endpoint` is `grpcs://app.ferris.build`, `bes-url` defaults to 
 ### Example: Remote cache + BES
 
 ```yaml
-      - uses: ferrisbuild/ferrisrbe/github/setup@<version>
+      - uses: ferrisbuild/ferrisbuild/github/setup@<version>
         with:
           tenant: gh-example-repo
           version: <release-tag>
@@ -62,10 +63,24 @@ By default `grpc-endpoint` is `grpcs://app.ferris.build`, `bes-url` defaults to 
           remote-cache: true
 ```
 
+### Example: Remote cache + remote downloader
+
+```yaml
+      - uses: ferrisbuild/ferrisbuild/github/setup@<version>
+        with:
+          tenant: gh-example-repo
+          version: <release-tag>
+          sha256: <archive-sha256>
+          remote-cache: true
+          remote-downloader: true
+```
+
+FerrisBuild only serves downloads that carry a `sha256` integrity and come from an allowed public host over `https://`; anything else is downloaded directly by Bazel through the local fallback. Bazel skips the remote downloader for artifacts already present in its repository cache, so the server sees fewer requests on runners that restore that cache.
+
 ### Example: Remote cache + remote execution + BES
 
 ```yaml
-      - uses: ferrisbuild/ferrisrbe/github/setup@<version>
+      - uses: ferrisbuild/ferrisbuild/github/setup@<version>
         with:
           tenant: gh-example-repo
           version: <release-tag>
@@ -76,6 +91,8 @@ By default `grpc-endpoint` is `grpcs://app.ferris.build`, `bes-url` defaults to 
 ```
 
 ### How authentication works
+
+Release archives are named `ferrisbuild-<version>-<os>-<arch>.tar.gz`. For older releases, `github/setup` falls back to the legacy `ferrisrbe-` name when `SHA256SUMS` has no FerrisBuild entry or, with an explicit `inputs.sha256`, only when the FerrisBuild download returns HTTP 404. Other HTTP errors do not trigger the fallback.
 
 1. `github/setup` verifies the downloaded `ferris-cli` archive against `inputs.sha256` (or the release's `SHA256SUMS`) and installs a small credential-helper wrapper in `$RUNNER_TEMP/ferris-bin/`.
 2. Bazel invokes the wrapper (`ferris-cli credential-helper get --github-oidc --audience <aud>`), which requests a short-lived RS256 JWT from `ACTIONS_ID_TOKEN_REQUEST_URL` using `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, caches it in `$RUNNER_TEMP` with mode `0600`, renews it proactively 60 seconds before `exp`, and returns a Bazel 8/9 credential helper JSON payload with an RFC 3339 `expires` field.
@@ -98,7 +115,7 @@ By default `grpc-endpoint` is `grpcs://app.ferris.build`, `bes-url` defaults to 
 
 ## Warm runners with `github/prepare` (ARC)
 
-A job on a warm runner (GitHub Actions Runner Controller, with the FerrisRBE
+A job on a warm runner (GitHub Actions Runner Controller, with the FerrisBuild
 runner image) uses `github/prepare` in place of `actions/checkout`.
 It is referenced remotely, by repository and version, because the job has no
 checkout yet for a local `./…` path to point into:
@@ -108,7 +125,7 @@ jobs:
   build:
     runs-on: ferris-arm64
     steps:
-      - uses: ferrisbuild/ferrisrbe/github/prepare@<version>
+      - uses: ferrisbuild/ferrisbuild/github/prepare@<version>
         with:
           job-type: build
       - run: bazel build //...
@@ -157,7 +174,7 @@ when `pr_role: "client"` is configured), release-tag pushes (`refs/tags/*` even
 when `allow_release_tags: true`), `public_bes: false` repositories, and every
 other HTTP route remain rejected with `403 Forbidden`.
 
-FerrisRBE redacts secret environment variables and URL userinfo in command
+FerrisBuild redacts secret environment variables and URL userinfo in command
 lines, options, and `WorkspaceStatus` events (including GitHub Actions runtime
 variables such as `ACTIONS_ID_TOKEN_REQUEST_URL`, `ACTIONS_RUNTIME_URL`, and
 `ACTIONS_CACHE_URL`). However, action `stdout` and `stderr` blobs published to

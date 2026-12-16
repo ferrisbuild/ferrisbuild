@@ -1,5 +1,5 @@
 //! `ferris-runner produce`: a central producer of warm generations
-//! (docs/ephemeral-runners.md). It keeps warm the profile FerrisRBE leases
+//! (docs/ephemeral-runners.md). It keeps warm the profile FerrisBuild leases
 //! it (`POST /api/warm-leases`) on a dm-thin volume mounted where the jobs
 //! keep their cache, and on every new commit of the default branch
 //! checkpoints the server, freezes the volume and pushes the snapshot as a
@@ -95,7 +95,7 @@ const SET_BY_REPLAY: &[&str] = &["GITLAB_CI", "HOME", "LOGNAME", "USER", TOKEN_F
 /// What a shell exports on its own, so a `tools/bazel` wrapper in bash puts
 /// it in the server's environment whatever the replay passed.
 const SET_BY_SHELL: &[&str] = &["OLDPWD", "PWD", "SHLVL", "_"];
-/// Names the file `ferris-runner get` reads the FerrisRBE token from, so the
+/// Names the file `ferris-runner get` reads the FerrisBuild token from, so the
 /// token is in no replay's environment.
 pub(crate) const TOKEN_FILE_VAR: &str = "FERRIS_CI_TOKEN_FILE";
 
@@ -110,7 +110,7 @@ const MOUNTED_CREDENTIAL_HELPER: &str = "/etc/rbe/rbe_credential_helper";
 /// dump under the default `30m`.
 const REPLAY_CREDENTIAL_CACHE_DURATION: &str = "10s";
 
-/// The credential helper the replays hand to Bazel for FerrisRBE's hosts:
+/// The credential helper the replays hand to Bazel for FerrisBuild's hosts:
 /// `FERRIS_CREDENTIAL_HELPER`, which must exist; else, with a token to give,
 /// this binary (`ferris-runner get`), which reads it from the file
 /// [`TOKEN_FILE_VAR`] names; else the mounted one; else none, which the
@@ -139,7 +139,7 @@ fn credential_helper(
         return Ok(Some(mounted.to_path_buf()));
     }
     eprintln!(
-        "ferris: no credential helper ({} absent, no FERRIS_CI_TOKEN): replays reach FerrisRBE without credentials",
+        "ferris: no credential helper ({} absent, no FERRIS_CI_TOKEN): replays reach FerrisBuild without credentials",
         mounted.display()
     );
     Ok(None)
@@ -1072,7 +1072,7 @@ impl Producer {
         Ok(!hits.is_empty())
     }
 
-    /// Writes the FerrisRBE token where `ferris-runner get` reads it for the
+    /// Writes the FerrisBuild token where `ferris-runner get` reads it for the
     /// replays, readable by the job user alone and outside the image.
     fn token_file(&self) -> Result<Option<PathBuf>> {
         use std::io::Write;

@@ -1,4 +1,4 @@
-//! `ferris-cli mcp`: a stdio MCP server that relays to FerrisRBE's public MCP.
+//! `ferris-cli mcp`: a stdio MCP server that relays to FerrisBuild's public MCP.
 //!
 //! MCP clients spawn it as a local server and speak newline-delimited
 //! JSON-RPC on its stdin and stdout. Each message is POSTed to the

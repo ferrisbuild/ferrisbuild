@@ -1,13 +1,13 @@
-# FerrisRBE: architecture, limits and ideas
+# FerrisBuild: architecture, limits and ideas
 
-November 2026. This describes FerrisRBE as it runs in production on the
+November 2026. This describes FerrisBuild as it runs in production on the
 cluster of Cosmos, the monorepo it grew in, and ends with what it does not do
 well today and the open questions, with the data behind them. The details of each piece are
 in the documents it links to; this one is the map.
 
 ## Summary
 
-FerrisRBE is a Remote Execution API server written in Rust (57,000 lines in
+FerrisBuild is a Remote Execution API server written in Rust (57,000 lines in
 `ferris-server`, `ferris-worker` and `ferris-runner`) that serves
 a single client, Bazel, from an EKS cluster in one zone. It does what any REAPI
 server does (CAS, Action Cache, remote execution, Remote Asset) and three
@@ -249,7 +249,7 @@ provisions them.
 
 ## At a glance
 
-| Area                       | How FerrisRBE does it                                                                            |
+| Area                       | How FerrisBuild does it                                                                            |
 | -------------------------- | ------------------------------------------------------------------------------------------------ |
 | Language and processes     | Rust; `ferris-server`, `ferris-worker`, `ferris-runner`                                          |
 | Shared state               | Per-replica disk + S3; k8s `Lease` for leadership                                                |
@@ -272,7 +272,7 @@ to spare and the variance is in sub-second actions); persistent workers wait
 on measuring the JVM startup cost in Kotlin and Javac, which are 17 % of
 remote CPU ([roadmap.md](roadmap.md)).
 
-What is central here is the warm plane: besides executing actions, FerrisRBE
+What is central here is the warm plane: besides executing actions, FerrisBuild
 optimizes analysis, which in a monorepo of 11,000 packages is what a CI job
 pays before its first action.
 
@@ -372,7 +372,7 @@ production numbers.
 | 14  | Infrastructure failures that break `main`      | Classify in the BES a `TestResult` that passes on retry and correlate it with node pressure; automatic retry in the runner on that signal            | Per-test history (`rbe_test_history`) crossed with node PSI                                                                        |
 | 15  | Pod startup per job                            | Persistent pods per job type that resume a server per job, or runners that recycle the pod with `exec` instead of a new one                          | The 19 s of startup and 10 s of cleanup per job in the traces                                                                      |
 
-What does not count as an idea: generalizing for other clients. FerrisRBE
+What does not count as an idea: generalizing for other clients. FerrisBuild
 will only support Bazel, and every REAPI capability Bazel does not use stays
 out until it does.
 

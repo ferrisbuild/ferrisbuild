@@ -1,9 +1,9 @@
-//! Unprivileged Radicle CI broker over FerrisRBE's `/api/sandboxes` API
+//! Unprivileged Radicle CI broker over FerrisBuild's `/api/sandboxes` API
 //! ([`rbe_runner`]).
 //!
 //! Runs beside a Radicle CI node and subscribes to the node's events on its
 //! control socket. When the node fetches a new revision of a patch of a
-//! configured repository, it runs each of the repository's jobs as a FerrisRBE
+//! configured repository, it runs each of the repository's jobs as a FerrisBuild
 //! sandbox run on the revision's head, fetched from the node's git-daemon,
 //! waits for them and comments the outcome on that revision with the node's
 //! identity (`rad patch comment`).

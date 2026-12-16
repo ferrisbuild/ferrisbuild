@@ -1,4 +1,4 @@
-//! Prometheus metrics of the FerrisRBE server, exported at `/metrics`.
+//! Prometheus metrics of the FerrisBuild server, exported at `/metrics`.
 //!
 //! Metric names and label sets are part of the operational contract
 //! (dashboards and alerts query them) and change only deliberately.

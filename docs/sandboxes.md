@@ -1,7 +1,7 @@
 # Sandboxes de agentes y ejecuciones de CI
 
 Un harness de agente (`tools/coder`) o un adaptador de CI (`ferris-ci`,
-`ferris-runner`) pide a FerrisRBE un sandbox: un pod efímero en un nodo de CI
+`ferris-runner`) pide a FerrisBuild un sandbox: un pod efímero en un nodo de CI
 que carga la imagen caliente de un job (`ferris-runner job-warm`) y arranca con
 el servidor de Bazel ya restaurado por CRIU. En un nodo de CI con la imagen
 precargada, el pod arranca en ~1 s y `job-warm` tarda 3–4 s, de modo que el

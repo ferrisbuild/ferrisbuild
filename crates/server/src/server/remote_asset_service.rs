@@ -770,7 +770,7 @@ pub fn uri_host(uri: &str) -> Option<String> {
 /// The URL and headers to fetch `uri` with. A loopback `/proxy/` URI is
 /// unwrapped to its upstream and loses its headers: Bazel attaches them for
 /// the host it was given, this server, so they carry the credential helper's
-/// token for FerrisRBE and must never reach the upstream.
+/// token for FerrisBuild and must never reach the upstream.
 fn upstream_request(uri: &str, headers: &HeaderMap) -> (String, HeaderMap) {
     let upstream = unwrap_loopback_uri(uri);
     if upstream == uri {

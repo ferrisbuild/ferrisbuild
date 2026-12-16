@@ -1,6 +1,6 @@
 # Multi-tenancy
 
-One FerrisRBE deployment can serve organizations that must not see each
+One FerrisBuild deployment can serve organizations that must not see each
 other's work. A tenant is a group of the OIDC issuer ([oidc.md](oidc.md));
 every gRPC call and HTTP request acts for one tenant of its caller, and an
 operator role sees them all. Off by default: without `FERRIS_TENANT_GROUP_PREFIX`

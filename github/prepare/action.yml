@@ -1,4 +1,4 @@
-# FerrisRBE prepare: in place of actions/checkout on a warm runner (GitHub ARC with the FerrisRBE runner image).
+# FerrisBuild prepare: in place of actions/checkout on a warm runner (GitHub ARC with the FerrisBuild runner image).
 # When the privileged warm-helper sidecar socket (/run/ferris-warm/restore.sock) is present, it requests a one-shot
 # restore via `ferris-runner warm-restore` without sudo. Otherwise, when the runner image sets FERRIS_API_URL, it
 # falls back to `sudo -E ferris-runner job-warm`. Finally it checks the commit out in $GITHUB_WORKSPACE with
@@ -6,7 +6,7 @@
 # if the warm-up names another, the step fails rather than let Bazel start cold without saying so.
 # Inputs: job-type is the warm server type (FERRIS_JOB_TYPE of the GitLab runners), empty for a cold checkout; token
 # fetches the commit, read by a credential helper and never written to .git/config.
-name: FerrisRBE prepare
+name: FerrisBuild prepare
 description: Checks the job out where its warm Bazel server analyzed it.
 inputs:
   job-type:

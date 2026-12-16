@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The Bazel client of remote-apis-testing against a local FerrisRBE started here; what CI runs.
-# Usage: bazel run @ferrisrbe//conformance:ci -- [bazel args...]
+# The Bazel client of remote-apis-testing against a local FerrisBuild started here; what CI runs.
+# Usage: bazel run @ferrisbuild//conformance:ci -- [bazel args...]
 set -euo pipefail
 
 module="${BUILD_WORKSPACE_DIRECTORY:?run through bazel run}"
@@ -9,7 +9,7 @@ server_bin="$1"
 worker_bin="$2"
 shift 2
 http_port="${FERRIS_LOCAL_HTTP_PORT:-8088}"
-state="${FERRIS_LOCAL_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisrbe-local}"
+state="${FERRIS_LOCAL_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisbuild-local}"
 
 worker_image="$(bash "$module/conformance/run.sh" worker-image)"
 
@@ -27,7 +27,7 @@ stop() {
   if [[ "$status" -ne 0 && -f "$state/server.log" ]]; then
     tail -50 "$state/server.log" >&2
   fi
-  podman rm -f ferrisrbe-local-worker >/dev/null 2>&1 || true
+  podman rm -f ferrisbuild-local-worker >/dev/null 2>&1 || true
   kill -- "-$up_pid" 2>/dev/null || true
   exit "$status"
 }

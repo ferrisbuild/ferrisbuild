@@ -1,6 +1,6 @@
 # Dependency Graph Viewer
 
-FerrisRBE includes an integrated Bazel dependency graph viewer at `/graph`.
+FerrisBuild includes an integrated Bazel dependency graph viewer at `/graph`.
 It lets developers explore target dependencies and Bzlmod module graphs one
 layer at a time and rank target and source-file hotspots by transitive
 dependents and 6-month commit churn, without adding any database or storing
@@ -75,7 +75,7 @@ ferris-cli graph publish --dry-run
 | `--workspace <name>` | auto from `MODULE.bazel` or dir | Workspace slug (`[a-z0-9][a-z0-9._-]{0,62}`) |
 | `--dir <path>` | `.` | Path to the Bazel checkout |
 | `--bazel <bin>` | `bazelisk` in `PATH`, else `bazel` | Bazel executable to invoke |
-| `--api-url <url>` | `FERRIS_API_URL`, `FERRIS_MCP_URL`, or `~/.ferris/config.json` | FerrisRBE HTTP base URL |
+| `--api-url <url>` | `FERRIS_API_URL`, `FERRIS_MCP_URL`, or `~/.ferris/config.json` | FerrisBuild HTTP base URL |
 | `--tenant <name>` | caller default | Explicit tenant namespace for multi-tenant callers |
 | `--since <spec>` | `6 months ago` | `git log --since` window for commit churn |
 | `--no-git` | `false` | Skip `git log` extraction |

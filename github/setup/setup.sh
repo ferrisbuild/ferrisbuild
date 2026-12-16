@@ -2,13 +2,14 @@
 set -euo pipefail
 
 if [[ "${GITHUB_EVENT_NAME:-}" == "pull_request_target" ]]; then
-  echo "::error::ferrisrbe/github/setup refuses pull_request_target workflows"
+  echo "::error::ferrisbuild/github/setup refuses pull_request_target workflows"
   exit 1
 fi
 
 bes="${FERRIS_SETUP_BES-true}"
 remote_cache="${FERRIS_SETUP_REMOTE_CACHE-false}"
 remote_exec="${FERRIS_SETUP_REMOTE_EXEC-false}"
+remote_downloader="${FERRIS_SETUP_REMOTE_DOWNLOADER-false}"
 write_summary="${FERRIS_SETUP_WRITE_SUMMARY-true}"
 remote_download_outputs="${FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS-minimal}"
 jobs="${FERRIS_SETUP_JOBS-64}"
@@ -25,6 +26,7 @@ validate_bool() {
 validate_bool "bes" "$bes"
 validate_bool "remote-cache" "$remote_cache"
 validate_bool "remote-execution" "$remote_exec"
+validate_bool "remote-downloader" "$remote_downloader"
 validate_bool "write-summary" "$write_summary"
 
 case "$remote_download_outputs" in
@@ -42,6 +44,11 @@ fi
 
 if [[ "$remote_exec" == "true" && "$remote_cache" != "true" ]]; then
   echo "::error::remote-execution requires remote-cache to be enabled (set remote-cache: true)"
+  exit 1
+fi
+
+if [[ "$remote_downloader" == "true" && "$remote_cache" != "true" ]]; then
+  echo "::error::remote-downloader requires remote-cache to be enabled (set remote-cache: true)"
   exit 1
 fi
 
@@ -88,12 +95,12 @@ if [[ "$bes" == "false" && "$remote_cache" == "false" && "$remote_exec" == "fals
   echo "enabled=false" >> "$GITHUB_OUTPUT"
   echo "bazelrc=$bazelrc" >> "$GITHUB_OUTPUT"
   echo "builds-url=" >> "$GITHUB_OUTPUT"
-  echo "::notice::FerrisRBE disabled (bes, remote-cache, and remote-execution are all false)"
+  echo "::notice::FerrisBuild disabled (bes, remote-cache, and remote-execution are all false)"
   exit 0
 fi
 
 if [[ -z "$grpc_endpoint" ]]; then
-  echo "::error::grpc-endpoint is required when FerrisRBE is enabled"
+  echo "::error::grpc-endpoint is required when FerrisBuild is enabled"
   exit 1
 fi
 
@@ -102,7 +109,7 @@ if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_T
   echo "enabled=false" >> "$GITHUB_OUTPUT"
   echo "bazelrc=$bazelrc" >> "$GITHUB_OUTPUT"
   echo "builds-url=" >> "$GITHUB_OUTPUT"
-  echo "::notice::GitHub OIDC token is unavailable (for example on a fork PR); running locally without FerrisRBE"
+  echo "::notice::GitHub OIDC token is unavailable (for example on a fork PR); running locally without FerrisBuild"
   exit 0
 fi
 
@@ -140,20 +147,37 @@ else
       ;;
   esac
   ver="${FERRIS_SETUP_VERSION#v}"
-  archive="ferrisrbe-${ver}-${os}-${arch}.tar.gz"
-  base_url="${FERRIS_SETUP_RELEASE_BASE_URL:-https://github.com/${FERRIS_SETUP_RELEASE_REPO:-ferrisbuild/ferrisrbe}/releases/download/${FERRIS_SETUP_VERSION}}"
+  primary_archive="ferrisbuild-${ver}-${os}-${arch}.tar.gz"
+  legacy_archive="ferrisrbe-${ver}-${os}-${arch}.tar.gz"
+  base_url="${FERRIS_SETUP_RELEASE_BASE_URL:-https://github.com/${FERRIS_SETUP_RELEASE_REPO:-ferrisbuild/ferrisbuild}/releases/download/${FERRIS_SETUP_VERSION}}"
   dl_dir="${temp_root}/ferris-download"
   mkdir -p "$dl_dir"
-  curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${archive}" -o "${dl_dir}/${archive}"
   if [[ -n "${FERRIS_SETUP_SHA256:-}" ]]; then
     expected_sha="$FERRIS_SETUP_SHA256"
-  else
-    curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS" -o "${dl_dir}/SHA256SUMS"
-    expected_sha="$(awk -v file="$archive" '$2 == file || $2 == ("./" file) { print $1; exit }' "${dl_dir}/SHA256SUMS")"
-    if [[ -z "$expected_sha" ]]; then
-      echo "::error::SHA256SUMS did not contain an entry for ${archive}"
+    http_code="$(curl -sSL --retry 3 --retry-delay 2 --retry-connrefused -w '%{http_code}' -o "${dl_dir}/${primary_archive}" "${base_url}/${primary_archive}")"
+    if [[ "$http_code" == "200" ]]; then
+      archive="$primary_archive"
+    elif [[ "$http_code" == "404" ]]; then
+      rm -f "${dl_dir}/${primary_archive}"
+      archive="$legacy_archive"
+      curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${archive}" -o "${dl_dir}/${archive}"
+    else
+      echo "::error::download of ${primary_archive} failed with HTTP ${http_code}"
       exit 1
     fi
+  else
+    curl -fsSL --retry 3 --retry-delay 2 "${base_url}/SHA256SUMS" -o "${dl_dir}/SHA256SUMS"
+    expected_sha="$(awk -v file="$primary_archive" '$2 == file || $2 == ("./" file) { print $1; exit }' "${dl_dir}/SHA256SUMS")"
+    archive="$primary_archive"
+    if [[ -z "$expected_sha" ]]; then
+      archive="$legacy_archive"
+      expected_sha="$(awk -v file="$archive" '$2 == file || $2 == ("./" file) { print $1; exit }' "${dl_dir}/SHA256SUMS")"
+    fi
+    if [[ -z "$expected_sha" ]]; then
+      echo "::error::SHA256SUMS did not contain an entry for ${primary_archive} or ${legacy_archive}"
+      exit 1
+    fi
+    curl -fsSL --retry 3 --retry-delay 2 "${base_url}/${archive}" -o "${dl_dir}/${archive}"
   fi
   expected_sha="$(printf '%s' "$expected_sha" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
   if command -v sha256sum >/dev/null 2>&1; then
@@ -208,6 +232,10 @@ fi
   if [[ "$remote_exec" == "true" ]]; then
     printf 'common --remote_executor=%s\n' "$grpc_endpoint"
   fi
+  if [[ "$remote_downloader" == "true" ]]; then
+    printf 'common --experimental_remote_downloader=%s\n' "$grpc_endpoint"
+    printf 'common --experimental_remote_downloader_local_fallback\n'
+  fi
   if [[ "$bes" == "true" ]]; then
     bes_base="${bes_url%/}"
     branch_name="${GITHUB_HEAD_REF:-${GITHUB_REF_NAME:-}}"
@@ -259,7 +287,7 @@ if [[ "$bes" == "true" ]]; then
     builds_url="${builds_url}&commit=${commit_sha}"
   fi
   if [[ "$write_summary" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
-    printf '### FerrisRBE builds\n\n- [View builds for `%s` on `%s`](%s)\n' \
+    printf '### FerrisBuild builds\n\n- [View builds for `%s` on `%s`](%s)\n' \
       "$FERRIS_SETUP_TENANT" "${commit_sha:-HEAD}" "$builds_url" >> "$GITHUB_STEP_SUMMARY"
   fi
 fi

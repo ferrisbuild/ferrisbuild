@@ -1,4 +1,4 @@
-# FerrisRBE Helm chart
+# FerrisBuild Helm chart
 
 The server (a StatefulSet whose replicas elect a leader over a `Lease`), a
 worker Deployment, their Services and the namespace Role the election needs;
@@ -7,7 +7,7 @@ the prefetch, and the sandboxes' pod template. The installation guide, with
 what the cluster and the CI need, is [install.md](../docs/install.md).
 
 ```bash
-helm install ferrisrbe chart -n ferris --create-namespace \
+helm install ferrisbuild chart -n ferris --create-namespace \
   --set s3.bucket=my-bucket --set s3.region=eu-west-1
 ```
 
@@ -16,18 +16,18 @@ and checks a remote build, the tokens, a leader change and the cache.
 
 ## What gets created
 
-With the release `ferrisrbe` (other names get a `-ferrisrbe` suffix unless
+With the release `ferrisbuild` (other names get a `-ferrisbuild` suffix unless
 they contain it):
 
 | Object                       | Purpose                                                        |
 | ---------------------------- | -------------------------------------------------------------- |
-| StatefulSet `ferrisrbe`      | The server, `/data` on a volume per replica                    |
-| Service `ferrisrbe`          | gRPC 9094 and HTTP 8080 of the leader: Bazel and the UI use it |
-| Service `ferrisrbe-data`     | gRPC of every Ready replica: the workers' CAS                  |
-| Service `ferrisrbe-peers`    | Headless, the StatefulSet's                                    |
-| Deployment `ferrisrbe-worker`| Runs actions                                                   |
-| Role `ferrisrbe-leader`      | `leases` (create, and get/update of its own) and `pods` (get, list, patch: the leader labels itself `role=leader`) |
-| Secret `ferrisrbe-tokens`    | `client`, `worker` and `readonly` tokens, made up at install when `auth.existingSecret` is empty, kept on upgrade and uninstall |
+| StatefulSet `ferrisbuild`      | The server, `/data` on a volume per replica                    |
+| Service `ferrisbuild`          | gRPC 9094 and HTTP 8080 of the leader: Bazel and the UI use it |
+| Service `ferrisbuild-data`     | gRPC of every Ready replica: the workers' CAS                  |
+| Service `ferrisbuild-peers`    | Headless, the StatefulSet's                                    |
+| Deployment `ferrisbuild-worker`| Runs actions                                                   |
+| Role `ferrisbuild-leader`      | `leases` (create, and get/update of its own) and `pods` (get, list, patch: the leader labels itself `role=leader`) |
+| Secret `ferrisbuild-tokens`    | `client`, `worker` and `readonly` tokens, made up at install when `auth.existingSecret` is empty, kept on upgrade and uninstall |
 
 Bazel points at the leader Service:
 
@@ -106,7 +106,7 @@ them, and the cluster's autoscaler their nodes. A node that joins with the
 autoscaler that removes nodes may remove warm ones, which costs the next job
 on a new node its prefetch. Cosmos runs its own scaler for that
 (`tools/scaler`: GitLab's job queue and EKS managed node groups, keeping
-prefetched nodes on scale-down); it is not part of FerrisRBE and the chart
+prefetched nodes on scale-down); it is not part of FerrisBuild and the chart
 does not need it.
 
 ## Warm images

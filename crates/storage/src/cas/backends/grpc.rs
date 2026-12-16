@@ -799,7 +799,7 @@ mod tests {
     }
 
     /// A CAS that answers a blob that does not match its digest as
-    /// FerrisRBE does: `INVALID_ARGUMENT` for that blob, in a batch that
+    /// FerrisBuild does: `INVALID_ARGUMENT` for that blob, in a batch that
     /// succeeds.
     struct VerifyingCas(Arc<dyn CasBackend>);
 

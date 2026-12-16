@@ -1,6 +1,6 @@
 # REAPI support
 
-What FerrisRBE implements of the Remote Execution API v2 and the Remote
+What FerrisBuild implements of the Remote Execution API v2 and the Remote
 Asset API, and how it behaves where the spec leaves the choice to the
 server. [`conformance/`](../conformance/README.md) checks it against the
 Bazel 9.2 client of remote-apis-testing.

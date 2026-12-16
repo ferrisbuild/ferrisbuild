@@ -1,4 +1,4 @@
-//! Typed HTTP client for FerrisRBE's `/api/sandboxes` API.
+//! Typed HTTP client for FerrisBuild's `/api/sandboxes` API.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -243,7 +243,7 @@ pub struct LogChunk {
 
 /// Live byte stream returned by [`SandboxClient::follow_log`].
 pub type LogStream = Pin<Box<dyn Stream<Item = anyhow::Result<Bytes>> + Send>>;
-/// Client for FerrisRBE's `/api/sandboxes` HTTP API with concurrency control,
+/// Client for FerrisBuild's `/api/sandboxes` HTTP API with concurrency control,
 /// `429`/outage backoff, live log streaming, and authentication.
 pub struct SandboxClient {
     http: reqwest::Client,

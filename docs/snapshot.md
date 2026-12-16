@@ -11,7 +11,7 @@ The binary has three layers, each built on the one below:
 | Layer        | Commands                                                        | What it does                                                                 |
 | ------------ | --------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | Bazel server | `checkpoint`, `resume`, `unpack`, `reserve-pids`                | dump a running server with CRIU and bring it back over the same files        |
-| Storage      | `volume setup\|freeze\|drop\|trim\|destroy`, `image push\|pull` | keep those files on dm-thin volumes and in the FerrisRBE CAS as block images |
+| Storage      | `volume setup\|freeze\|drop\|trim\|destroy`, `image push\|pull` | keep those files on dm-thin volumes and in the FerrisBuild CAS as block images |
 | CI           | `produce`, `produce --once`, `prefetch`, `job-warm`             | the producers that keep servers warm and the job pods' warm-up               |
 
 The design, the measurements behind it and its history are in
@@ -20,7 +20,7 @@ binary does and how to operate it.
 
 ```mermaid
 flowchart LR
-  subgraph rbe[FerrisRBE]
+  subgraph rbe[FerrisBuild]
     bes[BES: CI builds] --> profiles[warm profiles]
     profiles --> leases["POST /api/warm-leases"]
     cas[(CAS + S3: block images)]
@@ -249,7 +249,7 @@ never shrinks the file.
 
 ## Block images in the CAS
 
-`image push` keeps a volume in FerrisRBE itself, without a bucket of its own.
+`image push` keeps a volume in FerrisBuild itself, without a bucket of its own.
 `e2image -ra` copies the used blocks into a sparse file, cut into 64 MiB
 chunks at fixed offsets; each chunk holding data is compressed and stored in
 the CAS unless it is already there. A block nobody wrote since the last
@@ -316,7 +316,7 @@ In cosmos the central images come from the leader's producer Jobs and
 the long-running producer below is what each round repeats once, and what
 the StatefulSet `ferris-producer` ran until the Jobs replaced it.
 
-The long-running producer keeps warm the profiles FerrisRBE learns
+The long-running producer keeps warm the profiles FerrisBuild learns
 from the CI builds of the last day (`GET /api/warm-profiles`, MCP tool
 `rbe_warm_profiles`): groups of jobs that one server can serve. Each pod
 leases one profile and publishes an image of it on every new commit of the
@@ -377,7 +377,7 @@ orphans daemonized Bazel servers leave.
 ## Stateless rounds: `ferris-runner produce --once`
 
 One round of a producer that keeps nothing between rounds, for pods that go
-away after it (the `rbe-snapshot` pool FerrisRBE sizes). It takes the same
+away after it (the `rbe-snapshot` pool FerrisBuild sizes). It takes the same
 environment as `produce`.
 
 1. Lease a profile.
@@ -538,7 +538,7 @@ Every warm-up adds to `ferris_job_warmups_total` and
 | `FERRIS_INSTANCE`                     | `image`, `produce`, `job-warm` | empty                                                                                        | REAPI instance name                                                                                                                                            |
 | `FERRIS_API_URL`                      | `image pull`                   |                                                                                              | HTTP API; chunks then come straight from S3 (`job-warm` uses `FERRIS_API_URL`)                                                                                 |
 | `FERRIS_CI_TOKEN`                     | `produce`, `job-warm`          |                                                                                              | bearer token of `/api/warm-leases` and `/api/warm-images`                                                                                                      |
-| `FERRIS_API_URL`                      | producers, `job-warm`          | required by `produce`                                                                        | FerrisRBE HTTP API for leases and images                                                                                                                       |
+| `FERRIS_API_URL`                      | producers, `job-warm`          | required by `produce`                                                                        | FerrisBuild HTTP API for leases and images                                                                                                                       |
 | `FERRIS_ORIGINS`                      | `produce`                      | required                                                                                     | repositories the producer may clone                                                                                                                            |
 | `POD_NAME`                            | `produce`                      | required                                                                                     | producer identity; the ordinal comes from the pod name                                                                                                         |
 | `FERRIS_DIR`                          | producers                      | `/var/lib/ferris`                                                                            | the producers' volumes and state                                                                                                                               |
@@ -625,7 +625,7 @@ the end of its CRIU log.
 | `local/ephemeral/volume_e2e.sh`   | a snapshot keeps the inodes and ctimes Bazel compares; a mounted snapshot stays; `destroy` leaves nothing                                                                                                                         |
 | `local/ephemeral/snapshot_e2e.sh` | checkpoint (with `--watchfs`), unpack and resume in a fresh PID namespace: 0 packages loaded, and a BUILD file changed after the resume is seen                                                                                                                                                         |
 | `local/ephemeral/pids_e2e.sh`     | a server restored before the floor is written starts threads at low TIDs, `checkpoint` refuses it, and its dump (criu alone) fails with -17 where one is taken; `resume` keeps every thread above 2^20 and the next dump restores over 50 live processes                 |
-| `local/ephemeral/produce_e2e.sh`  | against a local FerrisRBE: a profile from five CI-like builds, `produce` publishes it, `job-warm` pulls and resumes it with 0 packages loaded                                                                                     |
+| `local/ephemeral/produce_e2e.sh`  | against a local FerrisBuild: a profile from five CI-like builds, `produce` publishes it, `job-warm` pulls and resumes it with 0 packages loaded                                                                                     |
 | `local/ephemeral/once_e2e.sh`     | `produce --once` warms cold and publishes, only announces at the same commit, after a new commit resumes from `warm/<profile>/latest` and uploads fewer chunks than the image holds; `job-warm` resumes it with 0 packages loaded for a client dropped as a sandbox drops it (podman, no capabilities, `no_new_privs`) |
 
 `local/ephemeral/watchfs_run.sh` (manual, root podman) dumps a server with

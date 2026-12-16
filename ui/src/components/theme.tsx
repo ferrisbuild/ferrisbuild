@@ -10,7 +10,8 @@ import {
 
 export type Theme = "light" | "dark" | "system";
 
-const STORAGE_KEY = "ferrisrbe-theme";
+const STORAGE_KEY = "ferrisbuild-theme";
+const LEGACY_STORAGE_KEY = "ferrisrbe-theme";
 const DARK_QUERY = "(prefers-color-scheme: dark)";
 
 const ThemeContext = createContext<{
@@ -18,9 +19,21 @@ const ThemeContext = createContext<{
   setTheme: (theme: Theme) => void;
 }>({ theme: "system", setTheme: () => {} });
 
-function storedTheme(): Theme {
-  const value = localStorage.getItem(STORAGE_KEY);
+export function readStoredTheme(
+  storage: Pick<Storage, "getItem"> = localStorage,
+): Theme {
+  const value =
+    storage.getItem(STORAGE_KEY) ?? storage.getItem(LEGACY_STORAGE_KEY);
   return value === "light" || value === "dark" ? value : "system";
+}
+
+export function writeStoredTheme(
+  next: Theme,
+  storage: Pick<Storage, "setItem" | "removeItem"> = localStorage,
+): void {
+  storage.removeItem(LEGACY_STORAGE_KEY);
+  if (next === "system") storage.removeItem(STORAGE_KEY);
+  else storage.setItem(STORAGE_KEY, next);
 }
 
 /**
@@ -28,7 +41,7 @@ function storedTheme(): Theme {
  * OS setting while the choice is "system".
  */
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
-  const [theme, setThemeState] = useState<Theme>(storedTheme);
+  const [theme, setThemeState] = useState<Theme>(() => readStoredTheme());
 
   useEffect(() => {
     const media = window.matchMedia(DARK_QUERY);
@@ -42,8 +55,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
   }, [theme]);
 
   const setTheme = (next: Theme) => {
-    if (next === "system") localStorage.removeItem(STORAGE_KEY);
-    else localStorage.setItem(STORAGE_KEY, next);
+    writeStoredTheme(next);
     setThemeState(next);
   };
 

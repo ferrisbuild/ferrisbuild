@@ -1,4 +1,4 @@
-//! Embedded MCP server exposing FerrisRBE build data as tools.
+//! Embedded MCP server exposing FerrisBuild build data as tools.
 //!
 //! Tools run in-process against `BesStorage`, `WorkerRegistry` and `Metrics`
 //! — no HTTP hop, no gRPC. Mounted at `/mcp` as a stateless streamable-HTTP
@@ -776,10 +776,10 @@ impl ServerHandler for BesMcp {
     fn get_info(&self) -> ServerConfig {
         let mut info = InitializeResult::new(ServerCapabilities::builder().enable_tools().build());
         info.server_info =
-            Implementation::new("ferrisrbe-build-results", env!("CARGO_PKG_VERSION"))
-                .with_title("FerrisRBE build results");
+            Implementation::new("ferrisbuild-build-results", env!("CARGO_PKG_VERSION"))
+                .with_title("FerrisBuild build results");
         info.instructions = Some(
-            "Read-only build data from this FerrisRBE server. Builds are addressed by the \
+            "Read-only build data from this FerrisBuild server. Builds are addressed by the \
              invocation id Bazel prints (a UUID); resolve one from rbe_builds if you only have a \
              time window. The list tools (rbe_builds, rbe_targets, rbe_tests, rbe_externals) and \
              the per-build and per-label ones (rbe_build_events, rbe_build_targets, \

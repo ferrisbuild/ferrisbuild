@@ -1,4 +1,4 @@
-//! Unprivileged CI run engine over FerrisRBE's `/api/sandboxes` HTTP API.
+//! Unprivileged CI run engine over FerrisBuild's `/api/sandboxes` HTTP API.
 //!
 //! Provides typed authentication ([`Auth`]), sandbox API client with live log
 //! consumption ([`SandboxClient`], [`LogChunk`], [`LogStream`]), streaming

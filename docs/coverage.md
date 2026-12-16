@@ -52,7 +52,7 @@ bazel run //tools/coverage:summary -- \
 
   Comparisons between steps use the same machine and command.
 - `rbe:conformance`, `rbe:snapshot-e2e` and the scripts under `local/` run real
-  Bazel builds and CRIU against a local FerrisRBE. They are not measured here:
+  Bazel builds and CRIU against a local FerrisBuild. They are not measured here:
   what they cover on top of these numbers comes in step 2.
 - Bazel's lcov merger drops about 14 `DA:` lines per e2e run whose counts
   `llvm-cov` reports wrapped below zero (`18446744073709…`), from profiles

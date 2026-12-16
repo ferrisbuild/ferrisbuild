@@ -10,13 +10,13 @@ source "$here/../workspace.sh"
 repo=$ferris_workspace
 # Built on this machine; build:macos's Apple cc toolchain leaves ring's C objects out of the link.
 bzl() { (cd "$repo" && COSMOS_REMOTE=off bazel "$1" --noenable_platform_specific_config "${@:2}"); }
-state="${FERRIS_TENANCY_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisrbe-tenancy}"
+state="${FERRIS_TENANCY_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisbuild-tenancy}"
 kc_home="${KEYCLOAK_HOME:-$repo/.keycloak/run}"
 kc_port=18180
 grpc_port=19794
 http_port=18788
-worker=ferrisrbe-tenancy-worker
-acme_worker=ferrisrbe-tenancy-acme-worker
+worker=ferrisbuild-tenancy-worker
+acme_worker=ferrisbuild-tenancy-acme-worker
 realm_url="http://localhost:$kc_port/realms/ferris-test"
 # A CONTAINERS_CONF from bazel_env points podman at a file of another checkout.
 unset CONTAINERS_CONF

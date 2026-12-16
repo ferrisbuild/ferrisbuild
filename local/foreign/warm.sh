@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Warms a foreign Bazel repository end to end, with the network closed: FerrisRBE's server learns the profile of its CI builds, `snapshot
+# Warms a foreign Bazel repository end to end, with the network closed: FerrisBuild's server learns the profile of its CI builds, `snapshot
 # produce --once` warms and dumps it, `snapshot prefetch` takes the image onto the node and `snapshot job-warm` resumes it for a client
 # dropped as a sandbox drops it, RESUMES times. measure.sh must have cloned and fetched the repository first.
 # SCRIPT=inside_commits.sh compares a resumed server's actions with a fresh one's over COMMITS commits instead.

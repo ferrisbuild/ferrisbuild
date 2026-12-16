@@ -1,5 +1,5 @@
 #!/bin/bash
-# As root, against a local FerrisRBE: snapshot produce --once, a producer that keeps nothing between rounds, warms a profile cold and
+# As root, against a local FerrisBuild: snapshot produce --once, a producer that keeps nothing between rounds, warms a profile cold and
 # publishes it; a round at the same commit only announces it; a round after a new commit starts from the generation the leader serves (the first one), gets the
 # server back, publishes uploading only the chunks it changed; snapshot prefetch takes each image onto the node, the second one from the
 # chunks of the first; and snapshot job-warm resumes the prefetched image, pulling nothing, with 0 packages loaded for a

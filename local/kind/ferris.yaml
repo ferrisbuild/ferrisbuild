@@ -101,7 +101,7 @@ spec:
       terminationGracePeriodSeconds: 60
       containers:
       - name: rbe-cache
-        image: docker.io/ferrisrbe/server:latest
+        image: docker.io/ferrisbuild/ferris-server:latest
         imagePullPolicy: Never
         env:
         - {name: RUST_LOG, value: "info,rbe_server::server::byte_stream=warn,rbe_server::server::cas_service=warn,rbe_server::server::action_cache_service=warn,rbe_storage::cache=warn"}
@@ -144,7 +144,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
       - name: rbe-worker
-        image: docker.io/ferrisrbe/worker:latest
+        image: docker.io/ferrisbuild/ferris-worker:latest
         imagePullPolicy: Never
         env:
         - {name: RUST_LOG, value: info}

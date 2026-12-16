@@ -395,7 +395,7 @@ pub(crate) struct BazelrcSettings {
     /// the job's warm profile from; off when the repository's own setup
     /// already sends them (`FERRIS_JOB_METADATA=off`).
     pub(crate) metadata: bool,
-    /// FerrisRBE's hosts with the credential helper Bazel asks for their
+    /// FerrisBuild's hosts with the credential helper Bazel asks for their
     /// token; none when the runner already configures one
     /// (`FERRIS_JOB_CREDENTIALS=off`) or there is no token to give.
     pub(crate) credentials: Option<(Vec<String>, PathBuf)>,
@@ -771,7 +771,7 @@ path = "outside/any/override"
     }
 
     #[test]
-    fn credentials_go_to_ferrisrbes_hosts_only_with_a_token_to_give() {
+    fn credentials_go_to_ferrisbuilds_hosts_only_with_a_token_to_give() {
         let own = || Ok(PathBuf::from("/usr/local/bin/ferris-runner"));
         let with = |pairs: &'static [(&'static str, &'static str)]| {
             BazelrcSettings::from_lookup(env(pairs), own).unwrap()

@@ -1,4 +1,4 @@
-//! Local reverse proxy that carries a kubectl port-forward to FerrisRBE.
+//! Local reverse proxy that carries a kubectl port-forward to FerrisBuild.
 //!
 //! `connect` spawns `kubectl port-forward` against the in-cluster rbe-cache,
 //! with HTTP on an internal port and gRPC on `localhost:<grpc port>`, then
@@ -152,7 +152,7 @@ async fn wait_for_port(port: u16, timeout: Duration) -> anyhow::Result<()> {
 pub async fn connect(args: &[String]) -> anyhow::Result<()> {
     let args = parse_args(args)?;
     let mut tokens = store::load()?
-        .ok_or_else(|| anyhow::anyhow!("no FerrisRBE session: run ferris-cli login"))?;
+        .ok_or_else(|| anyhow::anyhow!("no FerrisBuild session: run ferris-cli login"))?;
     let config = OAuthConfig::of(&tokens);
     if tokens.expired() {
         tokens = oauth::refresh(&config, &tokens).await?;
@@ -210,9 +210,9 @@ pub async fn connect(args: &[String]) -> anyhow::Result<()> {
         .fallback(forward)
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", args.port)).await?;
-    println!("FerrisRBE (API + /mcp) en http://localhost:{}", args.port);
+    println!("FerrisBuild (API + /mcp) en http://localhost:{}", args.port);
     println!(
-        "FerrisRBE gRPC at grpc://localhost:{} (bazel build --config=remote-cache)",
+        "FerrisBuild gRPC at grpc://localhost:{} (bazel build --config=remote-cache)",
         args.grpc_port
     );
 

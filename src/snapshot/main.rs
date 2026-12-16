@@ -1,6 +1,6 @@
 //! `snapshot`: warm Bazel servers for CI. `checkpoint` and `resume` dump a
 //! running server with CRIU and bring it back over the same files; `image`
-//! keeps a volume holding them in the FerrisRBE CAS as a block image;
+//! keeps a volume holding them in the FerrisBuild CAS as a block image;
 //! `volume` drives the dm-thin volumes producers keep them on; `produce`
 //! and `job-warm` are the producers and the job pods' warm-up built on those.
 
@@ -51,7 +51,7 @@ USAGE:
   ferris-runner get           Bazel credential helper: FERRIS_CI_TOKEN as a bearer token
   ferris-runner prepare
       check the CI job out as its user, add its build metadata (FERRIS_JOB_METADATA=off skips them),
-      a credential helper for FerrisRBE's hosts (FERRIS_JOB_RBE_HOSTS or FERRIS_ENDPOINT's; FERRIS_JOB_CREDENTIALS=off skips it) and
+      a credential helper for FerrisBuild's hosts (FERRIS_JOB_RBE_HOSTS or FERRIS_ENDPOINT's; FERRIS_JOB_CREDENTIALS=off skips it) and
       --nowatchfs when due to FERRIS_JOB_BAZELRC (~/.bazelrc); prints the `cd` for eval \"$(ferris-runner prepare)\"
   ferris-runner prepare --print
       the CI job this environment describes (forge, profile, commit, ref, clone URL)
@@ -67,7 +67,7 @@ USAGE:
       it shares with an earlier pull at --base are copied from there, and
       --chunk-bytes asserts the manifest's chunk size
   ferris-runner produce [--chunk-bytes <N>]
-      central producer: keep warm the profile FerrisRBE leases it on a thin
+      central producer: keep warm the profile FerrisBuild leases it on a thin
       volume and push a block image of every new commit, 1 MiB chunks by
       default (env: POD_NAME, FERRIS_API_URL, FERRIS_ORIGINS, FERRIS_POOL_SIZE,
       FERRIS_CHUNK_BYTES, ...)
@@ -102,9 +102,9 @@ USAGE:
   ferris-runner volume destroy --dir <DIR> --pool <NAME> [--device <NAME>]... [<MOUNTPOINT>]
       unmount, remove the devices and the pool, delete its files
   ferris-runner radicle [--help]
-      unprivileged Radicle CI broker over FerrisRBE /api/sandboxes (non-root)
+      unprivileged Radicle CI broker over FerrisBuild /api/sandboxes (non-root)
   ferris-runner <gitlab|github> [--help]
-      unprivileged CI forge adapters over FerrisRBE /api/sandboxes (non-root)
+      unprivileged CI forge adapters over FerrisBuild /api/sandboxes (non-root)
 
   --scratch: CRIU works on the images in DIR (best in memory) and the output
   base keeps them compressed. --images: restore from the images `unpack` left
@@ -114,7 +114,7 @@ USAGE:
   a child.
 
 ENV:
-  FERRIS_ENDPOINT   gRPC endpoint of FerrisRBE (required by the commands that reach it)
+  FERRIS_ENDPOINT   gRPC endpoint of FerrisBuild (required by the commands that reach it)
   FERRIS_TOKEN      bearer token; FERRIS_TOKEN_ENV names another variable to read it from
   FERRIS_INSTANCE   REAPI instance name (default empty)
   FERRIS_API_URL    HTTP API of the server (e.g. https://rbe.example.com): image pull
@@ -136,7 +136,7 @@ impl Chunk {
     }
 }
 
-/// Waits between the attempts of a call to FerrisRBE that failed with what
+/// Waits between the attempts of a call to FerrisBuild that failed with what
 /// looks transient: about a minute in all, longer than a rolling update of
 /// rbe-cache takes to hand a connection to the other replica.
 const RETRY_DELAYS: [Duration; 6] = [
@@ -148,7 +148,7 @@ const RETRY_DELAYS: [Duration; 6] = [
     Duration::from_secs(30),
 ];
 
-/// Whether an error from FerrisRBE is worth another attempt: a connection
+/// Whether an error from FerrisBuild is worth another attempt: a connection
 /// that dropped or a server that was briefly away, not a missing blob or
 /// manifest, which a cold round expects.
 fn is_transient(error: &str) -> bool {
@@ -191,7 +191,7 @@ where
 /// back to.
 fn endpoint(configured: Option<String>) -> Result<String> {
     configured.context(
-        "FERRIS_ENDPOINT is not set: it names the gRPC endpoint of FerrisRBE, e.g. https://rbe-grpc.example.com",
+        "FERRIS_ENDPOINT is not set: it names the gRPC endpoint of FerrisBuild, e.g. https://rbe-grpc.example.com",
     )
 }
 
@@ -404,7 +404,7 @@ async fn run() -> Result<()> {
 
 /// `ferris-runner get`: Bazel's credential helper protocol, so the binary itself
 /// can be a replay's `--credential_helper`. The request on stdin is drained;
-/// every FerrisRBE host gets `FERRIS_CI_TOKEN` as a bearer token, or the
+/// every FerrisBuild host gets `FERRIS_CI_TOKEN` as a bearer token, or the
 /// content of the file `FERRIS_CI_TOKEN_FILE` names, or nothing when neither is
 /// set. When `FERRIS_CI_TOKEN_FILE` is set but cannot be read or is empty, it
 /// exits non-zero rather than returning `{}`, so Bazel never caches an empty

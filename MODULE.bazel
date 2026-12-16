@@ -1,5 +1,5 @@
 module(
-    name = "ferrisrbe",
+    name = "ferrisbuild",
     version = "0.0.0",
 )
 

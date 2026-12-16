@@ -12,7 +12,7 @@ A clear and concise description of what the bug is.
 
 **To Reproduce**
 Steps to reproduce the behavior:
-1. Deploy FerrisRBE version '...'
+1. Deploy FerrisBuild version '...'
 2. Configure Bazel with '...'
 3. Run command: `bazel build //... --config=remote`
 4. See error in worker logs / server logs / Bazel output
@@ -40,7 +40,7 @@ Paste relevant Bazel output here
 **Environment:**
  - OS (client): [e.g. macOS 14, Ubuntu 22.04]
  - Kubernetes version: [e.g. 1.28]
- - FerrisRBE version: [e.g. 0.1.0 or git commit]
+ - FerrisBuild version: [e.g. 0.1.0 or git commit]
  - Bazel version: [e.g. 7.4.0]
  - Deployment method: [e.g. Helm, kubectl, Podman Compose]
 

@@ -73,16 +73,16 @@ pub struct Config {
     pub socket: PathBuf,
     /// The `rad` executable, run with the node's `RAD_HOME`.
     pub rad: PathBuf,
-    /// FerrisRBE's HTTP API.
+    /// FerrisBuild's HTTP API.
     pub api: String,
-    /// Authentication for FerrisRBE's `/api/sandboxes` HTTP API.
+    /// Authentication for FerrisBuild's `/api/sandboxes` HTTP API.
     pub auth: Auth,
     /// Default sandbox pool for runs when neither job nor repository specifies one.
     pub pool: Option<String>,
     pub repos: HashMap<String, Repo>,
     /// How long a run may wait and run before the broker deletes it.
     pub timeouts: Timeouts,
-    /// How many runs the broker keeps at once: FerrisRBE's sandbox quota
+    /// How many runs the broker keeps at once: FerrisBuild's sandbox quota
     /// (`FERRIS_SANDBOX_MAX` / `FERRIS_SANDBOX_QUOTAS`) may also cap runs per
     /// owner or pool.
     pub max_runs: usize,

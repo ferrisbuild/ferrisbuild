@@ -1,6 +1,6 @@
 # Foreign repositories
 
-Whether FerrisRBE warms a Bazel repository that is not Cosmos's, measured on
+Whether FerrisBuild warms a Bazel repository that is not Cosmos's, measured on
 this machine.
 
 ```bash

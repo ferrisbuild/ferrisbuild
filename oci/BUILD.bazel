@@ -52,7 +52,7 @@ oci_image(
 oci_load(
     name = "server.amd64.image.load",
     image = ":server.amd64.image",
-    repo_tags = ["ferrisrbe/server:latest"],
+    repo_tags = ["ferrisbuild/ferris-server:latest"],
     visibility = ["//visibility:public"],
 )
 
@@ -97,7 +97,7 @@ oci_image(
 oci_load(
     name = "server.arm64.image.load",
     image = ":server.arm64.image",
-    repo_tags = ["ferrisrbe/server:latest"],
+    repo_tags = ["ferrisbuild/ferris-server:latest"],
     visibility = ["//visibility:public"],
 )
 
@@ -121,7 +121,7 @@ release_filegroup(
 oci_load(
     name = "server.amd64.image.release.load",
     image = ":server.amd64.image.release",
-    repo_tags = ["ferrisrbe/server:release-amd64"],
+    repo_tags = ["ferrisbuild/ferris-server:release-amd64"],
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )
@@ -194,7 +194,7 @@ oci_image(
 oci_load(
     name = "worker.amd64.image.load",
     image = ":worker.amd64.image",
-    repo_tags = ["ferrisrbe/worker:latest"],
+    repo_tags = ["ferrisbuild/ferris-worker:latest"],
     visibility = ["//visibility:public"],
 )
 
@@ -245,7 +245,7 @@ oci_image(
 oci_load(
     name = "worker.arm64.image.load",
     image = ":worker.arm64.image",
-    repo_tags = ["ferrisrbe/worker:latest"],
+    repo_tags = ["ferrisbuild/ferris-worker:latest"],
     visibility = ["//visibility:public"],
 )
 
@@ -269,7 +269,7 @@ release_filegroup(
 oci_load(
     name = "worker.amd64.image.release.load",
     image = ":worker.amd64.image.release",
-    repo_tags = ["ferrisrbe/worker:release-amd64"],
+    repo_tags = ["ferrisbuild/ferris-worker:release-amd64"],
     tags = ["manual"],
     visibility = ["//visibility:public"],
 )
@@ -325,7 +325,7 @@ oci_image(
 oci_load(
     name = "runner-client.amd64.image.load",
     image = ":runner-client.amd64.image",
-    repo_tags = ["ferrisrbe/runner-client:latest"],
+    repo_tags = ["ferrisbuild/ferris-runner-client:latest"],
     visibility = ["//visibility:public"],
 )
 
@@ -355,7 +355,7 @@ oci_image(
 oci_load(
     name = "runner-client.arm64.image.load",
     image = ":runner-client.arm64.image",
-    repo_tags = ["ferrisrbe/runner-client:latest"],
+    repo_tags = ["ferrisbuild/ferris-runner-client:latest"],
     visibility = ["//visibility:public"],
 )
 

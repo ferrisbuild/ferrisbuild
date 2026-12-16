@@ -1,5 +1,5 @@
 #!/bin/bash
-# As root, against a local FerrisRBE: CI builds make a warm profile, snapshot produce leases it, warms it on a thin volume and pushes
+# As root, against a local FerrisBuild: CI builds make a warm profile, snapshot produce leases it, warms it on a thin volume and pushes
 # a block image, and snapshot job-warm in a fresh namespace pulls that image and gets the server back with 0 packages loaded.
 # Usage: produce_e2e.sh <snapshot> <server>
 set -euo pipefail
@@ -124,7 +124,7 @@ unshare --pid --fork --mount --mount-proc bash -euo pipefail -c "
 leaked=$(grep -rlaE "ferris-leak-(git|other)-$id" "$e/central" "$e/job" 2> /dev/null | head -3 || true)
 [[ -z $leaked ]] || { echo "the producer's secrets are in the dump: $leaked"; exit 1; }
 if grep -rqaF "ferris-leak-ci-$id" "$e/central" 2> /dev/null; then
-  echo "the producer's FerrisRBE token is in the dump, as Bazel's credential cache keeps it"
+  echo "the producer's FerrisBuild token is in the dump, as Bazel's credential cache keeps it"
 fi
 if grep -q "discarding analysis cache" "$e/job.log"; then
   echo "the job's options differ from the replay's: $(grep "discarding analysis cache" "$e/job.log")"

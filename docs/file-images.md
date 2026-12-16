@@ -135,7 +135,7 @@ upstream as an option of `--unix_digest_hash_attribute_name`.
 
 ## The design
 
-1. **Image format.** An image is a REAPI `Tree` in FerrisRBE's CAS: every
+1. **Image format.** An image is a REAPI `Tree` in FerrisBuild's CAS: every
    directory, file digest, mode, mtime and symlink of the volume, the CRIU
    dump included as ordinary files. Files are CAS blobs, so dedup is by
    content across generations, profiles and nodes with no new storage code.

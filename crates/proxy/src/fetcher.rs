@@ -18,7 +18,7 @@ use crate::config::{is_private_ip, ProxyConfig};
 use crate::error::{ProxyError, ProxyResult};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const USER_AGENT: &str = concat!("FerrisRBE-proxy/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = concat!("FerrisBuild-proxy/", env!("CARGO_PKG_VERSION"));
 const MAX_REDIRECTS: usize = 10;
 
 /// A successful, streaming response from an origin server.

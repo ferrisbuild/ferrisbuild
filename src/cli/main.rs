@@ -1,4 +1,4 @@
-//! ferris-cli — OpenID Connect login and local access to a private FerrisRBE.
+//! ferris-cli — OpenID Connect login and local access to a private FerrisBuild.
 //!
 //! `login` runs the OAuth2 Authorization Code + PKCE loopback flow against
 //! the issuer and client in `FERRIS_OIDC_*` and persists tokens to
@@ -24,7 +24,7 @@ use anyhow::Context as _;
 use oauth::OAuthConfig;
 
 /// Help text printed by `help`, `--help`, `-h` and a bare invocation.
-const USAGE: &str = "ferris-cli — authenticated access to FerrisRBE
+const USAGE: &str = "ferris-cli — authenticated access to FerrisBuild
 
 USAGE:
   ferris-cli login             OAuth2 login (PKCE, loopback) against the OIDC issuer
@@ -53,7 +53,7 @@ CONNECT OPTIONS:
 REPORT OPTIONS:
   --input <PATH>          Actual neutral JSON window; skips the API
   --baseline <PATH>       Optional baseline neutral JSON window
-  --api-url <URL>         FerrisRBE base URL (default FERRIS_API_URL or FERRIS_MCP_URL)
+  --api-url <URL>         FerrisBuild base URL (default FERRIS_API_URL or FERRIS_MCP_URL)
   --start / --end <TIME>  RFC 3339 actual BES window (end exclusive)
   --node <N=S:C>          Nodegroup N with S node-seconds and C cold starts; repeatable
   --node-hourly-rate <N=R>  Override N's dollars per node-hour (exclusive with --node-cost)
@@ -64,7 +64,7 @@ REPORT OPTIONS:
 
 SCALE-TO-ZERO OPTIONS:
   --input <PATH>          Neutral JSON window; skips the BES API
-  --api-url <URL>         FerrisRBE base URL (default FERRIS_API_URL or FERRIS_MCP_URL)
+  --api-url <URL>         FerrisBuild base URL (default FERRIS_API_URL or FERRIS_MCP_URL)
   --start / --end <TIME>  RFC 3339 BES window (end exclusive)
   --node-hourly-rate <R>  Client's dollars per node-hour (required, greater than zero)
   --cold-start-seconds <S>  Node time and job wait per cold start (default 390)
@@ -131,7 +131,7 @@ async fn print_token(args: &[String]) -> anyhow::Result<()> {
 /// to expire or when `force_refresh` is set.
 async fn valid_access_token(force_refresh: bool) -> anyhow::Result<String> {
     let mut tokens = store::load()?
-        .ok_or_else(|| anyhow::anyhow!("no FerrisRBE session: run ferris-cli login"))?;
+        .ok_or_else(|| anyhow::anyhow!("no FerrisBuild session: run ferris-cli login"))?;
     if force_refresh || tokens.expired() {
         tokens = oauth::refresh(&OAuthConfig::of(&tokens), &tokens).await?;
         store::save(&tokens)?;

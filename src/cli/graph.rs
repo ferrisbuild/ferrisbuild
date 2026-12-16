@@ -34,7 +34,7 @@ PUBLISH OPTIONS:
   --workspace <NAME>  Workspace slug (default: module name in MODULE.bazel or directory name)
   --dir <PATH>        Workspace checkout directory (default: .)
   --bazel <BIN>       Bazel binary (default: bazelisk in PATH, else bazel)
-  --api-url <URL>     FerrisRBE base URL (default: FERRIS_API_URL or FERRIS_MCP_URL)
+  --api-url <URL>     FerrisBuild base URL (default: FERRIS_API_URL or FERRIS_MCP_URL)
   --tenant <TENANT>   Optional target tenant query parameter
   --since <EXPR>      Git history window for change counts (default: \"6 months ago\")
   --no-git            Skip git log extraction
@@ -46,7 +46,7 @@ PUBLISH OPTIONS:
 STATUS OPTIONS:
   --workspace <NAME>  Workspace slug (default: module name in MODULE.bazel or directory name)
   --dir <PATH>        Workspace checkout directory (default: .)
-  --api-url <URL>     FerrisRBE base URL (default: FERRIS_API_URL or FERRIS_MCP_URL)
+  --api-url <URL>     FerrisBuild base URL (default: FERRIS_API_URL or FERRIS_MCP_URL)
   --tenant <TENANT>   Optional tenant query parameter";
 
 #[derive(Debug, Clone)]
@@ -779,7 +779,7 @@ fn run_mod_graph(bazel: &str, dir: &Path) -> (Option<ModuleSnapshot>, Option<Str
 
 fn build_endpoint_url(base: &str, path: &str, tenant: Option<&str>) -> Result<reqwest::Url> {
     let mut url = reqwest::Url::parse(&format!("{base}{path}"))
-        .context("building FerrisRBE graph endpoint URL")?;
+        .context("building FerrisBuild graph endpoint URL")?;
     if let Some(tenant) = tenant.map(str::trim).filter(|t| !t.is_empty()) {
         url.query_pairs_mut().append_pair("tenant", tenant);
     }
@@ -800,19 +800,19 @@ where
         AuthMode::Static(token) => build_req(client, token)
             .send()
             .await
-            .context("calling FerrisRBE graph API"),
+            .context("calling FerrisBuild graph API"),
         AuthMode::Oidc => {
             let token = token_provider(false).await?;
             let resp = build_req(client, &token)
                 .send()
                 .await
-                .context("calling FerrisRBE graph API")?;
+                .context("calling FerrisBuild graph API")?;
             if resp.status() == StatusCode::UNAUTHORIZED {
                 let refreshed = token_provider(true).await?;
                 return build_req(client, &refreshed)
                     .send()
                     .await
-                    .context("retrying FerrisRBE graph API after token refresh");
+                    .context("retrying FerrisBuild graph API after token refresh");
             }
             Ok(resp)
         }

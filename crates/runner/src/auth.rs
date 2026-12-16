@@ -7,7 +7,7 @@ use reqwest::StatusCode;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-/// How [`crate::SandboxClient`] authenticates against FerrisRBE's HTTP API.
+/// How [`crate::SandboxClient`] authenticates against FerrisBuild's HTTP API.
 #[derive(Clone, Default)]
 pub enum Auth {
     /// Open API without an `Authorization` header.

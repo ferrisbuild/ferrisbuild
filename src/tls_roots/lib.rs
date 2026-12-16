@@ -1,4 +1,4 @@
-//! The TLS roots FerrisRBE's HTTP and gRPC clients trust.
+//! The TLS roots FerrisBuild's HTTP and gRPC clients trust.
 //!
 //! Mozilla's root set (`webpki-root-certs`) without the roots Bazel 8.8.2
 //! removed from its JDK after the compromise of an eMudhra intermediate CA

@@ -1,4 +1,4 @@
-//! The OpenID Connect issuer FerrisRBE trusts: `FERRIS_OIDC_ISSUER`, or, for one
+//! The OpenID Connect issuer FerrisBuild trusts: `FERRIS_OIDC_ISSUER`, or, for one
 //! more release, the Keycloak realm in `RBE_KEYCLOAK_URL` and
 //! `RBE_KEYCLOAK_REALM`, which is the issuer `<url>/realms/<realm>`.
 

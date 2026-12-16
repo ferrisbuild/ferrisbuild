@@ -1,4 +1,4 @@
-{{- $fullname := include "ferrisrbe.fullname" . -}}
+{{- $fullname := include "ferrisbuild.fullname" . -}}
 {{- $server := dict "root" . "component" "server" -}}
 {{- with .Values.server -}}
 apiVersion: apps/v1
@@ -6,7 +6,7 @@ kind: StatefulSet
 metadata:
   name: {{ $fullname }}
   labels:
-    {{- include "ferrisrbe.labels" $ | nindent 4 }}
+    {{- include "ferrisbuild.labels" $ | nindent 4 }}
     app.kubernetes.io/component: server
 spec:
   replicas: {{ .replicas }}
@@ -14,13 +14,13 @@ spec:
   podManagementPolicy: Parallel
   selector:
     matchLabels:
-      {{- include "ferrisrbe.selector" $server | nindent 6 }}
+      {{- include "ferrisbuild.selector" $server | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "ferrisrbe.selector" $server | nindent 8 }}
+        {{- include "ferrisbuild.selector" $server | nindent 8 }}
     spec:
-      serviceAccountName: {{ include "ferrisrbe.serviceAccount" $ }}
+      serviceAccountName: {{ include "ferrisbuild.serviceAccount" $ }}
       terminationGracePeriodSeconds: 60
       {{- with .imagePullSecrets }}
       imagePullSecrets:
@@ -112,17 +112,17 @@ spec:
             - name: FERRIS_AUTH_STATIC_TOKENS
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "ferrisrbe.tokensSecret" $ }}
+                  name: {{ include "ferrisbuild.tokensSecret" $ }}
                   key: client
             - name: FERRIS_AUTH_WORKER_TOKENS
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "ferrisrbe.tokensSecret" $ }}
+                  name: {{ include "ferrisbuild.tokensSecret" $ }}
                   key: worker
             - name: FERRIS_AUTH_READONLY_TOKENS
               valueFrom:
                 secretKeyRef:
-                  name: {{ include "ferrisrbe.tokensSecret" $ }}
+                  name: {{ include "ferrisbuild.tokensSecret" $ }}
                   key: readonly
                   optional: true
             {{- end }}
@@ -172,7 +172,7 @@ spec:
             {{- with $.Values.snapshots }}
             {{- if .enabled }}
             - name: FERRIS_SNAPSHOT_JOB_TEMPLATE
-              value: /etc/ferrisrbe/jobs/snapshot-job.json
+              value: /etc/ferrisbuild/jobs/snapshot-job.json
             - name: FERRIS_SNAPSHOT_ORIGINS
               value: {{ required "snapshots.origins names the repositories to warm, as their builds' REPO_URL" (join " " .origins) | quote }}
             - name: FERRIS_SNAPSHOT_BRANCH
@@ -192,7 +192,7 @@ spec:
             {{- with $.Values.prefetch }}
             {{- if .enabled }}
             - name: FERRIS_PREFETCH_JOB_TEMPLATE
-              value: /etc/ferrisrbe/jobs/prefetch-job.json
+              value: /etc/ferrisbuild/jobs/prefetch-job.json
             - name: FERRIS_PREFETCH_JOBS
               value: {{ required "prefetch.jobs names the CI jobs whose images go to every node" (join " " .jobs) | quote }}
             - name: FERRIS_PREFETCH_NODE_SELECTOR
@@ -214,7 +214,7 @@ spec:
             {{- with $.Values.sandboxes }}
             {{- if .enabled }}
             - name: FERRIS_SANDBOX_POD_TEMPLATE
-              value: /etc/ferrisrbe/jobs/sandbox-pod.json
+              value: /etc/ferrisbuild/jobs/sandbox-pod.json
             - name: FERRIS_SANDBOX_MAX
               value: {{ .max | quote }}
             {{- with .role }}
@@ -252,7 +252,7 @@ spec:
             {{- end }}
             {{- end }}
             {{- end }}
-            {{- include "ferrisrbe.env" .env | nindent 12 }}
+            {{- include "ferrisbuild.env" .env | nindent 12 }}
             {{- with .extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -291,7 +291,7 @@ spec:
               mountPath: /data
             {{- if or $.Values.snapshots.enabled $.Values.prefetch.enabled $.Values.sandboxes.enabled }}
             - name: jobs
-              mountPath: /etc/ferrisrbe/jobs
+              mountPath: /etc/ferrisbuild/jobs
       volumes:
         - name: jobs
           configMap:

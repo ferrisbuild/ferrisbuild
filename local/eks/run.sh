@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Spike 1B (PLAN-FERRIS-SPIKES, step 5): installs FerrisRBE in a clean cluster, and checks what its criterion asks. It builds remotely in under
+# Spike 1B (PLAN-FERRIS-SPIKES, step 5): installs FerrisBuild in a clean cluster, and checks what its criterion asks. It builds remotely in under
 # 15 minutes, refuses what has no token, survives a leader change, asks nothing of a Cosmos host, and warms a foreign repository: the producer
 # on one node, then `prefetch` and `job-warm` on another. It installs the Helm chart (../../chart, values.yaml), whose leader launches the
 # producer and the prefetch Jobs from the chart's templates. The same chart and steps run in kind first, which costs nothing.
@@ -52,7 +52,7 @@ if [[ $mode == eks ]]; then
   registry=$account.dkr.ecr.$region.amazonaws.com/ferris-spike
   server=$registry/server:latest worker=$registry/worker:latest runner=$registry/runner:latest
 else
-  server=docker.io/ferrisrbe/server:latest worker=docker.io/ferrisrbe/worker:latest runner=localhost/ferris-spike-runner:latest
+  server=docker.io/ferrisbuild/ferris-server:latest worker=docker.io/ferrisbuild/ferris-worker:latest runner=localhost/ferris-spike-runner:latest
   seaweed=docker.io/chrislusf/seaweedfs:latest
 fi
 
@@ -145,7 +145,7 @@ fi
 
 asked_before=$(asked)
 started=$(date +%s)
-helm upgrade --install ferrisrbe "$here/../../chart" -n ferris "${chart[@]}" --wait --timeout=600s > /dev/null
+helm upgrade --install ferrisbuild "$here/../../chart" -n ferris "${chart[@]}" --wait --timeout=600s > /dev/null
 
 # A step of steps.sh as a Job on a node (any, when empty). The result is its RESULT line.
 run=$RANDOM$RANDOM
@@ -219,7 +219,7 @@ asked_used=$(asked)
 check "questions about the blocked domains while it was installed and used" "$((asked_used - asked_before))" 0
 
 # Warming: what the closed pods may reach, with an open one as the control, then the producer and the jobs on different nodes.
-check "the jobs' pods reach FerrisRBE and nothing else" "$(step 300 reach reach "" yes no "BLOCKED_HOST=probe.${blocked%% *}")" "github 000 metadata 000 ferris 200 blocked refused"
+check "the jobs' pods reach FerrisBuild and nothing else" "$(step 300 reach reach "" yes no "BLOCKED_HOST=probe.${blocked%% *}")" "github 000 metadata 000 ferris 200 blocked refused"
 open=$(step 300 reach-open reach "" no no "BLOCKED_HOST=probe.${blocked%% *}")
 check "control: an open pod reaches GitHub" "$(awk '{print $2}' <<< "$open")" 200
 log "an open pod: $open"
@@ -252,7 +252,7 @@ log "cold: ${cold#cold } s, $resumed"
 
 check "questions about Cosmos hosts while it warmed" "$(($(asked) - asked_probed))" 0
 
-helm upgrade ferrisrbe "$here/../../chart" -n ferris "${chart[@]}" --set auth.enabled=false --set sandboxes.enabled=true \
+helm upgrade ferrisbuild "$here/../../chart" -n ferris "${chart[@]}" --set auth.enabled=false --set sandboxes.enabled=true \
   --set sandboxes.nodeSelector.ferris-e2e=ci --wait --timeout=600s > /dev/null
 check "a run in a sandbox resumes the warm server on the CI node" "$(step 900 sandbox sandbox "" no no "${env_warm[@]}")" "warm run succeeded"
 k get pods -l app.kubernetes.io/component=server -o jsonpath='{range .items[*]}{.metadata.name} restarts {.status.containerStatuses[0].restartCount}{"\n"}{end}'

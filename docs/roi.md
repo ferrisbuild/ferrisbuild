@@ -30,7 +30,7 @@ precios en AWS y cada grupo usa un solo tipo de instancia, pero recomendable en
 clústeres sin permisos de AWS Pricing, con descuentos/Savings Plans o con
 grupos spot de varios tipos de instancia. Ajusta el tamaño máximo a la carga
 real y vigila que la retención por espacio no elimine builds antes de cumplir
-los 90 días. Guarda el baseline de la forja antes de instalar FerrisRBE; no se
+los 90 días. Guarda el baseline de la forja antes de instalar FerrisBuild; no se
 puede reconstruir después.
 
 ## 2. Elegir siempre la misma unidad

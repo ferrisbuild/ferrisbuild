@@ -487,7 +487,7 @@ mod tests {
                 .env("FERRIS_SETUP_AUDIENCE", "")
                 .env("FERRIS_SETUP_VERSION", "")
                 .env("FERRIS_SETUP_SHA256", "")
-                .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisrbe")
+                .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisbuild")
                 .env("FERRIS_SETUP_CLI", &fake_cli)
                 .env("FERRIS_SETUP_BAZELRC", &bazelrc)
                 .env("FERRIS_SETUP_CACHE_DURATION", "180s")
@@ -636,7 +636,7 @@ mod tests {
         };
         let fixtures = dir.path().join("fixtures");
         std::fs::create_dir_all(&fixtures).unwrap();
-        let archive_name = format!("ferrisrbe-0.9.0-{os}-{arch}.tar.gz");
+        let archive_name = format!("ferrisbuild-0.9.0-{os}-{arch}.tar.gz");
         let archive_path = fixtures.join(&archive_name);
         let tar_status = std::process::Command::new("tar")
             .args([
@@ -672,7 +672,7 @@ mod tests {
         std::fs::write(
             &fake_curl,
             format!(
-                "#!/usr/bin/env bash\nset -euo pipefail\nout=\"\"\nurl=\"\"\nwhile [[ $# -gt 0 ]]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --retry|--retry-delay) shift 2 ;;\n    -*) shift ;;\n    *) url=\"$1\"; shift ;;\n  esac\ndone\ncp {}/\"$(basename \"$url\")\" \"$out\"\n",
+                "#!/usr/bin/env bash\nset -euo pipefail\nout=\"\"\nurl=\"\"\nhttp_code=\"\"\nwhile [[ $# -gt 0 ]]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    -w) http_code=\"$2\"; shift 2 ;;\n    --retry|--retry-delay) shift 2 ;;\n    -*) shift ;;\n    *) url=\"$1\"; shift ;;\n  esac\ndone\ncp {}/\"$(basename \"$url\")\" \"$out\"\nif [[ -n \"$http_code\" ]]; then\n  printf '200'\nfi\n",
                 fixtures.display()
             ),
         )
@@ -725,7 +725,7 @@ mod tests {
                 .env("FERRIS_SETUP_AUDIENCE", "")
                 .env("FERRIS_SETUP_VERSION", "v0.9.0")
                 .env("FERRIS_SETUP_SHA256", sha256_input)
-                .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisrbe")
+                .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisbuild")
                 .env("FERRIS_SETUP_CLI", "")
                 .env("FERRIS_SETUP_BAZELRC", &bazelrc)
                 .env("FERRIS_SETUP_CACHE_DURATION", "180s")

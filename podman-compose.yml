@@ -1,12 +1,12 @@
 services:
   server:
     image: ${FERRIS_SERVER_IMAGE:-ghcr.io/ferrisbuild/ferris-server:latest}
-    container_name: ferrisrbe-server
+    container_name: ferrisbuild-server
     ports:
       - "9094:9094"
       - "8080:8080"
     volumes:
-      - ferrisrbe-server-data:/data
+      - ferrisbuild-server-data:/data
     environment:
       RUST_LOG: info
       FERRIS_CACHE_DIR: /data
@@ -17,9 +17,9 @@ services:
 
   worker:
     image: ${FERRIS_WORKER_IMAGE:-ghcr.io/ferrisbuild/ferris-worker:latest}
-    container_name: ferrisrbe-worker
+    container_name: ferrisbuild-worker
     volumes:
-      - ferrisrbe-worker-data:/workspace
+      - ferrisbuild-worker-data:/workspace
     environment:
       RUST_LOG: info
       FERRIS_WORKER_ID: compose
@@ -33,12 +33,12 @@ services:
 
   prometheus:
     image: docker.io/prom/prometheus:latest
-    container_name: ferrisrbe-prometheus
+    container_name: ferrisbuild-prometheus
     ports:
       - "9090:9090"
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro,z
-      - ferrisrbe-prometheus-data:/prometheus
+      - ferrisbuild-prometheus-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
@@ -49,13 +49,13 @@ services:
 
   grafana:
     image: docker.io/grafana/grafana:latest
-    container_name: ferrisrbe-grafana
+    container_name: ferrisbuild-grafana
     ports:
       - "3000:3000"
     volumes:
       - ./grafana/provisioning:/etc/grafana/provisioning:ro,z
       - ./grafana/dashboards:/var/lib/grafana/dashboards:ro,z
-      - ferrisrbe-grafana-data:/var/lib/grafana
+      - ferrisbuild-grafana-data:/var/lib/grafana
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin
@@ -65,7 +65,7 @@ services:
       - prometheus
 
 volumes:
-  ferrisrbe-server-data:
-  ferrisrbe-worker-data:
-  ferrisrbe-prometheus-data:
-  ferrisrbe-grafana-data:
+  ferrisbuild-server-data:
+  ferrisbuild-worker-data:
+  ferrisbuild-prometheus-data:
+  ferrisbuild-grafana-data:

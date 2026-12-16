@@ -1,4 +1,4 @@
-"""Release build of the FerrisRBE images: opt with thin LTO for a target platform, whatever the invocation's flags."""
+"""Release build of the FerrisBuild images: opt with thin LTO for a target platform, whatever the invocation's flags."""
 
 _RUST_LTO = "@rules_rust//rust/settings:lto"
 _RUST_EXTRA_FLAGS = "@rules_rust//rust/settings:extra_rustc_flags"

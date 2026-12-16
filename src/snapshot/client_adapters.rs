@@ -1,7 +1,7 @@
 //! Unprivileged forge-adapter dispatcher boundary for `ferris-runner`.
 //!
 //! Subcommands handled here (`radicle`, `gitlab`, `github`) talk solely to
-//! FerrisRBE's HTTP `/api/sandboxes` API through [`rbe_runner`]: they never
+//! FerrisBuild's HTTP `/api/sandboxes` API through [`rbe_runner`]: they never
 //! touch `/dev`, `mount`, `dm-thin`, or `criu`, and are safe to run as
 //! non-root (`65534:65534`) inside `//oci:runner-client.*.image`.
 
@@ -59,7 +59,7 @@ fn client_config_from(
     read_file: impl Fn(&Path) -> std::io::Result<String>,
 ) -> Result<ClientConfig> {
     let api = var("FERRIS_API_URL")
-        .context("FERRIS_API_URL is not set: expected FerrisRBE HTTP API base URL")?;
+        .context("FERRIS_API_URL is not set: expected FerrisBuild HTTP API base URL")?;
     let auth = if let Some(token_url) = var("FERRIS_CI_TOKEN_URL") {
         let client_id = var("FERRIS_CI_CLIENT_ID")
             .context("FERRIS_CI_CLIENT_ID is required when FERRIS_CI_TOKEN_URL is set")?;
@@ -121,9 +121,9 @@ pub async fn run(invocation: AdapterInvocation<'_>) -> Result<()> {
 
 fn adapter_usage(forge: &str) -> String {
     if forge == "radicle" {
-        return "ferris-runner radicle: unprivileged Radicle CI broker over FerrisRBE /api/sandboxes\n\n\
+        return "ferris-runner radicle: unprivileged Radicle CI broker over FerrisBuild /api/sandboxes\n\n\
              ENV:\n  \
-             FERRIS_API_URL              HTTP API of FerrisRBE (required)\n  \
+             FERRIS_API_URL              HTTP API of FerrisBuild (required)\n  \
              FERRIS_CI_JOBS              JSON jobs file keyed by repository RID (required)\n  \
              FERRIS_CI_SOCKET            Radicle node control socket (default /root/.radicle/node/control.sock)\n  \
              FERRIS_CI_RAD               rad executable (default rad)\n  \
@@ -141,9 +141,9 @@ fn adapter_usage(forge: &str) -> String {
             .to_string();
     }
     format!(
-        "ferris-runner {forge}: unprivileged {forge} CI adapter over FerrisRBE /api/sandboxes\n\n\
+        "ferris-runner {forge}: unprivileged {forge} CI adapter over FerrisBuild /api/sandboxes\n\n\
          ENV:\n  \
-         FERRIS_API_URL          HTTP API of FerrisRBE (required)\n  \
+         FERRIS_API_URL          HTTP API of FerrisBuild (required)\n  \
          FERRIS_TOKEN            static bearer token (or FERRIS_TOKEN_FILE)\n  \
          FERRIS_CI_TOKEN_URL     OIDC client_credentials token endpoint\n  \
          FERRIS_CI_CLIENT_ID     OIDC client id (with FERRIS_CI_TOKEN_URL)\n  \

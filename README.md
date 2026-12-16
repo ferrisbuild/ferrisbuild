@@ -1,4 +1,4 @@
-# FerrisRBE
+# FerrisBuild
 
 Remote cache, remote execution and build event service for Bazel, in Rust,
 with warm CI jobs: a producer keeps an analyzed Bazel server per CI job, dumped
@@ -14,7 +14,7 @@ Bazel is the only client it is designed and tested against.
 | `ferris-worker` | Runs the actions the server schedules, sandboxed with bubblewrap. Workers connect to the server, so they scale in and out without registration. |
 | `ferris-runner` | Runs in CI nodes and job pods: produces the warm images, prefetches them, and resumes a job's Bazel server (`prepare`, `job-warm`, `produce`, `prefetch`). |
 | `ferris-cli`    | Authenticated access from a laptop: OIDC login, Bazel credential helper and a local MCP server. |
-| `ferris-ci`     | CI over Radicle patches, run in FerrisRBE sandboxes. |
+| `ferris-ci`     | CI over Radicle patches, run in FerrisBuild sandboxes. |
 
 The container images (`ferris-server` and `ferris-worker`) are multi-platform (`linux/amd64` and `linux/arm64`). Release archives and warm CI jobs (CRIU) target Linux on `arm64`.
 
@@ -50,7 +50,7 @@ the principles behind them, and their limits.
 
 ## License
 
-FerrisRBE is [MIT](LICENSE). CRIU, in `third_party/criu` and in the runner
+FerrisBuild is [MIT](LICENSE). CRIU, in `third_party/criu` and in the runner
 image and release archives, is GPL-2.0 (its `lib/` LGPL-2.1); see
-[`third_party/criu/COPYING`](third_party/criu/COPYING). FerrisRBE runs CRIU as
+[`third_party/criu/COPYING`](third_party/criu/COPYING). FerrisBuild runs CRIU as
 a separate program and does not link it.

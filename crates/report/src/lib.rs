@@ -373,7 +373,7 @@ impl Report {
 
     pub fn markdown(&self) -> String {
         let mut out = String::new();
-        writeln!(out, "# Reporte antes/después de FerrisRBE").unwrap();
+        writeln!(out, "# Reporte antes/después de FerrisBuild").unwrap();
         writeln!(out).unwrap();
         writeln!(out, "Unidad: **{}**.", self.unit.noun()).unwrap();
         writeln!(out).unwrap();

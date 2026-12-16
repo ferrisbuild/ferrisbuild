@@ -82,7 +82,7 @@ impl ObjectStoreBackend {
     /// otherwise only shows on the first blob a build uploads.
     pub async fn check_access(&self) -> CasResult<()> {
         let key = ObjectPath::from(format!("{}probe/{}", self.prefix, uuid::Uuid::new_v4()));
-        let payload = Bytes::from_static(b"ferrisrbe access probe");
+        let payload = Bytes::from_static(b"ferrisbuild access probe");
         self.store
             .put(&key, PutPayload::from(payload.clone()))
             .await

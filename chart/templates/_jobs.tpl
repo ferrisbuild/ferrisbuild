@@ -1,16 +1,16 @@
-{{- define "ferrisrbe.runnerEnv" -}}
-{{- include "ferrisrbe.runnerEnvBase" . }}
+{{- define "ferrisbuild.runnerEnv" -}}
+{{- include "ferrisbuild.runnerEnvBase" . }}
 {{- if .Values.auth.enabled }}
 - name: FERRIS_CI_TOKEN
   valueFrom:
     secretKeyRef:
-      name: {{ default (include "ferrisrbe.tokensSecret" .) .Values.runner.tokenSecret.name }}
+      name: {{ default (include "ferrisbuild.tokensSecret" .) .Values.runner.tokenSecret.name }}
       key: {{ .Values.runner.tokenSecret.key }}
 {{- end }}
 {{- end -}}
 
-{{- define "ferrisrbe.runnerEnvBase" -}}
-{{- $fullname := include "ferrisrbe.fullname" . -}}
+{{- define "ferrisbuild.runnerEnvBase" -}}
+{{- $fullname := include "ferrisbuild.fullname" . -}}
 - name: LANG
   value: C.UTF-8
 - name: FERRIS_API_URL
@@ -25,14 +25,14 @@
 {{- end }}
 {{- end -}}
 
-{{- define "ferrisrbe.jobLabels" -}}
+{{- define "ferrisbuild.jobLabels" -}}
 app.kubernetes.io/name: {{ default .root.Chart.Name .root.Values.nameOverride }}
 app.kubernetes.io/instance: {{ .root.Release.Name }}
-app.kubernetes.io/part-of: ferrisrbe
+app.kubernetes.io/part-of: ferrisbuild
 app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
-{{- define "ferrisrbe.producerJob" -}}
+{{- define "ferrisbuild.producerJob" -}}
 {{- $labels := dict "root" . "component" "snapshot-producer" -}}
 {{- with .Values.snapshots -}}
 apiVersion: batch/v1
@@ -40,7 +40,7 @@ kind: Job
 metadata:
   namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "ferrisrbe.jobLabels" $labels | nindent 4 }}
+    {{- include "ferrisbuild.jobLabels" $labels | nindent 4 }}
 spec:
   backoffLimit: 0
   ttlSecondsAfterFinished: 900
@@ -48,7 +48,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "ferrisrbe.jobLabels" $labels | nindent 8 }}
+        {{- include "ferrisbuild.jobLabels" $labels | nindent 8 }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -79,7 +79,7 @@ spec:
           imagePullPolicy: {{ $.Values.runner.image.pullPolicy }}
           command: [{{ $.Values.runner.binary | quote }}, produce, --once]
           env:
-            {{- include "ferrisrbe.runnerEnv" $ | nindent 12 }}
+            {{- include "ferrisbuild.runnerEnv" $ | nindent 12 }}
             - name: POD_NAME
               valueFrom:
                 fieldRef:
@@ -91,7 +91,7 @@ spec:
             - name: FERRIS_METRICS_DIR
               value: /var/lib/ferris-metrics
             - name: FERRIS_BES_BACKEND
-              value: {{ printf "grpc://%s:9094" (include "ferrisrbe.fullname" $) | quote }}
+              value: {{ printf "grpc://%s:9094" (include "ferrisbuild.fullname" $) | quote }}
             - name: FERRIS_ORIGINS
               value: {{ required "snapshots.origins names the repositories to warm, as their builds' REPO_URL" (join " " .origins) | quote }}
             - name: FERRIS_POOL_SIZE
@@ -112,7 +112,7 @@ spec:
                   name: {{ . }}
                   key: token
             {{- end }}
-            {{- include "ferrisrbe.env" .env | nindent 12 }}
+            {{- include "ferrisbuild.env" .env | nindent 12 }}
           {{- with .resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -144,7 +144,7 @@ spec:
 {{- end }}
 {{- end -}}
 
-{{- define "ferrisrbe.prefetchJob" -}}
+{{- define "ferrisbuild.prefetchJob" -}}
 {{- $labels := dict "root" . "component" "snapshot-prefetch" -}}
 {{- with .Values.prefetch -}}
 apiVersion: batch/v1
@@ -152,7 +152,7 @@ kind: Job
 metadata:
   namespace: {{ $.Release.Namespace }}
   labels:
-    {{- include "ferrisrbe.jobLabels" $labels | nindent 4 }}
+    {{- include "ferrisbuild.jobLabels" $labels | nindent 4 }}
 spec:
   backoffLimit: 0
   ttlSecondsAfterFinished: 600
@@ -160,7 +160,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "ferrisrbe.jobLabels" $labels | nindent 8 }}
+        {{- include "ferrisbuild.jobLabels" $labels | nindent 8 }}
     spec:
       restartPolicy: Never
       automountServiceAccountToken: false
@@ -186,12 +186,12 @@ spec:
           imagePullPolicy: {{ $.Values.runner.image.pullPolicy }}
           command: [{{ $.Values.runner.binary | quote }}, prefetch]
           env:
-            {{- include "ferrisrbe.runnerEnv" $ | nindent 12 }}
+            {{- include "ferrisbuild.runnerEnv" $ | nindent 12 }}
             - name: FERRIS_CENTRAL_DIR
               value: {{ .centralDir | quote }}
             - name: FERRIS_SCRATCH
               value: /scratch
-            {{- include "ferrisrbe.env" .env | nindent 12 }}
+            {{- include "ferrisbuild.env" .env | nindent 12 }}
           {{- with .resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -219,8 +219,8 @@ spec:
 {{- end }}
 {{- end -}}
 
-{{- define "ferrisrbe.sandboxPod" -}}
-{{- $fullname := include "ferrisrbe.fullname" . -}}
+{{- define "ferrisbuild.sandboxPod" -}}
+{{- $fullname := include "ferrisbuild.fullname" . -}}
 {{- with .Values.sandboxes -}}
 apiVersion: v1
 kind: Pod
@@ -229,7 +229,7 @@ metadata:
   labels:
     app.kubernetes.io/name: {{ default $.Chart.Name $.Values.nameOverride }}
     app.kubernetes.io/instance: {{ $.Release.Name }}
-    app.kubernetes.io/part-of: ferrisrbe
+    app.kubernetes.io/part-of: ferrisbuild
   annotations:
     ferrisrbe.dev/agent-only: '{"volumes": [], "env": []}'
 spec:
@@ -268,12 +268,12 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       env:
-        {{- include "ferrisrbe.runnerEnvBase" $ | nindent 8 }}
+        {{- include "ferrisbuild.runnerEnvBase" $ | nindent 8 }}
         {{- if $.Values.auth.enabled }}
         - name: FERRIS_CI_TOKEN
           valueFrom:
             secretKeyRef:
-              name: {{ default (include "ferrisrbe.tokensSecret" $) .tokenSecret.name }}
+              name: {{ default (include "ferrisbuild.tokensSecret" $) .tokenSecret.name }}
               key: {{ .tokenSecret.key }}
         {{- end }}
         - name: FERRIS_RUNNER
@@ -306,7 +306,7 @@ spec:
               name: {{ . }}
               key: token
         {{- end }}
-        {{- include "ferrisrbe.env" .env | nindent 8 }}
+        {{- include "ferrisbuild.env" .env | nindent 8 }}
       {{- with .resources }}
       resources:
         {{- toYaml . | nindent 8 }}
