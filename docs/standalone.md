@@ -14,7 +14,8 @@ bazel build --config=linux-arm64 --config=lint //...   # clippy -D warnings and 
 The server and worker OCI images build for both `linux/amd64`
 (`--config=linux-amd64`) and `linux/arm64` (`--config=linux-arm64`), both
 registering the hermetic LLVM toolchain the C dependencies build with; release
-archives and CRIU target Linux on `arm64`.
+archives carry the server, the worker and `ferris-runner` for both, and CRIU
+targets Linux on `arm64`.
 CRIU is the module `criu`, in `third_party/criu` (`../criu` inside Cosmos),
 the same 4.2.1 the product ships.
 

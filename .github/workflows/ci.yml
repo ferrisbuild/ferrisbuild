@@ -58,4 +58,4 @@ jobs:
         run: bazel test --config=linux-amd64 --test_env=RBE_PRIVILEGED_TESTS=1 //crates/worker:worker_test
 
       - name: Build amd64 images
-        run: bazel build --config=linux-amd64 //oci:server.amd64.image //oci:worker.amd64.image
+        run: bazel build --config=linux-amd64 //oci:server.amd64.image //oci:worker.amd64.image //oci:runner-client.amd64.image

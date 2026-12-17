@@ -110,10 +110,12 @@ cero dependencias privilegiadas o de servidor (`criu`, `bubblewrap`, `nix`,
   `radicle`, `gitlab` y `github` sobre `rbe_runner`, completamente separados de
   los subcomandos privilegiados de nodo/pod (`checkpoint`, `resume`, `unpack`,
   `produce`, `job-warm`, `prefetch`, `nbd-daemon`, `nbd-ctl`, `volume`).
-- Target OCI no privilegiado en `bazel/rbe/oci/BUILD.bazel`:
+- Imagen OCI publicada: `ghcr.io/ferrisbuild/ferris-runner-client` (multi-plataforma `linux/amd64` y `linux/arm64`).
+- Targets OCI no privilegiados en `bazel/rbe/oci/BUILD.bazel`:
   - `//oci:runner-client.arm64.image` (`@rbe_debian_bookworm_slim_linux_arm64_v8`)
   - `//oci:runner-client.amd64.image` (`@rbe_debian_bookworm_slim_linux_amd64`)
-  - `//oci:runner-client.image.multiplatform`
+  - `//oci:runner-client.image.multiplatform` y `//oci:runner-client.image.multiplatform.release`
+  - `//oci:runner-client.image.push` (`ghcr.io/ferrisbuild/ferris-runner-client`)
   - Configuración: `user = "65534:65534"` (`nobody`), `entrypoint = ["/app/ferris-runner"]`, capa mínima con `/app/ferris-runner` y raíces TLS Mozilla embebidas vía `//:tls_roots`, sin `criu`, `bwrap` ni `dm-thin`.
   - Despliegue esperado en los pods de cliente del Bloque 3:
     `runAsNonRoot: true`, `runAsUser: 65534`, `allowPrivilegeEscalation: false`,
@@ -124,4 +126,4 @@ cero dependencias privilegiadas o de servidor (`criu`, `bubblewrap`, `nix`,
 1. Implementar el cliente HTTP de la forja en un crate puro bajo `bazel/rbe/crates/<forja>` (sin dependencias privilegiadas).
 2. Mapear cada job de la forja a un `rbe_runner::RunSpec` (pasando `pool`, `resources`, `env`, `secrets` y `retry`) y ejecutarlo mediante `RunExecutor::run` con un `CancelToken` ligado a la cancelación de la forja.
 3. Implementar `RunObserver` con `wants_logs() -> true` para enviar los chunks ya enmascarados a la forja (`PATCH trace` en GitLab, logs de check/run en GitHub) y registrar secretos adicionales específicos de la forja en `SecretMasker` si aparecen fuera de `RunSpec::secrets`.
-4. Conectar el subcomando correspondiente en `bazel/rbe/src/snapshot/client_adapters.rs` y desplegarlo con `//oci:runner-client.{arm64,amd64}.image` y su propia cuota en `sandboxes.quotas`.
+4. Conectar el subcomando correspondiente en `bazel/rbe/src/snapshot/client_adapters.rs` y desplegarlo con `ghcr.io/ferrisbuild/ferris-runner-client` (`//oci:runner-client.{arm64,amd64}.image`) y su propia cuota en `sandboxes.quotas`.

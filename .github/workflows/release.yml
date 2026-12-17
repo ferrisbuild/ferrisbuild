@@ -29,13 +29,13 @@ jobs:
       - name: Test amd64 worker with bubblewrap
         run: bazel test --config=linux-amd64 --test_env=RBE_PRIVILEGED_TESTS=1 //crates/worker:worker_test
 
-      - name: Build linux/amd64 CLI archive
+      - name: Build linux/amd64 archive
         run: |
           version="${GITHUB_REF_NAME#v}"
-          bazel build --config=linux-amd64 -c opt //:ferris-cli
+          bazel build --config=linux-amd64 -c opt //:ferris-server //:ferris-worker //:ferris-cli //:ferris-runner
           bin=$(bazel info --config=linux-amd64 -c opt bazel-bin)
           mkdir -p dist/stage-amd64
-          cp "$bin/ferris-cli" dist/stage-amd64/
+          cp "$bin/ferris-server" "$bin/ferris-worker" "$bin/ferris-cli" "$bin/ferris-runner" dist/stage-amd64/
           tar -C dist/stage-amd64 -czf "dist/ferrisbuild-$version-linux-amd64.tar.gz" .
 
       - uses: actions/upload-artifact@v4
@@ -102,14 +102,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push the server and worker images
+      - name: Push the server, worker and runner-client images
         run: |
           tags=(--tag "$GITHUB_REF_NAME")
           case $GITHUB_REF_NAME in
             *rc* | *beta* | *alpha*) ;;
             *) tags+=(--tag latest) ;;
           esac
-          for image in server worker; do
+          for image in server worker runner-client; do
             bazel run --config=linux-arm64 "//oci:${image}.image.push" -- "${tags[@]}"
           done
 
@@ -143,5 +143,6 @@ jobs:
             ```bash
             docker pull ghcr.io/ferrisbuild/ferris-server:${{ github.ref_name }}
             docker pull ghcr.io/ferrisbuild/ferris-worker:${{ github.ref_name }}
+            docker pull ghcr.io/ferrisbuild/ferris-runner-client:${{ github.ref_name }}
             ```
-            The container images are multi-platform (`linux/amd64` and `linux/arm64`). The `ferrisbuild-*-linux-arm64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli`, `ferris-runner` and the `criu` they were tested with (CRIU is GPL-2.0 and its source is `criu-source-*.tar.gz`). The `ferrisbuild-*-linux-amd64.tar.gz` and `ferrisbuild-*-darwin-arm64.tar.gz` archives hold `ferris-cli`.
+            The container images are multi-platform (`linux/amd64` and `linux/arm64`). The `ferrisbuild-*-linux-arm64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli`, `ferris-runner` and the `criu` they were tested with (CRIU is GPL-2.0 and its source is `criu-source-*.tar.gz`). The `ferrisbuild-*-linux-amd64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli` and `ferris-runner`, and `ferrisbuild-*-darwin-arm64.tar.gz` holds `ferris-cli`.

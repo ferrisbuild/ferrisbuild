@@ -202,7 +202,7 @@ take from it. With `auth.existingSecret`, that Secret needs `readonly`.
 | `sandboxes.gitSecret`                    | none                       | A Secret with `user` and `token` for a private `REPO_URL`; unset before the command runs |
 | `sandboxes.env`, `resources`, `nodeSelector`, `tolerations` | empty   | |
 
-The sandboxes add `pods` (`create`, `delete`), `pods/log` (`get`) and `secrets` (`create`, `patch`, `delete` — never `get` or `list`) to the Role so ephemeral run secrets stay scoped to their pod via `ownerReferences`. See [runner-contract.md](../docs/runner-contract.md) for the exact contract consumed by unprivileged CI forge adapters (`//oci:runner-client.{arm64,amd64}.image`).
+The sandboxes add `pods` (`create`, `delete`), `pods/log` (`get`) and `secrets` (`create`, `patch`, `delete` — never `get` or `list`) to the Role so ephemeral run secrets stay scoped to their pod via `ownerReferences`. See [runner-contract.md](../docs/runner-contract.md) for the exact contract consumed by unprivileged CI forge adapters (`ghcr.io/ferrisbuild/ferris-runner-client`, built from `//oci:runner-client.{arm64,amd64}.image`).
 
 The bucket has to exist before the server starts.
 

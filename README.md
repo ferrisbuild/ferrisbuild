@@ -16,7 +16,7 @@ Bazel is the only client it is designed and tested against.
 | `ferris-cli`    | Authenticated access from a laptop: OIDC login, Bazel credential helper and a local MCP server. |
 | `ferris-ci`     | CI over Radicle patches, run in FerrisBuild sandboxes. |
 
-The container images (`ferris-server` and `ferris-worker`) are multi-platform (`linux/amd64` and `linux/arm64`). Release archives and warm CI jobs (CRIU) target Linux on `arm64`.
+The container images (`ferris-server`, `ferris-worker` and `ferris-runner-client`) are multi-platform (`linux/amd64` and `linux/arm64`). Release archives carry `ferris-server`, `ferris-worker`, `ferris-cli` and `ferris-runner` for both, plus `ferris-cli` for `darwin/arm64`. Warm CI jobs (CRIU) target Linux on `arm64`.
 
 ## Install
 

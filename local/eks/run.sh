@@ -52,7 +52,7 @@ if [[ $mode == eks ]]; then
   registry=$account.dkr.ecr.$region.amazonaws.com/ferris-spike
   server=$registry/server:latest worker=$registry/worker:latest runner=$registry/runner:latest
 else
-  server=docker.io/ferrisbuild/ferris-server:latest worker=docker.io/ferrisbuild/ferris-worker:latest runner=localhost/ferris-spike-runner:latest
+  server=ghcr.io/ferrisbuild/ferris-server:latest worker=ghcr.io/ferrisbuild/ferris-worker:latest runner=localhost/ferris-spike-runner:latest
   seaweed=docker.io/chrislusf/seaweedfs:latest
 fi
 

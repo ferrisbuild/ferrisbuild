@@ -73,10 +73,10 @@ and its name). Otherwise put the role's ARN in
 ## 2. The images
 
 ```bash
-bazel run --config=linux-arm64 //oci:server.arm64.image.load   # ferrisbuild/ferris-server:latest
-bazel run --config=linux-arm64 //oci:worker.arm64.image.load   # ferrisbuild/ferris-worker:latest
-podman push ferrisbuild/ferris-server:latest <registry>/ferrisbuild/ferris-server:<tag>
-podman push ferrisbuild/ferris-worker:latest <registry>/ferrisbuild/ferris-worker:<tag>
+bazel run --config=linux-arm64 //oci:server.arm64.image.load   # ghcr.io/ferrisbuild/ferris-server:latest
+bazel run --config=linux-arm64 //oci:worker.arm64.image.load   # ghcr.io/ferrisbuild/ferris-worker:latest
+podman push ghcr.io/ferrisbuild/ferris-server:latest <registry>/ferrisbuild/ferris-server:<tag>
+podman push ghcr.io/ferrisbuild/ferris-worker:latest <registry>/ferrisbuild/ferris-worker:<tag>
 ```
 
 For `linux/amd64` nodes, use `//oci:server.amd64.image.load` and
