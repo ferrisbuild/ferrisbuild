@@ -519,7 +519,10 @@ pub(crate) async fn apply_event(
         .map(prost_timestamp_to_datetime);
     match classify(ordered) {
         ToolEvent::Bazel(event) => {
-            if let Err(e) = storage.store_event(invocation_id, *event).await {
+            if let Err(e) = storage
+                .store_event_with_sequence(invocation_id, *event, Some(sequence_number))
+                .await
+            {
                 error!("Failed to store BES event: {}", e);
             }
         }

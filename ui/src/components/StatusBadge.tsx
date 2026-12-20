@@ -38,7 +38,7 @@ const STATUSES: Record<string, { tone: Tone; label: string }> = {
   no_status: { tone: "neutral", label: "No status" },
 };
 
-/** `FERRIS_PROBE` build metadata: a build expected to fail, such as the digest pass of a deploy. */
+/** `FERRIS_PROBE` build metadata: a digest-only or expected-failure validation probe. */
 const PROBE_KEY = "FERRIS_PROBE";
 
 /**
@@ -57,7 +57,7 @@ export function buildStatus(build: {
 
 const TITLES: Record<string, string> = {
   probe:
-    "Failed on purpose: a probe build (FERRIS_PROBE), such as the digest pass of a deploy, which executes nothing.",
+    "Failed on purpose: a probe build (FERRIS_PROBE), either a digest pass without execution or validations designed to fail.",
 };
 
 export default function StatusBadge({ status }: { status: string }) {

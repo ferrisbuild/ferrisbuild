@@ -14,8 +14,10 @@ serves compact snapshots:
 
 1. **Client extraction (`ferris-cli graph publish`):**
    - Runs `bazel query '//...:*' --output=streamed_jsonproto --keep_going` in
-     parallel with `git log --since="6 months ago" --no-merges --no-renames --name-only`,
-     followed by `bazel mod graph --output=json`.
+     parallel with `git log --relative --since="6 months ago" --no-merges --no-renames --name-only`,
+     followed by `bazel mod graph --output=json`. `--bazelrc` adds a startup rc to
+     both commands, and a final `--bes_backend=` prevents extraction from emitting BES invocations.
+     `--relative` makes file paths cross correctly with labels in nested workspaces.
    - Streams the query output line by line (retaining `RULE`, `SOURCE_FILE`,
      `GENERATED_FILE` linked to its generating rule, and `@external` leaves),
      interns labels and rule kinds into a compact `GraphSnapshot` v1 payload,
@@ -75,6 +77,7 @@ ferris-cli graph publish --dry-run
 | `--workspace <name>` | auto from `MODULE.bazel` or dir | Workspace slug (`[a-z0-9][a-z0-9._-]{0,62}`) |
 | `--dir <path>` | `.` | Path to the Bazel checkout |
 | `--bazel <bin>` | `bazelisk` in `PATH`, else `bazel` | Bazel executable to invoke |
+| `--bazelrc <path>` | none | Extra startup rc for `bazel query` and `bazel mod graph`; BES is always disabled with a final `--bes_backend=` |
 | `--api-url <url>` | `FERRIS_API_URL`, `FERRIS_MCP_URL`, or `~/.ferris/config.json` | FerrisBuild HTTP base URL |
 | `--tenant <name>` | caller default | Explicit tenant namespace for multi-tenant callers |
 | `--since <spec>` | `6 months ago` | `git log --since` window for commit churn |
@@ -130,11 +133,14 @@ jobs:
         run: ferris-cli graph publish --api-url https://app.ferris.build --github-oidc
 ```
 
+For managed setup in a dedicated job of the same authorized workflow, use `github/setup` with `graph: true`, `bes: false`, `workspace`, and `dir`. It exposes `outputs.ferris-cli`, validates the workspace slug, writes `GRAPH_WORKSPACE` when BES is enabled, and publishes only on `push`/`workflow_dispatch` directly on `github.event.repository.default_branch`. Secondary branches, PRs, and tags do not invoke extraction. `fetch-depth: 0` is required for complete churn history.
+
 For private or self-hosted instances using static tokens, export `FERRIS_TOKEN`
 (or `FERRIS_TOKEN_ENV`) instead of passing `--github-oidc`.
 
 Shallow clones (`fetch-depth: 1`) work, but 6-month commit churn will reflect
-only the fetched history.
+only the fetched history and `SnapshotMeta.warning` explicitly reports that
+limitation instead of presenting the history as complete.
 
 ## REST API
 

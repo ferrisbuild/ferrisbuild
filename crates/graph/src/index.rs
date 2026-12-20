@@ -2,7 +2,7 @@
 //! Bzlmod `ModuleIndex`, memory accounting, and paginated query execution.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -490,12 +490,73 @@ impl GraphIndex {
         &self.label_arena[start as usize..(start + len) as usize]
     }
 
+    /// Iterates over every snapshot node ID without exposing the CSR vectors.
+    pub fn node_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        0..self.label_spans.len() as u32
+    }
+
     /// Looks up a target node ID by exact Bazel label in $O(\log N)$ time.
     pub fn lookup_label(&self, label: &str) -> Option<u32> {
         self.sorted_by_label
             .binary_search_by(|&id| self.label(id).cmp(label))
             .ok()
             .map(|pos| self.sorted_by_label[pos])
+    }
+
+    /// Returns the full dependency closure of `roots` without exposing the CSR storage.
+    pub fn dependency_closure(
+        &self,
+        roots: &[u32],
+        limits: crate::TraversalLimits,
+    ) -> Result<crate::GraphSubgraph, GraphError> {
+        let mut visited = HashSet::with_capacity(roots.len().min(limits.max_nodes));
+        let mut nodes = Vec::with_capacity(visited.capacity());
+        let mut queue = VecDeque::with_capacity(roots.len().min(limits.max_nodes));
+        let mut edges = Vec::with_capacity(limits.max_edges.min(1024));
+        for &root in roots {
+            if root as usize >= self.label_spans.len() {
+                return Err(GraphError::NotFound(format!("unknown node id {root}")));
+            }
+            if visited.contains(&root) {
+                continue;
+            }
+            if visited.len() >= limits.max_nodes {
+                return Err(GraphError::TraversalLimit {
+                    resource: "nodes",
+                    limit: limits.max_nodes,
+                });
+            }
+            visited.insert(root);
+            nodes.push(root);
+            queue.push_back(root);
+        }
+        while let Some(node) = queue.pop_front() {
+            let idx = node as usize;
+            let start = self.fwd_offsets[idx] as usize;
+            let end = self.fwd_offsets[idx + 1] as usize;
+            for &dependency in &self.fwd_targets[start..end] {
+                if edges.len() >= limits.max_edges {
+                    return Err(GraphError::TraversalLimit {
+                        resource: "edges",
+                        limit: limits.max_edges,
+                    });
+                }
+                edges.push((node, dependency));
+                if visited.contains(&dependency) {
+                    continue;
+                }
+                if visited.len() >= limits.max_nodes {
+                    return Err(GraphError::TraversalLimit {
+                        resource: "nodes",
+                        limit: limits.max_nodes,
+                    });
+                }
+                visited.insert(dependency);
+                nodes.push(dependency);
+                queue.push_back(dependency);
+            }
+        }
+        Ok(crate::GraphSubgraph { nodes, edges })
     }
 
     /// Returns the estimated heap footprint of this index in bytes (used for LRU eviction).
@@ -771,7 +832,7 @@ impl GraphIndex {
         false
     }
 
-    fn node_view(&self, id: u32) -> NodeView {
+    pub fn node_view(&self, id: u32) -> NodeView {
         let idx = id as usize;
         let dep_count = self.fwd_offsets[idx + 1] - self.fwd_offsets[idx];
         let dependent_count = self.rev_offsets[idx + 1] - self.rev_offsets[idx];
@@ -1019,6 +1080,100 @@ api/handler.rs
         let snapshot =
             build_snapshot(parsed, changes, Some(modules), sample_meta()).expect("build snapshot");
         GraphIndex::from_snapshot(&snapshot).expect("build index")
+    }
+
+    #[test]
+    fn dependency_closure_covers_a_dag_once_and_honors_defaults() {
+        let index = build_sample_index();
+        let root = index.lookup_label("//app:server").unwrap();
+        let subgraph = index
+            .dependency_closure(&[root], crate::TraversalLimits::default())
+            .expect("complete closure");
+        let mut labels: Vec<&str> = subgraph.nodes.iter().map(|&id| index.label(id)).collect();
+        assert_eq!(labels[0], "//app:server");
+        labels.sort_unstable();
+        assert_eq!(
+            labels,
+            vec![
+                "//api:handler",
+                "//api:handler.rs",
+                "//app:main.rs",
+                "//app:server",
+                "//core:util",
+                "//core:util.rs",
+                "//proto:gen",
+                "//proto:wire.rs",
+                "@crates//:serde",
+            ]
+        );
+        assert_eq!(subgraph.edges.len(), 8);
+        assert_eq!(crate::TraversalLimits::default().max_nodes, 50_000);
+        assert_eq!(crate::TraversalLimits::default().max_edges, 200_000);
+
+        let disconnected = index.lookup_label("//internal:helper").unwrap();
+        let only_root = index
+            .dependency_closure(&[disconnected], crate::TraversalLimits::default())
+            .unwrap();
+        assert_eq!(only_root.nodes, vec![disconnected]);
+        assert!(only_root.edges.is_empty());
+        let empty = index
+            .dependency_closure(&[], crate::TraversalLimits::default())
+            .unwrap();
+        assert!(empty.nodes.is_empty() && empty.edges.is_empty());
+        assert!(matches!(
+            index.dependency_closure(&[u32::MAX], crate::TraversalLimits::default()),
+            Err(GraphError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn dependency_closure_deduplicates_diamonds_and_stops_at_limits() {
+        let query = r#"
+{"type":"RULE","rule":{"name":"//diamond:top","ruleClass":"rust_library","ruleInput":["//diamond:left","//diamond:right"]}}
+{"type":"RULE","rule":{"name":"//diamond:left","ruleClass":"rust_library","ruleInput":["//diamond:shared"]}}
+{"type":"RULE","rule":{"name":"//diamond:right","ruleClass":"rust_library","ruleInput":["//diamond:shared"]}}
+{"type":"RULE","rule":{"name":"//diamond:shared","ruleClass":"rust_library","ruleInput":["//diamond:leaf"]}}
+{"type":"RULE","rule":{"name":"//diamond:leaf","ruleClass":"rust_library","ruleInput":[]}}
+"#;
+        let parsed = parse_bazel_query(Cursor::new(query)).expect("parse diamond");
+        let snapshot =
+            build_snapshot(parsed, vec![], None, sample_meta()).expect("diamond snapshot");
+        let index = GraphIndex::from_snapshot(&snapshot).expect("diamond index");
+        let top = index.lookup_label("//diamond:top").unwrap();
+        let closure = index
+            .dependency_closure(&[top], crate::TraversalLimits::default())
+            .expect("diamond closure");
+        assert_eq!(closure.nodes.len(), 5);
+        assert_eq!(closure.edges.len(), 5);
+
+        let sample = build_sample_index();
+        let root = sample.lookup_label("//app:server").unwrap();
+        assert!(matches!(
+            sample.dependency_closure(
+                &[root],
+                crate::TraversalLimits {
+                    max_nodes: 2,
+                    max_edges: 200_000,
+                }
+            ),
+            Err(GraphError::TraversalLimit {
+                resource: "nodes",
+                limit: 2
+            })
+        ));
+        assert!(matches!(
+            sample.dependency_closure(
+                &[root],
+                crate::TraversalLimits {
+                    max_nodes: 50_000,
+                    max_edges: 3,
+                }
+            ),
+            Err(GraphError::TraversalLimit {
+                resource: "edges",
+                limit: 3
+            })
+        ));
     }
 
     #[test]

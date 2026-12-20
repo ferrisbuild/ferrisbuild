@@ -32,6 +32,7 @@ use crate::api::BesApiState;
 use crate::graph_store::{
     GraphLookup, GraphMeta, GraphStore, GraphStoreError, WorkspaceState, WorkspaceStatus,
 };
+use crate::models::BuildStatus;
 use crate::redact;
 use rbe_core::principal::{Principal, Role};
 use rbe_core::tenant::{Membership, Tenant};
@@ -51,8 +52,8 @@ const PUBLIC_GRAPH_LOAD_ERROR: &str = "failed to load graph snapshot";
 /// (including anonymous public BES visitors) so internal storage error details
 /// are sanitized before leaving the server.
 pub(crate) struct GraphReader {
-    membership: Membership,
-    readonly: bool,
+    pub(crate) membership: Membership,
+    pub(crate) readonly: bool,
 }
 
 impl<S: Send + Sync> FromRequestParts<S> for GraphReader {
@@ -188,6 +189,12 @@ struct GraphUnavailableResponse {
     meta: GraphMeta,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_status: Option<BuildStatus>,
 }
 
 fn require_store(state: &BesApiState) -> Result<&Arc<GraphStore>, Response> {
@@ -335,15 +342,31 @@ fn redact_status(status: &mut WorkspaceStatus, readonly: bool) {
     }
 }
 
-fn loading_response(mut meta: GraphMeta) -> Response {
-    redact_meta(&mut meta);
-    let body = GraphUnavailableResponse {
-        state: WorkspaceState::Loading,
-        tenant: meta.tenant.clone(),
-        workspace: meta.workspace.clone(),
-        meta,
-        error: None,
-    };
+impl GraphUnavailableResponse {
+    fn new(state: WorkspaceState, mut meta: GraphMeta, error: Option<String>) -> Self {
+        redact_meta(&mut meta);
+        Self {
+            state,
+            tenant: meta.tenant.clone(),
+            workspace: meta.workspace.clone(),
+            meta,
+            error,
+            next_seq: None,
+            summary_seq: None,
+            build_status: None,
+        }
+    }
+
+    fn with_build(mut self, next_seq: i64, summary_seq: i64, build_status: BuildStatus) -> Self {
+        self.next_seq = Some(next_seq);
+        self.summary_seq = Some(summary_seq);
+        self.build_status = Some(build_status);
+        self
+    }
+}
+
+fn loading_response(meta: GraphMeta) -> Response {
+    let body = GraphUnavailableResponse::new(WorkspaceState::Loading, meta, None);
     (
         StatusCode::SERVICE_UNAVAILABLE,
         [(header::RETRY_AFTER, "1")],
@@ -352,15 +375,48 @@ fn loading_response(mut meta: GraphMeta) -> Response {
         .into_response()
 }
 
-fn error_state_response(mut meta: GraphMeta, message: String, readonly: bool) -> Response {
-    redact_meta(&mut meta);
-    let body = GraphUnavailableResponse {
-        state: WorkspaceState::Error,
-        tenant: meta.tenant.clone(),
-        workspace: meta.workspace.clone(),
+fn error_state_response(meta: GraphMeta, message: String, readonly: bool) -> Response {
+    let body = GraphUnavailableResponse::new(
+        WorkspaceState::Error,
         meta,
-        error: Some(sanitize_error_message(message, readonly)),
-    };
+        Some(sanitize_error_message(message, readonly)),
+    );
+    (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+}
+
+pub(crate) fn loading_response_with_build(
+    meta: GraphMeta,
+    next_seq: i64,
+    summary_seq: i64,
+    build_status: BuildStatus,
+) -> Response {
+    let body = GraphUnavailableResponse::new(WorkspaceState::Loading, meta, None).with_build(
+        next_seq,
+        summary_seq,
+        build_status,
+    );
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [(header::RETRY_AFTER, "1")],
+        Json(body),
+    )
+        .into_response()
+}
+
+pub(crate) fn error_state_response_with_build(
+    meta: GraphMeta,
+    message: String,
+    readonly: bool,
+    next_seq: i64,
+    summary_seq: i64,
+    build_status: BuildStatus,
+) -> Response {
+    let body = GraphUnavailableResponse::new(
+        WorkspaceState::Error,
+        meta,
+        Some(sanitize_error_message(message, readonly)),
+    )
+    .with_build(next_seq, summary_seq, build_status);
     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
 
@@ -899,6 +955,52 @@ mod tests {
             req.extensions_mut().insert(principal);
         }
         router.clone().oneshot(req).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn build_graph_loading_and_error_keep_sequence_and_redact_diagnostics() {
+        let (_dir, _router, store, _metrics) = test_api_with_store(None).await;
+        let (bytes, sha) = sample_snapshot_zstd("demo-ws", 0);
+        store
+            .publish(&Tenant::shared(), "demo-ws", bytes, Some(&sha))
+            .await
+            .unwrap();
+        let meta = store.status(&Tenant::shared(), "demo-ws").meta.unwrap();
+
+        let loading = loading_response_with_build(meta.clone(), 8, 6, BuildStatus::InProgress);
+        assert_eq!(loading.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(loading.headers()[header::RETRY_AFTER], "1");
+        let loading_body: GraphUnavailableResponse = serde_json::from_slice(
+            &axum::body::to_bytes(loading.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(loading_body.state, WorkspaceState::Loading);
+        assert_eq!(loading_body.next_seq, Some(8));
+        assert_eq!(loading_body.summary_seq, Some(6));
+        assert_eq!(loading_body.build_status, Some(BuildStatus::InProgress));
+
+        let failed = error_state_response_with_build(
+            meta,
+            "read https://user:password@example.invalid/private/graph".to_string(),
+            true,
+            9,
+            7,
+            BuildStatus::Failure,
+        );
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let failed_body: GraphUnavailableResponse = serde_json::from_slice(
+            &axum::body::to_bytes(failed.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(failed_body.state, WorkspaceState::Error);
+        assert_eq!(failed_body.next_seq, Some(9));
+        assert_eq!(failed_body.summary_seq, Some(7));
+        assert_eq!(failed_body.build_status, Some(BuildStatus::Failure));
+        assert_eq!(failed_body.error.as_deref(), Some(PUBLIC_GRAPH_LOAD_ERROR));
     }
 
     #[tokio::test]

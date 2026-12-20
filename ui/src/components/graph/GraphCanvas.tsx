@@ -68,8 +68,14 @@ export interface GraphCanvasProps {
 }
 
 function minimapNodeColor(node: GraphFlowNode): string {
-  if (node.type === "targetNode" && node.data.isFocus) {
-    return "var(--primary)";
+  if (node.type === "targetNode") {
+    const status = node.data.node.build_overlay?.status;
+    if (status === "failed") return "var(--destructive)";
+    if (status === "done") return "var(--success)";
+    if (status === "cached") return "var(--chart-2)";
+    if (status === "pending") return "var(--primary)";
+    if (status === "unmapped") return "var(--warning)";
+    if (node.data.isFocus) return "var(--primary)";
   }
   if (node.type === "loadMoreNode") {
     return "var(--muted-foreground)";
@@ -197,6 +203,7 @@ export default function GraphCanvas({
             variant={BackgroundVariant.Dots}
             gap={20}
             size={1}
+            bgColor="var(--background)"
             color="var(--border)"
           />
           <Controls showInteractive={false} />

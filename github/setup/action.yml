@@ -1,18 +1,18 @@
 # FerrisBuild setup for GitHub Actions using short-lived OIDC tokens (zero stored secrets).
-# Each repository opts into the capabilities it wants: bes (default "true"),
-# remote-cache (default "false"), remote-execution (default "false", requires
-# remote-cache: true), and remote-downloader (default "false", requires
-# remote-cache: true). When bes, remote-cache, and remote-execution are all false it writes an empty .bazelrc.ferris
-# with enabled=false without requesting a token or downloading ferris-cli.
-# When at least one capability is enabled it installs ferris-cli with SHA-256 verification,
+# Each repository opts into capabilities: bes (default "true"), remote-cache
+# (default "false"), remote-execution (default "false", requires remote-cache),
+# remote-downloader (default "false", requires remote-cache), and graph
+# (default "false"). When all are false it writes an empty .bazelrc.ferris with
+# enabled=false without requesting a token or downloading ferris-cli.
+# When any capability is enabled it installs ferris-cli with SHA-256 verification,
 # writes a credential-helper wrapper and .bazelrc.ferris (included via
-# `try-import %workspace%/.bazelrc.ferris`), and appends a filtered Build Event Service
-# link to $GITHUB_STEP_SUMMARY when bes is true.
-# On fork pull requests (no ACTIONS_ID_TOKEN_REQUEST_URL) it writes an empty .bazelrc.ferris
-# so the job runs cleanly on the GitHub-hosted runner without failing.
-# Refuses pull_request_target unconditionally.
+# `try-import %workspace%/.bazelrc.ferris`), and appends a filtered BES link to
+# $GITHUB_STEP_SUMMARY when bes is true. graph publishes only on
+# push/workflow_dispatch directly on the repository default branch.
+# On fork pull requests (no ACTIONS_ID_TOKEN_REQUEST_URL) it writes an empty rc
+# so the job runs locally without failing. Refuses pull_request_target.
 name: FerrisBuild setup
-description: Opt-in Bazel BES, remote cache, and remote execution configuration using GitHub Actions OIDC.
+description: Opt-in Bazel BES, remote cache, remote execution, and dependency graph publishing using GitHub Actions OIDC.
 inputs:
   tenant:
     description: FerrisBuild tenant name allowed for this repository.
@@ -85,6 +85,22 @@ inputs:
     description: Override JOB_NAME build metadata (defaults to GITHUB_JOB; align with github/prepare in matrix jobs).
     required: false
     default: ""
+  graph:
+    description: Publish a dependency graph snapshot on push/workflow_dispatch of the repository default branch ("true" or "false").
+    required: false
+    default: "false"
+  progress:
+    description: Publish all action execution events for live build progress ("true" or "false").
+    required: false
+    default: "false"
+  workspace:
+    description: Optional workspace slug for GRAPH_WORKSPACE and graph publish; leave empty in multi-workspace jobs and override per Bazel invocation.
+    required: false
+    default: ""
+  dir:
+    description: Workspace directory whose dependency graph is extracted.
+    required: false
+    default: .
 outputs:
   enabled:
     description: Whether FerrisBuild OIDC credentials were configured ("true" or "false").
@@ -92,8 +108,11 @@ outputs:
   bazelrc:
     description: Path to the generated .bazelrc file.
     value: ${{ steps.setup.outputs.bazelrc }}
+  ferris-cli:
+    description: Path to the installed or supplied ferris-cli binary; empty when setup is disabled.
+    value: ${{ steps.setup.outputs.ferris-cli }}
   builds-url:
-    description: Filtered BES URL for this tenant and commit, or empty when disabled or when bes is false.
+    description: Filtered BES URL for this tenant, job, run, attempt, and commit, or empty when disabled or when bes is false.
     value: ${{ steps.setup.outputs.builds-url }}
 runs:
   using: composite
@@ -119,5 +138,10 @@ runs:
         FERRIS_SETUP_CACHE_DURATION: ${{ inputs.credential-cache-duration }}
         FERRIS_SETUP_WRITE_SUMMARY: ${{ inputs.write-summary }}
         FERRIS_SETUP_JOB_NAME: ${{ inputs.job-name }}
+        FERRIS_SETUP_GRAPH: ${{ inputs.graph }}
+        FERRIS_SETUP_PROGRESS: ${{ inputs.progress }}
+        FERRIS_SETUP_WORKSPACE: ${{ inputs.workspace }}
+        FERRIS_SETUP_DIR: ${{ inputs.dir }}
+        FERRIS_SETUP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         FERRIS_SETUP_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       run: exec bash "${GITHUB_ACTION_PATH}/setup.sh"

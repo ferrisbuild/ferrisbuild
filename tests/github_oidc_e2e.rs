@@ -13,11 +13,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Query as AxumQuery, State as AxumState};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use chrono::{Duration as ChronoDuration, Utc};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
 use prost::Message as _;
 use prost_types::Any;
 use rbe_core::grpc_credentials::BearerAuth;
@@ -25,9 +26,9 @@ use rbe_core::types::DigestInfo;
 use rbe_graph::{build_snapshot, encode_zstd, parse_bazel_query, parse_mod_graph, SnapshotMeta};
 use rbe_proto::build::bazel::build_event_stream::workspace_status::Item as WorkspaceStatusItem;
 use rbe_proto::build::bazel::build_event_stream::{
-    build_event::Payload as BesPayload, file::File as BesFileLocation, ActionExecuted,
-    BuildEvent as BazelBuildEvent, BuildFinished, BuildMetadata, BuildStarted, File as BesFile,
-    UnstructuredCommandLine, WorkspaceStatus,
+    build_event::Payload as BesPayload, build_finished::ExitCode, file::File as BesFileLocation,
+    ActionExecuted, BuildEvent as BazelBuildEvent, BuildFinished, BuildMetadata, BuildStarted,
+    File as BesFile, UnstructuredCommandLine, WorkspaceStatus,
 };
 use rbe_proto::build::bazel::remote::asset::v1::{fetch_client::FetchClient, FetchBlobRequest};
 use rbe_proto::build::bazel::remote::execution::v2::{
@@ -53,6 +54,7 @@ use rbe_proto::google::devtools::build::v1::{
     BuildEvent as GoogleBuildEvent, OrderedBuildEvent, PublishBuildToolEventStreamRequest,
     StreamId,
 };
+use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
 use tokio::process::{Child, Command as TokioCommand};
 use tonic::transport::Channel;
@@ -214,6 +216,14 @@ async fn start_server(github_issuer: &str) -> RunningServer {
 }
 
 async fn start_server_with_public_bes(github_issuer: &str, public_bes: bool) -> RunningServer {
+    start_server_configured(github_issuer, public_bes, &[]).await
+}
+
+async fn start_server_configured(
+    github_issuer: &str,
+    public_bes: bool,
+    extra_env: &[(&str, &str)],
+) -> RunningServer {
     let bin = PathBuf::from(std::env::var("RBE_SERVER_BIN").expect("RBE_SERVER_BIN is not set"));
     let dir = TempDir::new().unwrap();
     let config_path = dir.path().join("github-oidc.json");
@@ -243,6 +253,7 @@ async fn start_server_with_public_bes(github_issuer: &str, public_bes: bool) -> 
         )
         .env("FERRIS_TENANT_MAX_CPU_MINUTES_PER_DAY", "*=120")
         .env("FERRIS_GITHUB_OIDC_CONFIG", &config_path)
+        .envs(extra_env.iter().copied())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(err_log))
         .kill_on_drop(true)
@@ -1265,6 +1276,7 @@ async fn setup_action_and_real_ferris_cli_authenticate_reapi_and_bes_against_rea
         .env("GITHUB_REPOSITORY", "xangcastle/rules_vite")
         .env("GITHUB_SHA", commit_sha)
         .env("GITHUB_RUN_ID", "9001")
+        .env("GITHUB_RUN_ATTEMPT", "2")
         .env("GITHUB_JOB", "test")
         .env("ACTIONS_ID_TOKEN_REQUEST_URL", &token_url)
         .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "gh-actions-e2e-req-token")
@@ -1438,7 +1450,7 @@ async fn setup_action_and_real_ferris_cli_authenticate_reapi_and_bes_against_rea
     let summary_text = std::fs::read_to_string(&gh_summary).unwrap();
     assert!(
         summary_text.contains(&format!(
-            "{}/builds?tenant={TENANT}&commit={commit_sha}",
+            "{}/builds?tenant={TENANT}&job=test&run_id=9001&attempt=2&commit={commit_sha}",
             server.http_base
         )),
         "{summary_text}"
@@ -1480,6 +1492,7 @@ async fn setup_action_opt_in_bes_only_and_cache_exec_authenticate_against_real_s
         .env("GITHUB_REPOSITORY", "xangcastle/rules_vite")
         .env("GITHUB_SHA", commit_sha)
         .env("GITHUB_RUN_ID", "9002")
+        .env("GITHUB_RUN_ATTEMPT", "1")
         .env("GITHUB_JOB", "bes-only")
         .env("ACTIONS_ID_TOKEN_REQUEST_URL", &token_url)
         .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "gh-actions-e2e-req-token")
@@ -1653,13 +1666,13 @@ async fn setup_action_opt_in_bes_only_and_cache_exec_authenticate_against_real_s
     assert!(std::fs::read_to_string(&bes_summary)
         .unwrap()
         .contains(&format!(
-            "{}/builds?tenant={TENANT}&commit={commit_sha}",
+            "{}/builds?tenant={TENANT}&job=bes-only&run_id=9002&attempt=1&commit={commit_sha}",
             server.http_base
         )));
     assert!(std::fs::read_to_string(&bes_out)
         .unwrap()
         .contains(&format!(
-            "builds-url={}/builds?tenant={TENANT}&commit={commit_sha}",
+            "builds-url={}/builds?tenant={TENANT}&job=bes-only&run_id=9002&attempt=1&commit={commit_sha}",
             server.http_base
         )));
 
@@ -2562,6 +2575,41 @@ async fn real_server_serves_public_bes_readonly_isolates_shared_and_redacts_gith
         .collect();
     assert_eq!(ids, vec![pub_inv]);
 
+    let graph_resp = http
+        .get(format!("{http_base}/api/builds/{pub_inv}/graph?limit=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(graph_resp.status(), StatusCode::OK);
+    let graph: serde_json::Value =
+        serde_json::from_slice(&graph_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(graph["state"], "unavailable");
+    assert_eq!(graph["build_status"], "failure");
+    assert_eq!(graph["next_seq"], 6);
+    assert_eq!(graph["summary_seq"], 6);
+    assert_eq!(graph["total"], 1);
+    assert_eq!(graph["nodes"][0]["label"], "//pkg:public_test");
+    assert_eq!(graph["nodes"][0]["status"], "failed");
+    assert!(graph["nodes"][0].get("command_line").is_none());
+
+    let delta_resp = http
+        .get(format!(
+            "{http_base}/api/builds/{pub_inv}/graph/delta?since_seq=4"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(delta_resp.status(), StatusCode::OK);
+    let delta: serde_json::Value =
+        serde_json::from_slice(&delta_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(delta["next_seq"], 6);
+    assert_eq!(delta["summary_seq"], 6);
+    assert_eq!(delta["build_status"], "failure");
+    assert_eq!(delta["resync_required"], false);
+    assert_eq!(delta["deltas"].as_array().unwrap().len(), 1);
+    assert_eq!(delta["deltas"][0]["label"], "//pkg:public_test");
+    assert_eq!(delta["deltas"][0]["status"], "failed");
+
     let inputs_resp = http
         .get(format!("{http_base}/api/builds/{pub_inv}/inputs"))
         .send()
@@ -2606,6 +2654,8 @@ async fn real_server_serves_public_bes_readonly_isolates_shared_and_redacts_gith
         format!("/api/builds/{private_inv}/events"),
         format!("/api/builds/{private_inv}/log"),
         format!("/api/builds/{private_inv}/inputs"),
+        format!("/api/builds/{private_inv}/graph"),
+        format!("/api/builds/{private_inv}/graph/delta?since_seq=0"),
         format!(
             "/api/builds/{private_inv}/blobs/{}/{}",
             shared_secret_digest.hash, shared_secret_digest.size_bytes
@@ -2668,6 +2718,85 @@ async fn real_server_serves_public_bes_readonly_isolates_shared_and_redacts_gith
         .await
         .unwrap();
     assert_eq!(internal_ok.status(), StatusCode::OK);
+
+    let enabled_config = std::fs::read_to_string(&config_path).unwrap();
+    let mut disabled_config: serde_json::Value = serde_json::from_str(&enabled_config).unwrap();
+    disabled_config["repos"][0]["disabled"] = serde_json::json!(true);
+    std::fs::write(&config_path, disabled_config.to_string()).unwrap();
+    let disabled_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = http
+            .get(format!("{http_base}/api/builds/{pub_inv}/graph"))
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::UNAUTHORIZED {
+            break;
+        }
+        assert!(Instant::now() < disabled_deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::write(&config_path, "not json\n").unwrap();
+    let preserved = http
+        .get(format!("{http_base}/api/builds/{pub_inv}/graph"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preserved.status(), StatusCode::UNAUTHORIZED);
+    std::fs::write(&config_path, enabled_config).unwrap();
+    let restored_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let response = http
+            .get(format!("{http_base}/api/builds/{pub_inv}/graph"))
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::OK {
+            break;
+        }
+        assert!(Instant::now() < restored_deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    std::fs::write(
+        dir.path().join("bes").join(pub_inv).join("events.jsonl"),
+        "not json\n",
+    )
+    .unwrap();
+    let empty_resp = http
+        .get(format!(
+            "{http_base}/api/builds/{pub_inv}/graph/delta?since_seq=6"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_resp.status(), StatusCode::OK);
+    let empty: serde_json::Value =
+        serde_json::from_slice(&empty_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(empty["next_seq"], 6);
+    assert_eq!(empty["summary_seq"], 6);
+    assert_eq!(empty["build_status"], "failure");
+    assert!(empty["deltas"].as_array().unwrap().is_empty());
+    assert_eq!(empty["resync_required"], false);
+    let metrics = http
+        .get(format!("{http_base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let snapshot_requests = metrics
+        .lines()
+        .find(|line| {
+            line.starts_with("rbe_build_graph_requests_total{outcome=\"ok\",route=\"snapshot\"} ")
+        })
+        .and_then(|line| line.split_whitespace().last())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or_else(|| panic!("missing snapshot metric: {metrics}"));
+    assert!(snapshot_requests >= 2, "{metrics}");
+    assert!(metrics.contains("rbe_build_graph_requests_total{outcome=\"ok\",route=\"delta\"} 2"));
+    assert!(!metrics.contains("invocation_id="));
 
     let _ = child.start_kill();
 }
@@ -3215,7 +3344,7 @@ async fn real_server_allows_default_branch_github_oidc_graph_publish_for_public_
     let fake_bazel = dir.path().join("fake-bazel.sh");
     std::fs::write(
         &fake_bazel,
-        "#!/usr/bin/env bash\nset -euo pipefail\nif [[ \"$1\" == \"query\" ]]; then\n  printf '%s\\n' '{\"type\":\"SOURCE_FILE\",\"sourceFile\":{\"name\":\"//lib:core.rs\"}}' '{\"type\":\"RULE\",\"rule\":{\"name\":\"//lib:core\",\"ruleClass\":\"rust_library\",\"ruleInput\":[\"//lib:core.rs\"]}}'\n  exit 0\nfi\nexit 1\n",
+        "#!/usr/bin/env bash\nset -euo pipefail\nif [[ -n \"${FERRIS_TEST_BAZEL_LOG:-}\" ]]; then\n  printf '%s\\n' \"$*\" >> \"${FERRIS_TEST_BAZEL_LOG}\"\nfi\nif [[ \"$1\" == --bazelrc=* ]]; then\n  shift\nfi\nif [[ \"${!#}\" != \"--bes_backend=\" ]]; then\n  echo 'BES was not disabled' >&2\n  exit 90\nfi\nif [[ \"$1\" == \"query\" ]]; then\n  printf '%s\\n' '{\"type\":\"SOURCE_FILE\",\"sourceFile\":{\"name\":\"//lib:core.rs\"}}' '{\"type\":\"RULE\",\"rule\":{\"name\":\"//lib:core\",\"ruleClass\":\"rust_library\",\"ruleInput\":[\"//lib:core.rs\"]}}'\n  exit 0\nfi\nif [[ \"$1\" == \"mod\" ]]; then\n  printf '%s\\n' '{\"key\":\"<root>\",\"name\":\"cli_root\",\"version\":\"\",\"apparentName\":\"cli_root\",\"dependencies\":[],\"indirectDependencies\":[],\"cycles\":[],\"root\":true}'\n  exit 0\nfi\nexit 1\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -3264,6 +3393,103 @@ async fn real_server_allows_default_branch_github_oidc_graph_publish_for_public_
         .await
         .unwrap();
     assert_eq!(cli_roots.status(), StatusCode::OK);
+
+    let fake_bin_dir = dir.path().join("fake-bin");
+    std::fs::create_dir_all(&fake_bin_dir).unwrap();
+    std::fs::copy(&fake_bazel, fake_bin_dir.join("bazel")).unwrap();
+    std::fs::copy(&fake_bazel, fake_bin_dir.join("bazelisk")).unwrap();
+    let bazel_log = dir.path().join("bazel-argv.log");
+    for (workspace, checkout) in [
+        ("cli_root", dir.path().join("checkout-root")),
+        ("cli_nested", dir.path().join("checkout-nested")),
+    ] {
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::write(
+            checkout.join("MODULE.bazel"),
+            format!("module(name = \"{workspace}\")\n"),
+        )
+        .unwrap();
+        let bazelrc = checkout.join(".bazelrc.ferris");
+        let setup_out = TokioCommand::new(setup_script_path())
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    fake_bin_dir.display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
+            .env("GITHUB_EVENT_NAME", "push")
+            .env("GITHUB_REF", "refs/heads/main")
+            .env("GITHUB_REF_NAME", "main")
+            .env("GITHUB_REPOSITORY", "xangcastle/rules_vite")
+            .env("GITHUB_SERVER_URL", "https://github.com")
+            .env("GITHUB_SHA", "cafebabe0001")
+            .env("GITHUB_RUN_ID", "9001")
+            .env("GITHUB_JOB", "graph")
+            .env("GITHUB_WORKSPACE", &checkout)
+            .env("GITHUB_OUTPUT", checkout.join("github-output"))
+            .env("GITHUB_STEP_SUMMARY", checkout.join("github-summary"))
+            .env("ACTIONS_ID_TOKEN_REQUEST_URL", &token_url)
+            .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "gh-actions-e2e-req-token")
+            .env("FERRIS_SETUP_TENANT", TENANT)
+            .env("FERRIS_SETUP_GRPC_ENDPOINT", "")
+            .env("FERRIS_SETUP_BES_URL", &http_base)
+            .env("FERRIS_SETUP_BES", "false")
+            .env("FERRIS_SETUP_REMOTE_CACHE", "false")
+            .env("FERRIS_SETUP_REMOTE_EXEC", "false")
+            .env("FERRIS_SETUP_REMOTE_DOWNLOADER", "false")
+            .env("FERRIS_SETUP_GRAPH", "true")
+            .env("FERRIS_SETUP_WORKSPACE", workspace)
+            .env("FERRIS_SETUP_DIR", &checkout)
+            .env("FERRIS_SETUP_DEFAULT_BRANCH", "main")
+            .env("FERRIS_SETUP_CLI", &cli_bin)
+            .env("FERRIS_SETUP_BAZELRC", &bazelrc)
+            .env("FERRIS_SETUP_AUDIENCE", AUDIENCE)
+            .env("FERRIS_SETUP_VERSION", "")
+            .env("FERRIS_SETUP_SHA256", "")
+            .env("FERRIS_SETUP_RELEASE_REPO", "ferrisbuild/ferrisbuild")
+            .env("FERRIS_SETUP_WRITE_SUMMARY", "false")
+            .env("FERRIS_TEST_BAZEL_LOG", &bazel_log)
+            .env("RUNNER_TEMP", &runner_temp)
+            .output()
+            .await
+            .expect("run github/setup graph publish");
+        assert!(
+            setup_out.status.success(),
+            "setup graph publish failed for {workspace}:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&setup_out.stdout),
+            String::from_utf8_lossy(&setup_out.stderr)
+        );
+        let enabled = std::fs::read_to_string(checkout.join("github-output")).unwrap();
+        assert!(enabled.contains("enabled=true"), "{enabled}");
+        assert!(enabled.contains("ferris-cli="), "{enabled}");
+    }
+
+    let argv = std::fs::read_to_string(&bazel_log).unwrap();
+    let calls: Vec<&str> = argv.lines().collect();
+    assert_eq!(calls.len(), 4, "{argv}");
+    for call in calls {
+        assert!(call.starts_with("--bazelrc="), "{call}");
+        assert!(call.ends_with("--bes_backend="), "{call}");
+    }
+
+    let anon_after_setup = http
+        .get(format!("{http_base}/api/graphs"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anon_after_setup.status(), StatusCode::OK);
+    let after_json: serde_json::Value =
+        serde_json::from_slice(&anon_after_setup.bytes().await.unwrap()).unwrap();
+    let after_ws = after_json["workspaces"].as_array().unwrap();
+    assert_eq!(after_ws.len(), 4, "{after_json}");
+    for workspace in ["cli_root", "cli_nested"] {
+        assert!(
+            after_ws.iter().any(|entry| entry["workspace"] == workspace),
+            "missing {workspace} in {after_json}"
+        );
+    }
 
     let _ = child.start_kill();
 }
@@ -3882,4 +4108,389 @@ async fn real_server_exports_per_tenant_cas_bytes_and_service_request_metrics() 
             "expected `{expected}` in /metrics:\n{body}"
         );
     }
+}
+
+struct MockGithub {
+    base_url: String,
+    head_sha: String,
+    merge_sha: String,
+    job: Mutex<(String, Option<String>)>,
+    posts: Mutex<Vec<(String, serde_json::Value)>>,
+    app_tokens: Mutex<Vec<String>>,
+}
+
+impl MockGithub {
+    fn posted(&self) -> Vec<serde_json::Value> {
+        self.posts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, body)| body.clone())
+            .collect()
+    }
+}
+
+async fn start_mock_github_status() -> Arc<MockGithub> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let api = Arc::new(MockGithub {
+        base_url,
+        head_sha: "b".repeat(40),
+        merge_sha: "c".repeat(40),
+        job: Mutex::new(("in_progress".to_string(), None)),
+        posts: Mutex::new(Vec::new()),
+        app_tokens: Mutex::new(Vec::new()),
+    });
+    let app = Router::new()
+        .fallback(axum::routing::any(github_api))
+        .with_state(api.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    api
+}
+
+async fn github_api(
+    AxumState(api): AxumState<Arc<MockGithub>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> axum::response::Response {
+    let path = uri.path();
+    if method == Method::GET && path == "/repos/xangcastle/rules_vite/installation" {
+        return axum::Json(serde_json::json!({"id": 42})).into_response();
+    }
+    if method == Method::POST && path == "/app/installations/42/access_tokens" {
+        let token = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .expect("App JWT");
+        let key = DecodingKey::from_rsa_components(GITHUB_TEST_KEY_MODULUS, "AQAB").unwrap();
+        let claims = jsonwebtoken::decode::<serde_json::Value>(
+            token,
+            &key,
+            &Validation::new(Algorithm::RS256),
+        )
+        .unwrap()
+        .claims;
+        assert_eq!(claims["iss"], "12345");
+        assert!(claims["exp"].as_i64().unwrap() - claims["iat"].as_i64().unwrap() <= 600);
+        api.app_tokens.lock().unwrap().push(token.to_string());
+        return (
+            StatusCode::CREATED,
+            axum::Json(serde_json::json!({
+                "token": "mock-installation-token",
+                "expires_at": (Utc::now() + ChronoDuration::hours(1)).to_rfc3339(),
+            })),
+        )
+            .into_response();
+    }
+    if method == Method::GET && path == "/repos/xangcastle/rules_vite/actions/runs/9001" {
+        return axum::Json(serde_json::json!({
+            "head_sha": api.merge_sha,
+            "event": "pull_request",
+            "pull_requests": [{"number": 77, "head": {"sha": api.head_sha}}],
+        }))
+        .into_response();
+    }
+    if method == Method::GET
+        && path == "/repos/xangcastle/rules_vite/actions/runs/9001/attempts/2/jobs"
+    {
+        let (status, conclusion) = api.job.lock().unwrap().clone();
+        return axum::Json(serde_json::json!({"jobs": [{
+            "id": 55,
+            "run_id": 9001,
+            "run_attempt": 2,
+            "name": "test",
+            "head_sha": api.merge_sha,
+            "status": status,
+            "conclusion": conclusion,
+        }]}))
+        .into_response();
+    }
+    if method == Method::GET && path == "/repos/xangcastle/rules_vite/pulls/77" {
+        return axum::Json(serde_json::json!({
+            "head": {"sha": api.head_sha},
+            "merge_commit_sha": api.merge_sha,
+        }))
+        .into_response();
+    }
+    if method == Method::GET
+        && path.starts_with("/repos/xangcastle/rules_vite/commits/")
+        && path.ends_with("/status")
+    {
+        let sha = path.trim_end_matches("/status").rsplit('/').next().unwrap();
+        let statuses: Vec<serde_json::Value> = api
+            .posts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(candidate, _)| candidate == sha)
+            .map(|(_, body)| body.clone())
+            .collect();
+        return axum::Json(serde_json::json!({"statuses": statuses})).into_response();
+    }
+    if method == Method::POST && path.starts_with("/repos/xangcastle/rules_vite/statuses/") {
+        let sha = path.rsplit('/').next().unwrap().to_string();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        api.posts.lock().unwrap().push((sha, payload));
+        return (StatusCode::CREATED, axum::Json(serde_json::json!({}))).into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(serde_json::json!({"message": "not found"})),
+    )
+        .into_response()
+}
+
+async fn start_server_with_status(github_issuer: &str, api_url: &str) -> RunningServer {
+    let files = TempDir::new().unwrap();
+    let app_id = files.path().join("app-id");
+    let private_key = files.path().join("private-key.pem");
+    let webhook_secret = files.path().join("webhook-secret");
+    std::fs::write(&app_id, "12345\n").unwrap();
+    std::fs::write(&private_key, GITHUB_TEST_KEY).unwrap();
+    std::fs::write(&webhook_secret, "e2e-webhook-secret\n").unwrap();
+    start_server_configured(
+        github_issuer,
+        true,
+        &[
+            ("FERRIS_GITHUB_STATUS_ENABLED", "true"),
+            ("FERRIS_GITHUB_API_URL", api_url),
+            ("FERRIS_GITHUB_APP_ID_FILE", app_id.to_str().unwrap()),
+            (
+                "FERRIS_GITHUB_APP_PRIVATE_KEY_FILE",
+                private_key.to_str().unwrap(),
+            ),
+            (
+                "FERRIS_GITHUB_WEBHOOK_SECRET_FILE",
+                webhook_secret.to_str().unwrap(),
+            ),
+            ("FERRIS_GITHUB_WEBHOOK_HOSTS", ""),
+            ("FERRIS_PUBLIC_BES_URL", "https://app.ferris.build/builds"),
+        ],
+    )
+    .await
+}
+
+fn hmac_for_webhook(body: &[u8]) -> String {
+    let secret = b"e2e-webhook-secret";
+    let mut padded = [0u8; 64];
+    padded[..secret.len()].copy_from_slice(secret);
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for index in 0..64 {
+        inner_pad[index] ^= padded[index];
+        outer_pad[index] ^= padded[index];
+    }
+    let inner = Sha256::digest([inner_pad.as_slice(), body].concat());
+    hex::encode(Sha256::digest(
+        [outer_pad.as_slice(), inner.as_slice()].concat(),
+    ))
+}
+
+async fn send_status_invocation(
+    server: &RunningServer,
+    github_issuer: &str,
+    invocation: &str,
+    metadata: HashMap<String, String>,
+) {
+    let jwt = sign_github_jwt(github_issuer, AUDIENCE, "push", "refs/heads/main");
+    let auth = BearerAuth::new(Some(&jwt)).unwrap();
+    let mut bes = PublishBuildEventClient::with_interceptor(server.grpc_channel.clone(), auth);
+    let events = vec![
+        bes_event_request(
+            invocation,
+            1,
+            bazel_any_event(BazelBuildEvent {
+                payload: Some(BesPayload::Started(BuildStarted {
+                    uuid: invocation.to_string(),
+                    command: "test".to_string(),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
+        ),
+        bes_event_request(
+            invocation,
+            2,
+            bazel_any_event(BazelBuildEvent {
+                payload: Some(BesPayload::BuildMetadata(BuildMetadata { metadata })),
+                ..Default::default()
+            }),
+        ),
+        bes_event_request(
+            invocation,
+            3,
+            bazel_any_event(BazelBuildEvent {
+                payload: Some(BesPayload::Finished(BuildFinished {
+                    exit_code: Some(ExitCode {
+                        name: "SUCCESS".to_string(),
+                        code: 0,
+                    }),
+                    ..Default::default()
+                })),
+                last_message: true,
+                ..Default::default()
+            }),
+        ),
+        bes_event_request(
+            invocation,
+            4,
+            GoogleBuildEventKind::ComponentStreamFinished(BuildComponentStreamFinished {
+                r#type: 1,
+            }),
+        ),
+    ];
+    let mut acks = bes
+        .publish_build_tool_event_stream(tokio_stream::iter(events))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut count = 0;
+    while let Some(ack) = acks.message().await.unwrap() {
+        assert_eq!(ack.stream_id.unwrap().invocation_id, invocation);
+        count += 1;
+    }
+    assert_eq!(count, 4);
+}
+
+async fn wait_for_status(
+    api: &MockGithub,
+    state: &str,
+    server: &RunningServer,
+) -> Vec<serde_json::Value> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let posts = api.posted();
+        if posts.last().and_then(|post| post["state"].as_str()) == Some(state) {
+            return posts;
+        }
+        if Instant::now() >= deadline {
+            let logs =
+                std::fs::read_to_string(server._dir.path().join("server.log")).unwrap_or_default();
+            panic!("no {state} Commit Status: {posts:?}\nserver log:\n{logs}");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn github_commit_status_e2e_waits_for_the_real_job_and_uses_pr_head() {
+    let github_issuer = start_mock_github_oidc().await;
+    let api = start_mock_github_status().await;
+    let server = start_server_with_status(&github_issuer, &api.base_url).await;
+    let metadata = HashMap::from([
+        (
+            "REPO_URL".to_string(),
+            "https://github.com/xangcastle/rules_vite".to_string(),
+        ),
+        ("COMMIT_SHA".to_string(), "b".repeat(40)),
+        ("PR_NUMBER".to_string(), "77".to_string()),
+        ("JOB_NAME".to_string(), "test".to_string()),
+        ("JOB_NAME_EXPLICIT".to_string(), "true".to_string()),
+        ("GITHUB_RUN_ID".to_string(), "9001".to_string()),
+        ("GITHUB_RUN_ATTEMPT".to_string(), "2".to_string()),
+    ]);
+    send_status_invocation(
+        &server,
+        &github_issuer,
+        "e2e-status-build",
+        metadata.clone(),
+    )
+    .await;
+    send_status_invocation(&server, &github_issuer, "e2e-status-test", metadata).await;
+    let pending = wait_for_status(&api, "pending", &server).await;
+    assert!(pending.iter().all(|post| post["state"] == "pending"));
+    assert!(pending.last().unwrap()["target_url"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("commit={}", "b".repeat(40))));
+    assert_eq!(api.app_tokens.lock().unwrap().len(), 1);
+
+    let client = reqwest::Client::new();
+    let bad = client
+        .post(format!("{}/api/webhooks/github", server.http_base))
+        .header("X-GitHub-Event", "workflow_job")
+        .header("X-GitHub-Delivery", "invalid-signature")
+        .header("X-Hub-Signature-256", format!("sha256={}", "0".repeat(64)))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    let oversized = client
+        .post(format!("{}/api/webhooks/github", server.http_base))
+        .body(vec![b'x'; 1024 * 1024 + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    *api.job.lock().unwrap() = ("completed".to_string(), Some("success".to_string()));
+    let payload = serde_json::to_vec(&serde_json::json!({
+        "workflow_job": {
+            "id": 55,
+            "run_id": 9001,
+            "run_attempt": 2,
+            "name": "test",
+            "head_sha": "c".repeat(40),
+            "status": "completed",
+            "conclusion": "success",
+        },
+        "repository": {"full_name": "xangcastle/rules_vite", "id": 1398659858},
+    }))
+    .unwrap();
+    let signature = format!("sha256={}", hmac_for_webhook(&payload));
+    let send = |delivery: &str| {
+        let payload = payload.clone();
+        let signature = signature.clone();
+        let client = client.clone();
+        let url = format!("{}/api/webhooks/github", server.http_base);
+        let delivery = delivery.to_string();
+        async move {
+            client
+                .post(url)
+                .header("X-GitHub-Event", "workflow_job")
+                .header("X-GitHub-Delivery", delivery)
+                .header("X-Hub-Signature-256", signature)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(payload)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(send("job-completed").await.status(), StatusCode::ACCEPTED);
+    assert_eq!(send("job-completed").await.status(), StatusCode::OK);
+    let posts = wait_for_status(&api, "success", &server).await;
+    assert_eq!(posts.last().unwrap()["context"], "FerrisBuild test");
+    assert!(!posts.last().unwrap()["target_url"]
+        .as_str()
+        .unwrap()
+        .contains(&"c".repeat(40)));
+
+    let metrics = client
+        .get(format!("{}/metrics", server.http_base))
+        .bearer_auth("ci-machine-token")
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics.contains("rbe_github_webhook_total{outcome=\"accepted\"} 1"));
+    assert!(metrics.contains("rbe_github_webhook_total{outcome=\"duplicate\"} 1"));
+    assert!(metrics.contains("rbe_github_webhook_total{outcome=\"too_large\"} 1"));
+    assert!(metrics.contains("rbe_github_status_pending_age_seconds 0"));
+    assert!(server
+        ._dir
+        .path()
+        .join("cache/github-status/status-queue")
+        .exists());
+    let logs = std::fs::read_to_string(server._dir.path().join("server.log")).unwrap();
+    assert!(!logs.contains("mock-installation-token"));
+    assert!(!logs.contains("e2e-webhook-secret"));
 }

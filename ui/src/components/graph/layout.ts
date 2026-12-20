@@ -94,6 +94,9 @@ export function isNavigableNode(
   focus: NodeView | null,
   direction: GraphDirection,
 ): boolean {
+  if (node.build_overlay !== undefined) {
+    return node.build_overlay.navigable ?? false;
+  }
   if (!focus || direction === "deps") {
     return node.dep_count > 0;
   }

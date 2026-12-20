@@ -10,7 +10,11 @@ trap 'rm -rf "$work_root"' EXIT
 fake_cli="${work_root}/ferris-cli"
 cat > "$fake_cli" <<'EOF'
 #!/usr/bin/env bash
+if [[ -n "${FERRIS_TEST_CLI_LOG:-}" ]]; then
+  printf '%s\n' "$*" >> "${FERRIS_TEST_CLI_LOG}"
+fi
 echo ok
+exit "${FERRIS_TEST_CLI_EXIT:-0}"
 EOF
 chmod 0755 "$fake_cli"
 
@@ -99,11 +103,14 @@ run_setup() {
     "GITHUB_OUTPUT=${last_out}" \
     "GITHUB_STEP_SUMMARY=${last_summary}" \
     "GITHUB_EVENT_NAME=push" \
+    "GITHUB_REF=refs/heads/main" \
     "GITHUB_REF_NAME=main" \
+    "FERRIS_SETUP_DEFAULT_BRANCH=main" \
     "GITHUB_SERVER_URL=https://github.com" \
     "GITHUB_REPOSITORY=xangcastle/rules_vite" \
     "GITHUB_SHA=deadbeef1234" \
     "GITHUB_RUN_ID=9001" \
+    "GITHUB_RUN_ATTEMPT=2" \
     "GITHUB_JOB=test" \
     "ACTIONS_ID_TOKEN_REQUEST_URL=http://127.0.0.1:9/oidc" \
     "ACTIONS_ID_TOKEN_REQUEST_TOKEN=secret-req-token" \
@@ -132,11 +139,14 @@ assert_file_contains "$last_rc" "common --bes_backend=grpcs://rbe-grpc.example.c
 assert_file_contains "$last_rc" "common --bes_instance_name=gh-rules-vite" "default-bes-only bes_instance_name"
 assert_file_contains "$last_rc" "common --bes_results_url=https://rbe.example.com/builds/" "default-bes-only bes_results_url"
 assert_file_contains "$last_rc" "common --bes_upload_mode=nowait_for_upload_complete" "default-bes-only bes_upload_mode"
+assert_file_not_contains "$last_rc" "--build_event_publish_all_actions" "default-bes-only progress disabled"
 assert_file_contains "$last_rc" "common --build_metadata=REPO_URL=https://github.com/xangcastle/rules_vite" "default-bes-only repo_url"
 assert_file_contains "$last_rc" "common --build_metadata=BRANCH_NAME=main" "default-bes-only branch"
 assert_file_contains "$last_rc" "common --build_metadata=COMMIT_SHA=deadbeef1234" "default-bes-only sha"
 assert_file_contains "$last_rc" "common --build_metadata=GITHUB_RUN_ID=9001" "default-bes-only run_id"
+assert_file_contains "$last_rc" "common --build_metadata=GITHUB_RUN_ATTEMPT=2" "default-bes-only run_attempt"
 assert_file_contains "$last_rc" "common --build_metadata=JOB_NAME=test" "default-bes-only job"
+assert_file_not_contains "$last_rc" "JOB_NAME_EXPLICIT" "default-bes-only no explicit job marker"
 assert_file_not_contains "$last_rc" "--remote_cache" "default-bes-only no remote_cache"
 assert_file_not_contains "$last_rc" "--remote_instance_name" "default-bes-only no remote_instance_name"
 assert_file_not_contains "$last_rc" "--remote_download" "default-bes-only no remote_download"
@@ -144,8 +154,8 @@ assert_file_not_contains "$last_rc" "--jobs=" "default-bes-only no jobs"
 assert_file_not_contains "$last_rc" "--remote_executor" "default-bes-only no remote_executor"
 assert_file_not_contains "$last_rc" "remote_downloader" "default-bes-only no remote_downloader"
 assert_file_contains "$last_out" "enabled=true" "default-bes-only enabled"
-assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "default-bes-only builds-url"
-assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "default-bes-only summary"
+assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "default-bes-only builds-url"
+assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "default-bes-only summary"
 assert_file_contains "${last_runner_temp}/ferris-bin/ferris-credential-helper" "--github-oidc --audience https://rbe-grpc.example.com" "default-bes-only helper script"
 assert_file_not_contains "${last_runner_temp}/ferris-bin/ferris-credential-helper" "secret-req-token" "default-bes-only no token leak"
 
@@ -192,8 +202,13 @@ assert_file_contains "$last_rc" "common --bes_results_url=https://rbe.example.co
 assert_file_contains "$last_rc" "common --bes_upload_mode=nowait_for_upload_complete" "cache-and-bes bes_upload_mode"
 assert_file_contains "$last_rc" "common --build_metadata=COMMIT_SHA=deadbeef1234" "cache-and-bes metadata"
 assert_file_contains "$last_out" "enabled=true" "cache-and-bes enabled"
-assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "cache-and-bes builds-url"
-assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "cache-and-bes summary"
+assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "cache-and-bes builds-url"
+assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "cache-and-bes summary"
+
+run_setup "progress-enabled" \
+  "FERRIS_SETUP_PROGRESS=true"
+assert_eq "$last_status" "0" "progress-enabled exit"
+assert_file_contains "$last_rc" "common --build_event_publish_all_actions" "progress-enabled all actions"
 
 run_setup "cache-and-exec" \
   "FERRIS_SETUP_BES=false" \
@@ -262,7 +277,7 @@ assert_file_contains "$last_rc" "common --bes_backend=grpcs://rbe-grpc.example.c
 assert_file_contains "$last_rc" "common --build_metadata=BRANCH_NAME=feat-optin" "all-three-pr branch"
 assert_file_contains "$last_rc" "common --build_metadata=PR_NUMBER=42" "all-three-pr pr_number"
 assert_file_contains "$last_out" "enabled=true" "all-three-pr enabled"
-assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "all-three-pr summary"
+assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "all-three-pr summary"
 
 run_setup "pr-head-sha" \
   "GITHUB_EVENT_NAME=pull_request" \
@@ -274,8 +289,8 @@ run_setup "pr-head-sha" \
 assert_eq "$last_status" "0" "pr-head-sha exit"
 assert_file_contains "$last_rc" "common --build_metadata=COMMIT_SHA=cafebabe5678" "pr-head-sha commit_sha"
 assert_file_not_contains "$last_rc" "common --build_metadata=COMMIT_SHA=deadbeef1234" "pr-head-sha does not use merge sha"
-assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=cafebabe5678" "pr-head-sha builds-url"
-assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&commit=cafebabe5678" "pr-head-sha summary link"
+assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=cafebabe5678" "pr-head-sha builds-url"
+assert_file_contains "$last_summary" "https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=cafebabe5678" "pr-head-sha summary link"
 assert_file_contains "$last_summary" 'on `cafebabe5678`' "pr-head-sha summary sha"
 
 run_setup "push-ignores-pr-head-sha" \
@@ -285,7 +300,18 @@ run_setup "push-ignores-pr-head-sha" \
   "FERRIS_SETUP_BES=true"
 assert_eq "$last_status" "0" "push-ignores-pr-head-sha exit"
 assert_file_contains "$last_rc" "common --build_metadata=COMMIT_SHA=deadbeef1234" "push-ignores-pr-head-sha uses github sha"
-assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "push-ignores-pr-head-sha builds-url"
+assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "push-ignores-pr-head-sha builds-url"
+
+run_setup "job-name-url-encoding" \
+  "FERRIS_SETUP_JOB_NAME=ci / lint & build+test 50% β"
+assert_eq "$last_status" "0" "job-name-url-encoding exit"
+assert_file_contains "$last_rc" "common --build_metadata=JOB_NAME_EXPLICIT=true" "job-name-url-encoding explicit marker"
+assert_file_contains "$last_out" "job=ci%20%2F%20lint%20%26%20build%2Btest%2050%25%20%CE%B2" "job-name-url-encoding encoded job"
+
+run_setup "job-name-rfc3986" \
+  "FERRIS_SETUP_JOB_NAME=ferris (root)@[]"$'\\^`{}|\x7f'
+assert_eq "$last_status" "0" "job-name-rfc3986 exit"
+assert_file_contains "$last_out" "job=ferris%20%28root%29%40%5B%5D%5C%5E%60%7B%7D%7C%7F" "job-name-rfc3986 encoded job"
 
 run_setup "bes-no-summary" \
   "FERRIS_SETUP_BES=true" \
@@ -293,7 +319,7 @@ run_setup "bes-no-summary" \
   "FERRIS_SETUP_REMOTE_EXEC=false" \
   "FERRIS_SETUP_WRITE_SUMMARY=false"
 assert_eq "$last_status" "0" "bes-no-summary exit"
-assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234" "bes-no-summary builds-url"
+assert_file_contains "$last_out" "builds-url=https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "bes-no-summary builds-url"
 assert_file_empty "$last_summary" "bes-no-summary summary skipped"
 
 run_setup "all-false" \
@@ -316,6 +342,116 @@ fi
 if [[ -e "$curl_log" ]]; then
   fail "all-false must not invoke curl"
 fi
+
+: > "${work_root}/graph-only-cli.log"
+run_setup "graph-only" \
+  "FERRIS_SETUP_GRAPH=true" \
+  "FERRIS_SETUP_WORKSPACE=rules_thrift-e2e-fbthrift" \
+  "FERRIS_SETUP_DIR=e2e/fbthrift" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_EXEC=false" \
+  "FERRIS_SETUP_BES_URL=" \
+  "FERRIS_TEST_CLI_LOG=${work_root}/graph-only-cli.log"
+assert_eq "$last_status" "0" "graph-only exit"
+assert_file_contains "$last_out" "enabled=true" "graph-only enabled"
+assert_file_contains "$last_out" "ferris-cli=${fake_cli}" "graph-only cli output"
+assert_file_not_contains "$last_out" "builds-url=http" "graph-only empty builds-url"
+assert_file_not_contains "$last_rc" "--bes_backend" "graph-only no BES backend"
+assert_file_contains "${work_root}/graph-only-cli.log" "graph publish" "graph-only publishes snapshot"
+assert_file_contains "${work_root}/graph-only-cli.log" "--github-oidc" "graph-only uses OIDC"
+assert_file_contains "${work_root}/graph-only-cli.log" "--workspace rules_thrift-e2e-fbthrift" "graph-only workspace"
+assert_file_contains "${work_root}/graph-only-cli.log" "--dir e2e/fbthrift" "graph-only dir"
+assert_file_contains "${work_root}/graph-only-cli.log" "--bazelrc ${last_rc}" "graph-only bazelrc"
+
+: > "${work_root}/graph-pr-cli.log"
+run_setup "graph-pr" \
+  "GITHUB_EVENT_NAME=pull_request" \
+  "GITHUB_REF=refs/pull/42/merge" \
+  "GITHUB_HEAD_REF=feat-graph" \
+  "FERRIS_SETUP_GRAPH=true" \
+  "FERRIS_SETUP_WORKSPACE=rules_thrift" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_EXEC=false" \
+  "FERRIS_SETUP_BES_URL=" \
+  "FERRIS_TEST_CLI_LOG=${work_root}/graph-pr-cli.log"
+assert_eq "$last_status" "0" "graph-pr exit"
+assert_file_empty "${work_root}/graph-pr-cli.log" "graph-pr never publishes"
+
+: > "${work_root}/graph-feature-cli.log"
+run_setup "graph-feature" \
+  "GITHUB_REF=refs/heads/feature" \
+  "GITHUB_REF_NAME=feature" \
+  "FERRIS_SETUP_GRAPH=true" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_EXEC=false" \
+  "FERRIS_SETUP_BES_URL=" \
+  "FERRIS_TEST_CLI_LOG=${work_root}/graph-feature-cli.log"
+assert_eq "$last_status" "0" "graph-feature exit"
+assert_file_empty "${work_root}/graph-feature-cli.log" "graph-feature never publishes"
+
+: > "${work_root}/graph-tag-cli.log"
+run_setup "graph-tag" \
+  "GITHUB_REF=refs/tags/v1.0.0" \
+  "GITHUB_REF_NAME=v1.0.0" \
+  "FERRIS_SETUP_GRAPH=true" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_EXEC=false" \
+  "FERRIS_SETUP_BES_URL=" \
+  "FERRIS_TEST_CLI_LOG=${work_root}/graph-tag-cli.log"
+assert_eq "$last_status" "0" "graph-tag exit"
+assert_file_empty "${work_root}/graph-tag-cli.log" "graph-tag never publishes"
+
+: > "${work_root}/graph-dispatch-cli.log"
+run_setup "graph-dispatch" \
+  "GITHUB_EVENT_NAME=workflow_dispatch" \
+  "FERRIS_SETUP_GRAPH=true" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_EXEC=false" \
+  "FERRIS_SETUP_BES_URL=" \
+  "FERRIS_TEST_CLI_LOG=${work_root}/graph-dispatch-cli.log"
+assert_eq "$last_status" "0" "graph-dispatch exit"
+assert_file_contains "${work_root}/graph-dispatch-cli.log" "graph publish" "graph-dispatch publishes"
+
+: > "${work_root}/graph-dispatch-feature-cli.log"
+run_setup "graph-dispatch-feature" \
+  "GITHUB_EVENT_NAME=workflow_dispatch" \
+  "GITHUB_REF=refs/heads/feature" \
+  "GITHUB_REF_NAME=feature" \
+  "FERRIS_SETUP_GRAPH=true" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_EXEC=false" \
+  "FERRIS_SETUP_BES_URL=" \
+  "FERRIS_TEST_CLI_LOG=${work_root}/graph-dispatch-feature-cli.log"
+assert_eq "$last_status" "0" "graph-dispatch-feature exit"
+assert_file_empty "${work_root}/graph-dispatch-feature-cli.log" "graph-dispatch-feature never publishes"
+
+: > "${work_root}/graph-failure-cli.log"
+run_setup "graph-failure" \
+  "FERRIS_SETUP_GRAPH=true" \
+  "FERRIS_SETUP_BES=false" \
+  "FERRIS_SETUP_REMOTE_CACHE=false" \
+  "FERRIS_SETUP_REMOTE_EXEC=false" \
+  "FERRIS_SETUP_BES_URL=" \
+  "FERRIS_TEST_CLI_LOG=${work_root}/graph-failure-cli.log" \
+  "FERRIS_TEST_CLI_EXIT=17"
+assert_eq "$last_status" "0" "graph-failure keeps build green"
+assert_file_contains "$last_stdout" "::warning::graph publish failed" "graph-failure warning"
+
+run_setup "workspace-metadata" \
+  "FERRIS_SETUP_WORKSPACE=rules_thrift-e2e-fbthrift"
+assert_eq "$last_status" "0" "workspace-metadata exit"
+assert_file_contains "$last_rc" "common --build_metadata=GRAPH_WORKSPACE=rules_thrift-e2e-fbthrift" "workspace-metadata value"
+
+run_setup "bad-workspace" \
+  "FERRIS_SETUP_WORKSPACE=../bad"
+assert_eq "$last_status" "1" "bad-workspace exit"
+assert_file_contains "$last_stdout" "::error::invalid workspace" "bad-workspace message"
 
 run_setup "exec-without-cache-bes-true" \
   "FERRIS_SETUP_BES=true" \
@@ -355,6 +491,8 @@ for bad_case in \
   "bad-cache:FERRIS_SETUP_REMOTE_CACHE=1" \
   "bad-exec-empty:FERRIS_SETUP_REMOTE_EXEC=" \
   "bad-summary:FERRIS_SETUP_WRITE_SUMMARY=maybe" \
+  "bad-graph:FERRIS_SETUP_GRAPH=yes" \
+  "bad-progress:FERRIS_SETUP_PROGRESS=yes" \
   "bad-download-outputs:FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS=bogus" \
   "bad-jobs-zero:FERRIS_SETUP_JOBS=0" \
   "bad-jobs-text:FERRIS_SETUP_JOBS=fast"; do
@@ -399,8 +537,8 @@ assert_file_contains "$last_rc" "common --remote_cache=grpcs://app.ferris.build"
 assert_file_contains "$last_rc" "common --remote_executor=grpcs://app.ferris.build" "single-host-default remote_executor"
 assert_file_contains "$last_rc" "common --bes_backend=grpcs://app.ferris.build" "single-host-default bes_backend"
 assert_file_contains "$last_rc" "common --bes_results_url=https://app.ferris.build/builds/" "single-host-default bes_results_url"
-assert_file_contains "$last_out" "builds-url=https://app.ferris.build/builds?tenant=gh-rules-vite&commit=deadbeef1234" "single-host-default builds-url"
-assert_file_contains "$last_summary" "https://app.ferris.build/builds?tenant=gh-rules-vite&commit=deadbeef1234" "single-host-default summary"
+assert_file_contains "$last_out" "builds-url=https://app.ferris.build/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "single-host-default builds-url"
+assert_file_contains "$last_summary" "https://app.ferris.build/builds?tenant=gh-rules-vite&job=test&run_id=9001&attempt=2&commit=deadbeef1234" "single-host-default summary"
 assert_file_contains "${last_runner_temp}/ferris-bin/ferris-credential-helper" "--github-oidc --audience https://app.ferris.build" "single-host-default audience"
 
 run_setup "bes-missing-url-plain-grpc" \
@@ -629,6 +767,11 @@ assert_file_contains "$action_yml" 'exec bash "${GITHUB_ACTION_PATH}/setup.sh"' 
 assert_file_contains "$action_yml" "default: ferrisbuild/ferrisbuild" "action.yml release repo default"
 assert_file_not_contains "$action_yml" "default: ferrisbuild/ferrisrbe" "action.yml removes old release repo default"
 assert_file_contains "$action_yml" "FERRIS_SETUP_JOB_NAME:" "action.yml wires job-name"
+assert_file_contains "$action_yml" "FERRIS_SETUP_GRAPH:" "action.yml wires graph"
+assert_file_contains "$action_yml" "FERRIS_SETUP_PROGRESS:" "action.yml wires progress"
+assert_file_contains "$action_yml" "FERRIS_SETUP_WORKSPACE:" "action.yml wires workspace"
+assert_file_contains "$action_yml" "FERRIS_SETUP_DIR:" "action.yml wires dir"
+assert_file_contains "$action_yml" 'FERRIS_SETUP_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}' "action.yml wires default branch"
 assert_file_contains "$action_yml" "FERRIS_SETUP_BES:" "action.yml wires bes"
 assert_file_contains "$action_yml" "FERRIS_SETUP_REMOTE_CACHE:" "action.yml wires remote-cache"
 assert_file_contains "$action_yml" "FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS:" "action.yml wires remote-download-outputs"
@@ -645,6 +788,7 @@ awk '
   /^  jobs:$/ { block="jobs"; next }
   /^  remote-execution:$/ { block="remote-execution"; next }
   /^  remote-downloader:$/ { block="remote-downloader"; next }
+  /^  graph:$/ { block="graph"; next }
   /^  [a-z]/ { block="" }
   block != "" && /^    default:/ {
     val=$2
@@ -659,6 +803,7 @@ awk '
     if (defaults["remote-download-outputs"] != "minimal") exit 14
     if (defaults["jobs"] != "64") exit 15
     if (defaults["remote-downloader"] != "false") exit 16
+    if (defaults["graph"] != "false") exit 17
   }
 ' "$action_yml" || fail "action.yml input defaults mismatch"
 

@@ -1,13 +1,20 @@
 import { describe, expect, it } from "vitest";
 import {
   GraphLoadingError,
+  GraphSnapshotError,
+  GraphTraversalLimitError,
+  buildBuildGraphParams,
   buildHotspotsParams,
   buildNeighborsParams,
   buildRootsParams,
   encodeTenantParam,
   graphBasePath,
   isGraphLoadingError,
+  isGraphSnapshotError,
+  isGraphTraversalLimitError,
+  parseGraphErrorResponse,
   parseGraphLoadingResponse,
+  parseGraphTraversalLimitResponse,
   publishCommand,
   resolveSelectedWorkspace,
   shortCommit,
@@ -158,6 +165,59 @@ describe("graph API helpers", () => {
 
     expect(parseGraphLoadingResponse(500, { state: "loading" })).toBeNull();
     expect(parseGraphLoadingResponse(503, { state: "error" })).toBeNull();
+  });
+
+  it("builds bounded build-graph query params clamping limit to 1..50", () => {
+    expect(
+      buildBuildGraphParams({
+        focus: "  //app:server  ",
+        direction: "parents",
+        status: "failed",
+        offset: 50,
+        limit: 200,
+      }),
+    ).toEqual({
+      focus: "//app:server",
+      direction: "parents",
+      status: "failed",
+      offset: 50,
+      limit: 50,
+    });
+    expect(buildBuildGraphParams({ focus: "   ", limit: 0 })).toEqual({
+      limit: 1,
+    });
+    expect(buildBuildGraphParams({})).toEqual({});
+  });
+
+  it("parses HTTP 503 error and HTTP 422 traversal-limit graph responses", () => {
+    const snapErr = parseGraphErrorResponse(503, {
+      state: "error",
+      tenant: "acme",
+      workspace: "sample-app",
+      meta: null,
+      error: "snapshot failed to load",
+      next_seq: 12,
+      summary_seq: 10,
+      build_status: "in_progress",
+    });
+    expect(snapErr).toBeInstanceOf(GraphSnapshotError);
+    expect(isGraphSnapshotError(snapErr)).toBe(true);
+    expect(snapErr?.message).toBe("snapshot failed to load");
+    expect(snapErr?.payload.next_seq).toBe(12);
+    expect(parseGraphErrorResponse(503, { state: "loading" })).toBeNull();
+    expect(parseGraphErrorResponse(500, { state: "error" })).toBeNull();
+
+    const limitErr = parseGraphTraversalLimitResponse(422, {
+      error: "dependency closure exceeded node budget",
+    });
+    expect(limitErr).toBeInstanceOf(GraphTraversalLimitError);
+    expect(isGraphTraversalLimitError(limitErr)).toBe(true);
+    expect(limitErr?.message).toBe("dependency closure exceeded node budget");
+    expect(
+      parseGraphTraversalLimitResponse(422, "traversal_limit: node budget exceeded")
+        ?.message,
+    ).toBe("traversal_limit: node budget exceeded");
+    expect(parseGraphTraversalLimitResponse(400, { error: "bad" })).toBeNull();
   });
 
   it("resolves selected workspace across shared and tenant namespaces", () => {

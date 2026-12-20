@@ -10,6 +10,8 @@ import {
   RocketIcon,
 } from "lucide-react";
 import { cn } from "cn";
+import { formatDuration } from "@/lib/format";
+import type { BuildNodeOverlay, BuildNodeStatus } from "@/types/graph";
 import { Badge } from "@/shadcn/ui/badge";
 import {
   splitNodeLabel,
@@ -17,6 +19,91 @@ import {
   type LoadMoreNodeData,
   type TargetNodeData,
 } from "./layout";
+
+const OVERLAY_STATUS_STYLE: Record<
+  BuildNodeStatus,
+  { label: string; badgeClass: string; borderClass?: string }
+> = {
+  done: {
+    label: "Done",
+    badgeClass: "border-success/30 bg-success/10 text-success",
+  },
+  failed: {
+    label: "Failed",
+    badgeClass: "border-destructive/30 bg-destructive/10 text-destructive",
+    borderClass: "border-destructive/50",
+  },
+  cached: {
+    label: "Cached",
+    badgeClass: "border-chart-2/30 bg-chart-2/10 text-chart-2",
+  },
+  pending: {
+    label: "Pending",
+    badgeClass: "border-primary/30 bg-primary/10 text-primary",
+  },
+  unreported: {
+    label: "Unreported",
+    badgeClass: "border-border bg-muted text-muted-foreground",
+  },
+  non_target: {
+    label: "Non-target",
+    badgeClass: "border-border bg-muted/60 text-muted-foreground",
+  },
+  outside_scope: {
+    label: "Outside scope",
+    badgeClass: "border-border bg-muted/60 text-muted-foreground",
+  },
+  unmapped: {
+    label: "Unmapped",
+    badgeClass: "border-warning/40 bg-warning/15 text-foreground",
+    borderClass: "border-warning/50",
+  },
+};
+
+/** Returns the visible badge label for a build graph node status. */
+export function overlayStatusLabel(overlay: BuildNodeOverlay): string {
+  if (overlay.status === "failed" && overlay.expectedFailure) {
+    return "failed · expected";
+  }
+  return OVERLAY_STATUS_STYLE[overlay.status].label;
+}
+
+/** Builds a concise tooltip detailing execution metadata and failed attempts. */
+export function overlayNodeTooltip(
+  label: string,
+  overlay: BuildNodeOverlay,
+): string {
+  const lines = [label, `Status: ${overlayStatusLabel(overlay)}`];
+  if (overlay.mnemonic) lines.push(`Mnemonic: ${overlay.mnemonic}`);
+  if (overlay.test_status) lines.push(`Test: ${overlay.test_status}`);
+  if (overlay.cached !== undefined && overlay.cached !== null) {
+    lines.push(`Cached: ${overlay.cached ? "yes" : "no"}`);
+  }
+  if (overlay.duration_ms && overlay.duration_ms > 0) {
+    lines.push(`Duration: ${formatDuration(overlay.duration_ms)}`);
+  }
+  if (overlay.failed_attempts && overlay.failed_attempts.length > 0) {
+    for (const attempt of overlay.failed_attempts) {
+      const coords = [
+        `cfg=${attempt.configuration_id}`,
+        attempt.aspect ? `aspect=${attempt.aspect}` : null,
+        attempt.run !== undefined && attempt.run !== null
+          ? `run=${attempt.run}`
+          : null,
+        attempt.shard !== undefined && attempt.shard !== null
+          ? `shard=${attempt.shard}`
+          : null,
+        attempt.attempt !== undefined && attempt.attempt !== null
+          ? `attempt=${attempt.attempt}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(", ");
+      lines.push(`Failed (${attempt.status}): ${coords}`);
+    }
+  }
+  return lines.join("\n");
+}
 
 function nodeTypeTag(data: TargetNodeData): string {
   const { node } = data;
@@ -38,12 +125,17 @@ export const TargetGraphNode = memo(function TargetGraphNode({
   const { prefix, name } = splitNodeLabel(node.label);
   const tag = nodeTypeTag(data);
   const isLeaf = !isFocus && !canExpand;
+  const overlay = node.build_overlay;
+  const overlayStyle = overlay ? OVERLAY_STATUS_STYLE[overlay.status] : null;
+  const tooltip = overlay
+    ? overlayNodeTooltip(node.label, overlay)
+    : node.label;
 
   return (
     <div
       role="button"
       tabIndex={0}
-      title={node.label}
+      title={tooltip}
       onClick={() => onSelect(node.label)}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -58,6 +150,7 @@ export const TargetGraphNode = memo(function TargetGraphNode({
           : canExpand
             ? "cursor-pointer border-border bg-card shadow-[0_3px_0_0_var(--border)] hover:border-foreground/40 hover:bg-accent/40"
             : "cursor-pointer border-dashed border-border/80 bg-muted/35 hover:border-foreground/30",
+        !isFocus && overlayStyle?.borderClass,
       )}
     >
       <Handle
@@ -97,17 +190,27 @@ export const TargetGraphNode = memo(function TargetGraphNode({
             <span className="truncate">{name}</span>
           </div>
         </div>
-        {isFocus ? (
-          <Badge className="shrink-0 bg-primary px-1.5 py-0 text-[10px] text-primary-foreground">
-            Focus
-          </Badge>
-        ) : canExpand ? (
-          <ChevronRightIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
-        ) : node.node_type === "source_file" ? (
-          <FileCodeIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70" />
-        ) : node.external ? (
-          <PackageIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70" />
-        ) : null}
+        <div className="flex shrink-0 items-center gap-1">
+          {overlay && overlayStyle && (
+            <Badge
+              variant="outline"
+              className={cn("px-1.5 py-0 text-[10px]", overlayStyle.badgeClass)}
+            >
+              {overlayStatusLabel(overlay)}
+            </Badge>
+          )}
+          {isFocus ? (
+            <Badge className="shrink-0 bg-primary px-1.5 py-0 text-[10px] text-primary-foreground">
+              Focus
+            </Badge>
+          ) : canExpand ? (
+            <ChevronRightIcon className="mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+          ) : node.node_type === "source_file" ? (
+            <FileCodeIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70" />
+          ) : node.external ? (
+            <PackageIcon className="mt-0.5 size-3.5 shrink-0 text-muted-foreground/70" />
+          ) : null}
+        </div>
       </div>
 
       <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px]">
@@ -119,30 +222,44 @@ export const TargetGraphNode = memo(function TargetGraphNode({
         >
           {tag}
         </span>
-        <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums">
-          <span
-            className={cn(
-              "inline-flex items-center gap-0.5",
-              direction === "deps" && node.dep_count > 0 && "text-foreground",
+        {overlay ? (
+          <div className="flex shrink-0 items-center gap-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+            {overlay.mnemonic && (
+              <span className="max-w-24 truncate">{overlay.mnemonic}</span>
             )}
-            title="Direct dependencies"
-          >
-            <ArrowDownRightIcon className="size-3" />
-            {node.dep_count.toLocaleString()}
-          </span>
-          <span
-            className={cn(
-              "inline-flex items-center gap-0.5",
-              direction === "parents" &&
-                node.dependent_count > 0 &&
-                "text-foreground",
+            {overlay.test_status && (
+              <span className="max-w-20 truncate">{overlay.test_status}</span>
             )}
-            title="Direct dependents"
-          >
-            <ArrowUpLeftIcon className="size-3" />
-            {node.dependent_count.toLocaleString()}
-          </span>
-        </div>
+            {overlay.duration_ms !== undefined && overlay.duration_ms > 0 && (
+              <span>{formatDuration(overlay.duration_ms)}</span>
+            )}
+          </div>
+        ) : (
+          <div className="flex shrink-0 items-center gap-2 font-mono text-[11px] text-muted-foreground tabular-nums">
+            <span
+              className={cn(
+                "inline-flex items-center gap-0.5",
+                direction === "deps" && node.dep_count > 0 && "text-foreground",
+              )}
+              title="Direct dependencies"
+            >
+              <ArrowDownRightIcon className="size-3" />
+              {node.dep_count.toLocaleString()}
+            </span>
+            <span
+              className={cn(
+                "inline-flex items-center gap-0.5",
+                direction === "parents" &&
+                  node.dependent_count > 0 &&
+                  "text-foreground",
+              )}
+              title="Direct dependents"
+            >
+              <ArrowUpLeftIcon className="size-3" />
+              {node.dependent_count.toLocaleString()}
+            </span>
+          </div>
+        )}
       </div>
 
       <Handle

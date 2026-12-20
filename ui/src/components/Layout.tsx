@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { NavLink, Outlet, useLocation } from "react-router-dom";
 import {
   ChevronsUpDownIcon,
@@ -10,7 +11,6 @@ import {
   NetworkIcon,
   ServerIcon,
   TargetIcon,
-  ZapIcon,
 } from "lucide-react";
 import { cn } from "cn";
 import {
@@ -23,6 +23,7 @@ import {
 } from "@/auth/oidc";
 import { useLiveStatus } from "@/hooks/useLive";
 import { ThemeToggle } from "@/components/theme";
+import { Button } from "@/shadcn/ui/button";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -31,7 +32,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/shadcn/ui/dropdown-menu";
-import { Separator } from "@/shadcn/ui/separator";
 import {
   Sidebar,
   SidebarContent,
@@ -45,7 +45,6 @@ import {
   SidebarMenuButton,
   SidebarMenuItem,
   SidebarProvider,
-  SidebarTrigger,
 } from "@/shadcn/ui/sidebar";
 
 const NAV = [
@@ -158,18 +157,105 @@ function UserMenu() {
   );
 }
 
+function MobileUserMenu() {
+  if (!signsIn) return null;
+  if (!isSignedIn()) {
+    return (
+      <Button
+        variant="ghost"
+        size="icon"
+        aria-label="Sign in"
+        className="md:hidden"
+        onClick={() => void login()}
+      >
+        <LogInIcon className="size-4" />
+      </Button>
+    );
+  }
+  const profile = signedInProfile();
+  const name = profile?.name ?? profile?.preferred_username ?? "Signed in";
+  const initials = name
+    .split(/\s+/)
+    .map((part) => part[0])
+    .join("")
+    .slice(0, 2)
+    .toUpperCase();
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label={`User menu for ${name}`}
+          className="md:hidden"
+        >
+          <span className="flex size-6 items-center justify-center rounded-full bg-sidebar-accent text-xs font-semibold">
+            {initials}
+          </span>
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-56">
+        <DropdownMenuLabel className="font-normal text-muted-foreground">
+          {profile?.preferred_username}
+        </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onClick={() => void logout()}>
+          <LogOutIcon /> Log out
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+export function preventSidebarToggle(event: Event) {
+  const { key, metaKey, ctrlKey } = event as KeyboardEvent;
+  if (key.toLowerCase() === "b" && (metaKey || ctrlKey)) {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }
+}
+
+export function installSidebarKeyboardGuard(target: EventTarget) {
+  target.addEventListener("keydown", preventSidebarToggle, { capture: true });
+  return () =>
+    target.removeEventListener("keydown", preventSidebarToggle, {
+      capture: true,
+    });
+}
+
+function FerrisBuildLogo({ className }: { className?: string }) {
+  return (
+    <svg
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="-36 -36 584 584"
+      role="img"
+      aria-label="FerrisBuild logo"
+      className={className}
+    >
+      <path fill="#FF9B42" d="M144 32 l112 112 -112 112 l-112 -112z" />
+      <path fill="#F54A00" d="M32 144 v112 l112 112 v-112z" />
+      <path fill="#FF9B42" d="M368 32 l112 112 -112 112 -112 -112z" />
+      <path fill="#F54A00" d="M480 144 v112 l-112 112 v-112z" />
+      <path fill="#F54A00" d="M256 144 l112 112 -112 112 -112 -112z" />
+      <path fill="#B83200" d="M256 368 v112 l-112 -112 v-112z" />
+      <path fill="#7A1F00" d="M256 368 l112 -112 v112 l-112 112z" />
+    </svg>
+  );
+}
+
 export default function Layout() {
   const { pathname } = useLocation();
+  useEffect(() => installSidebarKeyboardGuard(window), []);
   return (
-    <SidebarProvider>
+    <SidebarProvider open={false} onOpenChange={() => undefined}>
       <Sidebar collapsible="icon">
         <SidebarHeader>
           <SidebarMenu>
             <SidebarMenuItem>
               <SidebarMenuButton size="lg" asChild>
                 <NavLink to="/">
-                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground">
-                    <ZapIcon className="size-4" />
+                  <span className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sidebar-accent text-sidebar-foreground">
+                    <FerrisBuildLogo className="size-6" />
                   </span>
                   <span className="grid flex-1 text-left leading-tight">
                     <span className="truncate font-semibold">FerrisBuild</span>
@@ -198,7 +284,9 @@ export default function Layout() {
                           asChild
                         >
                           <span>
-                            <Icon />
+                            <Icon
+                              className={cn(isActive && "text-sidebar-primary")}
+                            />
                             <span>{label}</span>
                           </span>
                         </SidebarMenuButton>
@@ -216,18 +304,51 @@ export default function Layout() {
       </Sidebar>
       <SidebarInset className="min-w-0">
         <header className="sticky top-0 z-10 flex h-14 shrink-0 items-center gap-2 border-b bg-background/80 px-4 backdrop-blur">
-          <SidebarTrigger className="-ml-1" />
-          <Separator orientation="vertical" className="mx-2 h-4!" />
           <h1 className="text-sm font-medium">{pageTitle(pathname)}</h1>
           <div className="ml-auto flex items-center gap-3">
             <LiveIndicator />
+            <MobileUserMenu />
             <ThemeToggle />
           </div>
         </header>
-        <main className="min-w-0 flex-1 p-4 sm:p-6">
+        <main className="min-w-0 flex-1 p-4 pb-24 sm:p-6 sm:pb-24 md:pb-6">
           <Outlet />
         </main>
       </SidebarInset>
+      <nav
+        aria-label="Mobile navigation"
+        className="fixed inset-x-0 bottom-0 z-20 border-t bg-background/95 px-2 pb-[env(safe-area-inset-bottom)] backdrop-blur md:hidden"
+      >
+        <div className="flex overflow-x-auto">
+          {NAV.filter((item) => !isAnonymousPublic() || item.public).map(
+            ({ to, label, icon: Icon, end }) => (
+              <NavLink
+                key={to}
+                to={to}
+                end={end}
+                className={({ isActive }) =>
+                  cn(
+                    "flex min-w-16 flex-1 flex-col items-center gap-1 rounded-md px-2 py-2 text-[11px] font-medium text-muted-foreground",
+                    isActive && "bg-sidebar-accent text-sidebar-primary",
+                  )
+                }
+              >
+                {({ isActive }) => (
+                  <>
+                    <Icon
+                      className={cn(
+                        "size-5",
+                        isActive && "text-sidebar-primary",
+                      )}
+                    />
+                    <span>{label}</span>
+                  </>
+                )}
+              </NavLink>
+            ),
+          )}
+        </div>
+      </nav>
     </SidebarProvider>
   );
 }

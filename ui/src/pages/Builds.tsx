@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import { useNavigate, useSearchParams } from "react-router-dom";
+import { useEffect, useMemo, useState } from "react";
+import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { HammerIcon, InboxIcon, Loader2Icon, XIcon } from "lucide-react";
 import { useLiveBuilds } from "@/hooks/useLive";
 import StatusBadge, { buildStatus } from "@/components/StatusBadge";
@@ -11,7 +11,7 @@ import {
   formatPercent,
   timeAgo,
 } from "@/lib/format";
-import type { BuildStatus } from "@/types";
+import type { BuildStatusFilter } from "@/types";
 import { Badge } from "@/shadcn/ui/badge";
 import { Button } from "@/shadcn/ui/button";
 import { Card, CardContent } from "@/shadcn/ui/card";
@@ -26,23 +26,33 @@ import {
 } from "@/shadcn/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/shadcn/ui/tabs";
 
-type Filter = "all" | BuildStatus;
+type Filter = "all" | BuildStatusFilter;
 
 const FILTERS: { key: Filter; label: string }[] = [
   { key: "all", label: "All" },
   { key: "in_progress", label: "Running" },
   { key: "success", label: "Passed" },
   { key: "failure", label: "Failed" },
+  { key: "probe", label: "Probes" },
   { key: "interrupted", label: "Interrupted" },
 ];
 
 export default function Builds() {
   const navigate = useNavigate();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const tenantFilter = searchParams.get("tenant") || undefined;
   const commitFilter = searchParams.get("commit") || undefined;
+  const jobFilter = searchParams.get("job") || undefined;
+  const runIdFilter = searchParams.get("run_id") || undefined;
+  const attemptFilter = searchParams.get("attempt") || undefined;
+  const hasInvocationFilters = Boolean(
+    jobFilter || runIdFilter || attemptFilter,
+  );
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
+  const trimmedQuery = query.trim();
+  const fromBuildDetail = location.state?.fromBuildDetail === true;
   const {
     builds,
     total,
@@ -55,10 +65,71 @@ export default function Builds() {
   } = useLiveBuilds(50, filter === "all" ? undefined : filter, {
     tenant: tenantFilter,
     commit: commitFilter,
+    job: jobFilter,
+    run_id: runIdFilter,
+    attempt: attemptFilter,
+    follow: hasInvocationFilters,
   });
 
   const retainedTotal = statusCounts?.all ?? total;
-  const trimmedQuery = query.trim();
+  const runIds = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          runIdFilter,
+          ...builds.map((build) => build.metadata?.GITHUB_RUN_ID),
+        ]),
+      ).filter((value): value is string => Boolean(value)),
+    [builds, runIdFilter],
+  );
+  const attempts = useMemo(
+    () =>
+      Array.from(
+        new Set([
+          attemptFilter,
+          ...builds.map((build) => build.metadata?.GITHUB_RUN_ATTEMPT),
+        ]),
+      ).filter((value): value is string => Boolean(value)),
+    [builds, attemptFilter],
+  );
+  const updateFilter = (key: string, value: string) => {
+    const next = new URLSearchParams(searchParams);
+    if (value) next.set(key, value);
+    else next.delete(key);
+    setSearchParams(next, { replace: true });
+  };
+  useEffect(() => {
+    if (
+      !hasInvocationFilters ||
+      fromBuildDetail ||
+      loading ||
+      builds.length !== 1 ||
+      retainedTotal !== 1 ||
+      filter !== "all" ||
+      trimmedQuery
+    ) {
+      return;
+    }
+    const next = new URLSearchParams(searchParams);
+    next.set("tab", "graph");
+    navigate(
+      {
+        pathname: `/builds/${encodeURIComponent(builds[0].invocation_id)}`,
+        search: next.toString(),
+      },
+      { replace: true },
+    );
+  }, [
+    hasInvocationFilters,
+    fromBuildDetail,
+    loading,
+    builds,
+    retainedTotal,
+    filter,
+    trimmedQuery,
+    navigate,
+    searchParams,
+  ]);
 
   const visible = useMemo(() => {
     const q = trimmedQuery.toLowerCase();
@@ -84,7 +155,7 @@ export default function Builds() {
         description={`Every invocation that streamed to this BES · ${retainedTotal.toLocaleString()} retained`}
       />
 
-      {(tenantFilter || commitFilter) && (
+      {(tenantFilter || commitFilter || hasInvocationFilters) && (
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {tenantFilter && (
             <Badge variant="secondary" className="font-mono">
@@ -96,6 +167,51 @@ export default function Builds() {
               commit: {commitFilter.slice(0, 12)}
             </Badge>
           )}
+          {jobFilter && (
+            <Badge variant="secondary" className="font-mono">
+              job: {jobFilter}
+            </Badge>
+          )}
+          {hasInvocationFilters && (
+            <span className="flex items-center gap-2">
+              <select
+                aria-label="Run filter"
+                className="h-6 rounded-md border bg-background px-2 text-xs"
+                value={runIdFilter ?? "all"}
+                onChange={(event) =>
+                  updateFilter(
+                    "run_id",
+                    event.target.value === "all" ? "" : event.target.value,
+                  )
+                }
+              >
+                <option value="all">All runs</option>
+                {runIds.map((runId) => (
+                  <option key={runId} value={runId}>
+                    {runId}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Attempt filter"
+                className="h-6 rounded-md border bg-background px-2 text-xs"
+                value={attemptFilter ?? "all"}
+                onChange={(event) =>
+                  updateFilter(
+                    "attempt",
+                    event.target.value === "all" ? "" : event.target.value,
+                  )
+                }
+              >
+                <option value="all">All attempts</option>
+                {attempts.map((attempt) => (
+                  <option key={attempt} value={attempt}>
+                    {attempt}
+                  </option>
+                ))}
+              </select>
+            </span>
+          )}
           <Button
             variant="ghost"
             size="sm"
@@ -104,6 +220,9 @@ export default function Builds() {
               const next = new URLSearchParams(searchParams);
               next.delete("tenant");
               next.delete("commit");
+              next.delete("job");
+              next.delete("run_id");
+              next.delete("attempt");
               setSearchParams(next);
             }}
           >
@@ -145,6 +264,18 @@ export default function Builds() {
             </div>
           ) : error ? (
             <p className="px-6 py-6 text-sm text-destructive">{error}</p>
+          ) : visible.length === 0 &&
+            hasInvocationFilters &&
+            retainedTotal === 0 &&
+            filter === "all" &&
+            !trimmedQuery ? (
+            <EmptyState icon={InboxIcon} title="waiting for first BES event">
+              <span className="font-mono text-xs">
+                {jobFilter && <>job={jobFilter} </>}
+                {runIdFilter && <>run_id={runIdFilter} </>}
+                {attemptFilter && <>attempt={attemptFilter}</>}
+              </span>
+            </EmptyState>
           ) : visible.length === 0 ? (
             <EmptyState icon={InboxIcon} title="No builds here">
               {retainedTotal === 0
@@ -172,9 +303,10 @@ export default function Builds() {
                     key={build.invocation_id}
                     className="cursor-pointer"
                     onClick={() =>
-                      navigate(
-                        `/builds/${encodeURIComponent(build.invocation_id)}`,
-                      )
+                      navigate({
+                        pathname: `/builds/${encodeURIComponent(build.invocation_id)}`,
+                        search: searchParams.toString(),
+                      })
                     }
                   >
                     <TableCell className="pl-6">
@@ -184,6 +316,16 @@ export default function Builds() {
                       <div className="truncate font-medium">
                         {invocationTitle(build)}
                       </div>
+                      {build.metadata?.GRAPH_WORKSPACE && (
+                        <div className="mt-1">
+                          <Badge
+                            variant="outline"
+                            className="font-mono text-xs"
+                          >
+                            {build.metadata.GRAPH_WORKSPACE}
+                          </Badge>
+                        </div>
+                      )}
                       <div className="truncate font-mono text-xs text-muted-foreground">
                         {build.invocation_id}
                       </div>

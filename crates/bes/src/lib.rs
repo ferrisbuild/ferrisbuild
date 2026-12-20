@@ -5,8 +5,10 @@
 
 pub mod api;
 pub mod archive;
+pub mod build_graph;
 pub mod config;
 pub mod console;
+pub mod github_status;
 pub mod graph_api;
 pub mod graph_store;
 pub mod journal;
@@ -22,6 +24,10 @@ pub mod warm;
 
 pub use api::BesApi;
 pub use config::BesConfig;
+pub use github_status::{
+    GitHubResponse, GitHubStatusConfig, GitHubStatusDependencies, GitHubStatusService,
+    GitHubTransport, RepoTenantFn,
+};
 pub use graph_store::{
     GraphLookup, GraphMeta, GraphRemote, GraphStore, GraphStoreConfig, GraphStoreError,
     GraphStoreStats, WorkspaceState, WorkspaceStatus,

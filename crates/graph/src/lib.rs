@@ -43,6 +43,33 @@ pub const DEFAULT_PAGE_LIMIT: usize = 50;
 /// Upper bound on page size for paginated graph endpoints.
 pub const MAX_PAGE_LIMIT: usize = 1_000;
 
+/// Resource budgets for a bounded dependency closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraversalLimits {
+    /// Maximum distinct nodes visited, including the roots.
+    pub max_nodes: usize,
+    /// Maximum directed edges returned.
+    pub max_edges: usize,
+}
+
+impl Default for TraversalLimits {
+    fn default() -> Self {
+        Self {
+            max_nodes: 50_000,
+            max_edges: 200_000,
+        }
+    }
+}
+
+/// A complete dependency closure within [`TraversalLimits`], using snapshot node IDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphSubgraph {
+    /// Visited nodes in deterministic traversal order.
+    pub nodes: Vec<u32>,
+    /// Directed dependency edges from each node to its direct dependencies.
+    pub edges: Vec<(u32, u32)>,
+}
+
 /// Structured errors returned by snapshot validation, codecs, parsers, and queries.
 #[derive(Debug, Error)]
 pub enum GraphError {
@@ -100,6 +127,15 @@ pub enum GraphError {
     /// Requested label or graph kind cannot be served.
     #[error("not found: {0}")]
     NotFound(String),
+
+    /// Traversal exceeded its configured node or edge budget.
+    #[error("traversal_limit: {resource} budget of {limit} exceeded")]
+    TraversalLimit {
+        /// Budget exhausted by this traversal.
+        resource: &'static str,
+        /// Configured limit that was not exceeded intentionally.
+        limit: usize,
+    },
 
     /// Invalid query parameter.
     #[error("invalid query: {0}")]

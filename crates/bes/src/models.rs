@@ -21,6 +21,33 @@ pub enum BuildStatus {
     Interrupted,
 }
 
+/// Filter accepted by `GET /api/builds`; unlike [`BuildStatus`], this includes
+/// expected-failure probes without changing the persisted build status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildStatusFilter {
+    InProgress,
+    Success,
+    Failure,
+    Interrupted,
+    Probe,
+}
+
+impl BuildStatusFilter {
+    pub fn matches(self, build: &BuildListItem) -> bool {
+        match self {
+            Self::InProgress => build.status == BuildStatus::InProgress,
+            Self::Success => build.status == BuildStatus::Success,
+            Self::Failure => {
+                build.status == BuildStatus::Failure
+                    && !is_failed_probe(build.status, &build.metadata)
+            }
+            Self::Interrupted => build.status == BuildStatus::Interrupted,
+            Self::Probe => is_failed_probe(build.status, &build.metadata),
+        }
+    }
+}
+
 /// Summary of a single build invocation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildSummary {
@@ -159,12 +186,19 @@ pub struct BuildStatusCounts {
     pub success: usize,
     pub failure: usize,
     pub interrupted: usize,
+    #[serde(default)]
+    pub probe: usize,
 }
 
 impl BuildStatusCounts {
-    /// Increments the total and the bucket for `status`.
-    pub fn record(&mut self, status: BuildStatus) {
+    /// Increments the total and classifies expected-failure probes separately
+    /// from real failures using the build metadata.
+    pub fn record_build(&mut self, status: BuildStatus, metadata: &BTreeMap<String, String>) {
         self.all += 1;
+        if is_failed_probe(status, metadata) {
+            self.probe += 1;
+            return;
+        }
         match status {
             BuildStatus::InProgress => self.in_progress += 1,
             BuildStatus::Success => self.success += 1,
@@ -209,8 +243,8 @@ pub struct BuildInputs {
     pub workspace_status: BTreeMap<String, String>,
 }
 
-/// `--build_metadata` key of a build expected to fail, such as the one
-/// `bazel aspect deploy` runs to read digests without executing anything.
+/// `--build_metadata` key of a build expected to fail: either a digest-only
+/// probe or a run of validations designed to fail.
 const PROBE_KEY: &str = "FERRIS_PROBE";
 
 /// Whether a build of this status and metadata is a probe that failed, as

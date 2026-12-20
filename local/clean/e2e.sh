@@ -21,8 +21,9 @@ check() { if [[ $2 == "$3" ]]; then log "$1: $2"; else log "$1: $2, expected $3"
 
 [[ ${1:-} != down ]] || { kind delete cluster --name "$cluster"; exit; }
 
-bzl build ${ferris}//oci:server.arm64.image.load ${ferris}//oci:worker.arm64.image.load --output_groups=+tarball --remote_download_regex='.*/tarball[.]tar' > /dev/null 2>&1
+bzl build ${ferris}//oci:server.arm64.image.load ${ferris}//oci:worker.arm64.image.load ${ferris}//:ferris-cli --output_groups=+tarball --remote_download_regex='.*(/tarball[.]tar|/ferris-cli)$' > /dev/null 2>&1
 bin=$(bzl info bazel-bin 2> /dev/null)/$ferris_bin/oci
+cli=$(bzl info bazel-bin 2> /dev/null)/$ferris_bin/ferris-cli
 kind get clusters 2> /dev/null | grep -qx "$cluster" ||
   kind create cluster --name "$cluster" --config "$here/cluster.yaml" --kubeconfig "$KUBECONFIG" > /dev/null 2>&1
 for image in server worker; do kind load image-archive "$bin/$image.arm64.image.load/tarball.tar" --name "$cluster" > /dev/null 2>&1; done
@@ -90,6 +91,23 @@ check "a build without a token" "$(reject "")" refused
 check "a build with a wrong token" "$(reject wrong)" refused
 check "a worker's token is not a client's" "$(reject "$(secret worker)")" refused
 check "the API without a token" "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:31080/api/bes/stats)" 401
+
+curl -s -X DELETE -H "Authorization: Bearer $token" -o /dev/null http://127.0.0.1:31080/api/graphs/clean
+curl -fs -H "Authorization: Bearer $token" http://127.0.0.1:31080/api/graphs > "$state/graphs-before.json"
+graph_count() { python3 -c 'import json, sys; print(len(json.load(sys.stdin)["workspaces"]))' < "$1"; }
+check "the graph catalog is empty before publishing" "$(graph_count "$state/graphs-before.json")" 0
+cat > "$state/bazel-graph" <<EOF
+#!/usr/bin/env bash
+exec bazel --nohome_rc --nosystem_rc --output_base="$ob" "\$@"
+EOF
+chmod 0755 "$state/bazel-graph"
+FERRIS_TOKEN="$token" "$cli" graph publish --workspace clean --dir "$ws" --no-git --api-url http://127.0.0.1:31080 --bazel "$state/bazel-graph" > "$state/graph-publish.log" 2>&1
+for _ in $(seq 30); do
+  curl -fs -H "Authorization: Bearer $token" http://127.0.0.1:31080/api/graphs > "$state/graphs-after.json"
+  [[ $(graph_count "$state/graphs-after.json") == 1 ]] && break
+  sleep 1
+done
+check "the graph catalog contains the published workspace" "$(graph_count "$state/graphs-after.json")" 1
 
 selector=$(k get sts ferrisbuild -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="FERRIS_LEADER_POD_SELECTOR")].value}')
 check "the election's pod selector picks the two replicas" "$(k get pods -l "$selector" -o name | grep -c . || true)" 2

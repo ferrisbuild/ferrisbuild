@@ -1,4 +1,7 @@
+import type { GraphDelta } from "./graph";
+
 export type BuildStatus = "in_progress" | "success" | "failure" | "interrupted";
+export type BuildStatusFilter = BuildStatus | "probe";
 
 export interface BuildSummary {
   invocation_id: string;
@@ -39,6 +42,7 @@ export interface BuildStatusCounts {
   success: number;
   failure: number;
   interrupted: number;
+  probe?: number;
 }
 
 export interface BuildPage {
@@ -187,10 +191,7 @@ export interface TargetCacheMiss {
 }
 
 export type TargetExecutionStatus =
-  | "success"
-  | "failure"
-  | "cached"
-  | "dependency";
+  "success" | "failure" | "cached" | "dependency";
 
 export interface TargetExecution {
   label: string;
@@ -325,6 +326,12 @@ export type LiveEvent =
       lines: string[];
     }
   | { type: "action_failed"; invocation_id: string; action: unknown }
+  | {
+      type: "graph_delta";
+      invocation_id: string;
+      seq: number;
+      deltas: GraphDelta[];
+    }
   | { type: "workers_updated"; workers: WorkerView[] }
   | { type: "resync" }
   | { type: "pong" }
@@ -349,12 +356,7 @@ export interface BuildInputs {
  * `local` on the machine that ran Bazel, `cache` served from a cache,
  * `internal` without a process; `unknown` in summaries saved before. */
 export type Executor =
-  | "remote"
-  | "sandbox"
-  | "local"
-  | "cache"
-  | "internal"
-  | "unknown";
+  "remote" | "sandbox" | "local" | "cache" | "internal" | "unknown";
 
 export interface BuildProfile {
   total_ms: number;

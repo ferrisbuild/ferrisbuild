@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { ArrowLeftIcon, SearchXIcon } from "lucide-react";
-import { useLiveBuild } from "@/hooks/useLive";
+import { useLiveBuild, useLiveBuilds } from "@/hooks/useLive";
 import StatusBadge, { buildStatus } from "@/components/StatusBadge";
 import { BuildOrigin, invocationTitle } from "@/components/BuildMeta";
 import {
@@ -20,8 +20,16 @@ import OutputTab from "./build/OutputTab";
 import OverviewTab from "./build/OverviewTab";
 import TargetsTab from "./build/TargetsTab";
 import TimelineTab from "./build/TimelineTab";
+import GraphTab from "./build/GraphTab";
 
-const TABS = ["overview", "inputs", "targets", "timeline", "output"] as const;
+const TABS = [
+  "overview",
+  "inputs",
+  "targets",
+  "timeline",
+  "output",
+  "graph",
+] as const;
 type Tab = (typeof TABS)[number];
 
 function useNow(active: boolean) {
@@ -62,9 +70,11 @@ function Metric({
 function Header({
   build,
   targetCount,
+  backSearch,
 }: {
   build: BuildSummary;
   targetCount: number;
+  backSearch: string;
 }) {
   const live = build.status === "in_progress";
   const now = useNow(live);
@@ -74,7 +84,11 @@ function Header({
         <div className="min-w-0 space-y-1">
           <div className="flex items-center gap-3">
             <Button variant="ghost" size="icon" className="-ml-2" asChild>
-              <Link to="/builds" aria-label="Back to builds">
+              <Link
+                to={`/builds${backSearch ? `?${backSearch}` : ""}`}
+                state={{ fromBuildDetail: true }}
+                aria-label="Back to builds"
+              >
                 <ArrowLeftIcon />
               </Link>
             </Button>
@@ -82,6 +96,11 @@ function Header({
             <h2 className="truncate text-xl font-semibold">
               {invocationTitle(build)}
             </h2>
+            {build.metadata?.GRAPH_WORKSPACE && (
+              <span className="rounded-md border px-2 py-1 font-mono text-xs text-muted-foreground">
+                {build.metadata.GRAPH_WORKSPACE}
+              </span>
+            )}
           </div>
           <p className="truncate pl-10 text-sm text-muted-foreground">
             <BuildOrigin build={build} />{" "}
@@ -124,11 +143,99 @@ function Header({
   );
 }
 
+function SiblingInvocations({
+  build,
+  search,
+}: {
+  build: BuildSummary;
+  search: string;
+}) {
+  if (
+    !build.tenant ||
+    !build.metadata?.COMMIT_SHA ||
+    !build.metadata.JOB_NAME ||
+    !build.metadata.GITHUB_RUN_ID ||
+    !build.metadata.GITHUB_RUN_ATTEMPT
+  ) {
+    return null;
+  }
+  return <SiblingInvocationResults build={build} search={search} />;
+}
+
+function SiblingInvocationResults({
+  build,
+  search,
+}: {
+  build: BuildSummary;
+  search: string;
+}) {
+  const { builds: siblings } = useLiveBuilds(50, undefined, {
+    tenant: build.tenant,
+    commit: build.metadata?.COMMIT_SHA,
+    job: build.metadata?.JOB_NAME,
+    run_id: build.metadata?.GITHUB_RUN_ID,
+    attempt: build.metadata?.GITHUB_RUN_ATTEMPT,
+    follow: true,
+  });
+  if (siblings.length < 2) return null;
+  return (
+    <Card className="py-0">
+      <CardContent className="space-y-3 px-5 py-4">
+        <p className="text-sm font-medium">
+          {siblings.length} invocations for this job. Choose another without
+          losing the run or attempt filters.
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {siblings.map((sibling) => (
+            <Link
+              key={sibling.invocation_id}
+              to={{
+                pathname: `/builds/${encodeURIComponent(sibling.invocation_id)}`,
+                search,
+              }}
+              className={`rounded-md border px-3 py-2 text-sm hover:bg-accent ${
+                sibling.invocation_id === build.invocation_id ? "bg-accent" : ""
+              }`}
+            >
+              <span className="mr-2 inline-flex items-center gap-2">
+                <StatusBadge status={buildStatus(sibling)} />
+                <span>{invocationTitle(sibling)}</span>
+              </span>
+              {sibling.metadata?.GRAPH_WORKSPACE && (
+                <code className="mr-2 text-xs">
+                  {sibling.metadata.GRAPH_WORKSPACE}
+                </code>
+              )}
+              <code className="text-xs text-muted-foreground">
+                {sibling.invocation_id.slice(0, 8)}
+              </code>
+            </Link>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function BuildDetail() {
   const { id = "" } = useParams<{ id: string }>();
-  const { build, targets, failures, log, loading, error } = useLiveBuild(id);
-  const { inputs, error: inputsError } = useBuildInputs(id);
   const [params, setParams] = useSearchParams();
+  const requested = params.get("tab") as Tab | null;
+  const requestedTab: Tab | undefined =
+    requested && TABS.includes(requested) ? requested : undefined;
+  const {
+    build,
+    targets,
+    failures,
+    log,
+    loading,
+    error,
+    refreshSummary,
+    refreshFinal,
+  } = useLiveBuild(id, requestedTab);
+  const { inputs, error: inputsError } = useBuildInputs(id);
+  const backParams = new URLSearchParams(params);
+  backParams.delete("tab");
 
   if (loading)
     return (
@@ -142,20 +249,17 @@ export default function BuildDetail() {
   if (!build)
     return <p className="text-sm text-muted-foreground">Build not found.</p>;
 
-  const requested = params.get("tab") as Tab | null;
   const tab: Tab =
-    requested && TABS.includes(requested)
-      ? requested
-      : build.status === "in_progress"
-        ? "output"
-        : "overview";
+    requestedTab ?? (build.status === "in_progress" ? "output" : "overview");
 
   return (
     <div className="space-y-6">
       <Header
         build={build}
         targetCount={Math.max(targets.length, build.target_count ?? 0)}
+        backSearch={backParams.toString()}
       />
+      <SiblingInvocations build={build} search={params.toString()} />
       <Tabs
         value={tab}
         onValueChange={(next) =>
@@ -169,7 +273,7 @@ export default function BuildDetail() {
         }
         className="gap-4"
       >
-        <TabsList>
+        <TabsList className="w-full max-w-full flex-wrap justify-start gap-1 group-data-[orientation=horizontal]/tabs:h-auto sm:w-fit [&>[data-slot=tabs-trigger]]:h-8 [&>[data-slot=tabs-trigger]]:flex-none">
           <TabsTrigger value="overview">Overview</TabsTrigger>
           <TabsTrigger value="inputs">Inputs</TabsTrigger>
           <TabsTrigger value="targets">
@@ -180,6 +284,7 @@ export default function BuildDetail() {
           </TabsTrigger>
           <TabsTrigger value="timeline">Timeline</TabsTrigger>
           <TabsTrigger value="output">Output</TabsTrigger>
+          <TabsTrigger value="graph">Graph</TabsTrigger>
         </TabsList>
         <TabsContent value="overview">
           <OverviewTab build={build} inputs={inputs} />
@@ -195,6 +300,14 @@ export default function BuildDetail() {
         </TabsContent>
         <TabsContent value="output">
           <OutputTab build={build} log={log} failures={failures} />
+        </TabsContent>
+        <TabsContent value="graph">
+          <GraphTab
+            build={build}
+            targets={targets}
+            onSummaryAdvance={refreshSummary}
+            onBuildTerminal={refreshFinal}
+          />
         </TabsContent>
       </Tabs>
     </div>

@@ -1,10 +1,9 @@
 //! `ferris-cli graph publish` and `ferris-cli graph status` subcommands.
 //!
-//! Extracts the Bazel target graph (`bazel query '//...:*'
-//! --output=streamed_jsonproto --keep_going`), recent commit history (`git log
-//! --no-merges --no-renames --name-only`), and Bzlmod module graph (`bazel mod
-//! graph --output=json`) locally in the checkout, packs them into a compact
-//! `zstd` [`GraphSnapshot`] v1, and publishes it to `PUT /api/graphs/{workspace}`.
+//! Extracts the Bazel target graph with an optional caller rc and BES disabled,
+//! recent commit history with paths relative to the checkout, and the Bzlmod
+//! module graph. It packs them into a compact `zstd` [`GraphSnapshot`] v1 and
+//! publishes it to `PUT /api/graphs/{workspace}`.
 
 use std::future::Future;
 use std::io::{BufReader, Cursor};
@@ -34,6 +33,7 @@ PUBLISH OPTIONS:
   --workspace <NAME>  Workspace slug (default: module name in MODULE.bazel or directory name)
   --dir <PATH>        Workspace checkout directory (default: .)
   --bazel <BIN>       Bazel binary (default: bazelisk in PATH, else bazel)
+  --bazelrc <PATH>    Extra Bazel startup rc for query and mod graph; BES is disabled explicitly
   --api-url <URL>     FerrisBuild base URL (default: FERRIS_API_URL or FERRIS_MCP_URL)
   --tenant <TENANT>   Optional target tenant query parameter
   --since <EXPR>      Git history window for change counts (default: \"6 months ago\")
@@ -54,6 +54,7 @@ struct PublishArgs {
     workspace: Option<String>,
     dir: PathBuf,
     bazel: Option<String>,
+    bazelrc: Option<PathBuf>,
     api_url: Option<String>,
     tenant: Option<String>,
     since: String,
@@ -153,6 +154,7 @@ fn parse_publish_args(args: &[String]) -> Result<Option<PublishArgs>> {
     let mut workspace = None;
     let mut dir = PathBuf::from(".");
     let mut bazel = None;
+    let mut bazelrc = None;
     let mut api_url = None;
     let mut tenant = None;
     let mut since = DEFAULT_SINCE.to_string();
@@ -173,6 +175,7 @@ fn parse_publish_args(args: &[String]) -> Result<Option<PublishArgs>> {
             "--workspace" => workspace = Some(value()?),
             "--dir" => dir = PathBuf::from(value()?),
             "--bazel" => bazel = Some(value()?),
+            "--bazelrc" => bazelrc = Some(PathBuf::from(value()?)),
             "--api-url" => api_url = Some(value()?),
             "--tenant" => tenant = Some(value()?),
             "--since" => since = value()?,
@@ -193,6 +196,7 @@ fn parse_publish_args(args: &[String]) -> Result<Option<PublishArgs>> {
         workspace,
         dir,
         bazel,
+        bazelrc,
         api_url,
         tenant,
         since,
@@ -492,9 +496,18 @@ fn resolve_static_token() -> Option<String> {
 }
 
 fn extract_snapshot_blocking(args: &PublishArgs) -> Result<ExtractedSnapshot> {
+    extract_snapshot_blocking_with_git(args, "git")
+}
+
+fn extract_snapshot_blocking_with_git(args: &PublishArgs, git: &str) -> Result<ExtractedSnapshot> {
     let total_start = Instant::now();
     let workspace = detect_workspace_name(args.workspace.as_deref(), &args.dir)?;
     let bazel = resolve_bazel_binary(args.bazel.as_deref());
+    let bazelrc = match &args.bazelrc {
+        Some(path) if path.is_absolute() => Some(path.clone()),
+        Some(path) => Some(std::env::current_dir()?.join(path)),
+        None => None,
+    };
     let dir = args.dir.clone();
     let since = args.since.clone();
     let no_git = args.no_git;
@@ -502,13 +515,15 @@ fn extract_snapshot_blocking(args: &PublishArgs) -> Result<ExtractedSnapshot> {
     let (query_res, git_res) = std::thread::scope(|scope| {
         let query_dir = dir.clone();
         let query_bin = bazel.clone();
-        let query_handle = scope.spawn(move || run_bazel_query(&query_bin, &query_dir));
+        let query_bazelrc = bazelrc.clone();
+        let query_handle =
+            scope.spawn(move || run_bazel_query(&query_bin, &query_dir, query_bazelrc.as_deref()));
 
         let git_handle = scope.spawn(move || {
             if no_git {
                 GitExtraction::Skipped
             } else {
-                run_git_extraction(&dir, &since)
+                run_git_extraction_with_git(&dir, &since, git)
             }
         });
 
@@ -533,28 +548,33 @@ fn extract_snapshot_blocking(args: &PublishArgs) -> Result<ExtractedSnapshot> {
         warnings.push(w);
     }
 
-    let (changes, git_available, commit, branch, git_log_ms) = match git_res {
+    let (changes, git_available, commit, branch, shallow, git_log_ms) = match git_res {
         GitExtraction::Ok {
             log_bytes,
             commit,
             branch,
+            shallow,
             ms,
         } => {
             let changes = parse_git_log(Cursor::new(&log_bytes), &parsed)
                 .context("parsing git log output")?;
-            (changes, true, commit, branch, ms)
+            (changes, true, commit, branch, shallow, ms)
         }
-        GitExtraction::Skipped => (Vec::new(), false, None, None, 0),
+        GitExtraction::Skipped => (Vec::new(), false, None, None, false, 0),
         GitExtraction::Failed { reason, ms } => {
             warnings.push(format!("git history unavailable: {reason}"));
-            (Vec::new(), false, None, None, ms)
+            (Vec::new(), false, None, None, false, ms)
         }
     };
+    if shallow {
+        warnings
+            .push("git history is shallow; change counts cover only fetched commits".to_string());
+    }
 
     let (modules, modules_error, mod_graph_ms) = if args.no_modules {
         (None, None, 0)
     } else {
-        run_mod_graph(&bazel, &args.dir)
+        run_mod_graph(&bazel, &args.dir, bazelrc.as_deref())
     };
 
     let warning = if warnings.is_empty() {
@@ -604,15 +624,20 @@ struct QueryExtraction {
     ms: u64,
 }
 
-fn run_bazel_query(bazel: &str, dir: &Path) -> Result<QueryExtraction> {
+fn run_bazel_query(bazel: &str, dir: &Path, bazelrc: Option<&Path>) -> Result<QueryExtraction> {
     let start = Instant::now();
-    let mut child = Command::new(bazel)
-        .current_dir(dir)
+    let mut command = Command::new(bazel);
+    command.current_dir(dir);
+    if let Some(path) = bazelrc {
+        command.arg(format!("--bazelrc={}", path.display()));
+    }
+    let mut child = command
         .args([
             "query",
             "//...:*",
             "--output=streamed_jsonproto",
             "--keep_going",
+            "--bes_backend=",
         ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -669,6 +694,7 @@ enum GitExtraction {
         log_bytes: Vec<u8>,
         commit: Option<String>,
         branch: Option<String>,
+        shallow: bool,
         ms: u64,
     },
     Skipped,
@@ -678,16 +704,17 @@ enum GitExtraction {
     },
 }
 
-fn run_git_extraction(dir: &Path, since: &str) -> GitExtraction {
+fn run_git_extraction_with_git(dir: &Path, since: &str, git: &str) -> GitExtraction {
     let start = Instant::now();
     let format_arg = format!("--pretty=format:{GIT_COMMIT_MARKER}");
     let since_arg = format!("--since={since}");
-    let output = Command::new("git")
+    let output = Command::new(git)
         .current_dir(dir)
         .args([
             "-c",
             "core.quotePath=false",
             "log",
+            "--relative",
             &since_arg,
             "--no-merges",
             "--no-renames",
@@ -717,18 +744,23 @@ fn run_git_extraction(dir: &Path, since: &str) -> GitExtraction {
         };
     }
 
-    let commit = git_stdout(dir, &["rev-parse", "HEAD"]);
-    let branch = git_stdout(dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
+    let shallow = matches!(
+        git_stdout(git, dir, &["rev-parse", "--is-shallow-repository"]).as_deref(),
+        Some("true")
+    );
+    let commit = git_stdout(git, dir, &["rev-parse", "HEAD"]);
+    let branch = git_stdout(git, dir, &["rev-parse", "--abbrev-ref", "HEAD"]);
     GitExtraction::Ok {
         log_bytes: output.stdout,
         commit,
         branch,
+        shallow,
         ms,
     }
 }
 
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = Command::new("git")
+fn git_stdout(git: &str, dir: &Path, args: &[&str]) -> Option<String> {
+    let out = Command::new(git)
         .current_dir(dir)
         .args(args)
         .output()
@@ -745,11 +777,19 @@ fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
-fn run_mod_graph(bazel: &str, dir: &Path) -> (Option<ModuleSnapshot>, Option<String>, u64) {
+fn run_mod_graph(
+    bazel: &str,
+    dir: &Path,
+    bazelrc: Option<&Path>,
+) -> (Option<ModuleSnapshot>, Option<String>, u64) {
     let start = Instant::now();
-    let output = Command::new(bazel)
-        .current_dir(dir)
-        .args(["mod", "graph", "--output=json"])
+    let mut command = Command::new(bazel);
+    command.current_dir(dir);
+    if let Some(path) = bazelrc {
+        command.arg(format!("--bazelrc={}", path.display()));
+    }
+    let output = command
+        .args(["mod", "graph", "--output=json", "--bes_backend="])
         .output();
     let ms = start.elapsed().as_millis() as u64;
     let output = match output {
@@ -1157,6 +1197,7 @@ module(
             workspace: Some("sample-app".to_string()),
             dir: dir.path().to_path_buf(),
             bazel: Some(fake_bazel.to_string_lossy().into_owned()),
+            bazelrc: None,
             api_url: Some("not-a-valid-url".to_string()),
             tenant: None,
             since: DEFAULT_SINCE.to_string(),
@@ -1183,12 +1224,20 @@ module(
         )
         .unwrap();
         let fake_bazel = dir.path().join("fake-bazel");
+        let bazelrc = dir.path().join("graph.bazelrc");
+        std::fs::write(&bazelrc, "common --bes_backend=grpcs://occupied.example\n").unwrap();
+        let bazel_log = dir.path().join("bazel-args.log");
         write_executable(
             &fake_bazel,
-            r#"#!/usr/bin/env bash
+            &format!(
+                r#"#!/usr/bin/env bash
+printf '%s\n' "$*" >> '{}'
+if [[ "$1" == --bazelrc=* ]]; then
+  shift
+fi
 if [[ "$1" == "query" ]]; then
-  echo '{"type":"SOURCE_FILE","sourceFile":{"name":"//app:main.rs"}}'
-  echo '{"type":"RULE","rule":{"name":"//app:bin","ruleClass":"rust_binary","ruleInput":["//app:main.rs"]}}'
+  echo '{{"type":"SOURCE_FILE","sourceFile":{{"name":"//app:main.rs"}}}}'
+  echo '{{"type":"RULE","rule":{{"name":"//app:bin","ruleClass":"rust_binary","ruleInput":["//app:main.rs"]}}}}'
   exit 3
 fi
 if [[ "$1" == "mod" ]]; then
@@ -1197,12 +1246,15 @@ if [[ "$1" == "mod" ]]; then
 fi
 exit 1
 "#,
+                bazel_log.display()
+            ),
         );
 
         let args = PublishArgs {
             workspace: None,
             dir: dir.path().to_path_buf(),
             bazel: Some(fake_bazel.to_string_lossy().into_owned()),
+            bazelrc: Some(bazelrc.clone()),
             api_url: None,
             tenant: None,
             since: DEFAULT_SINCE.to_string(),
@@ -1226,6 +1278,17 @@ exit 1
             .as_deref()
             .unwrap_or("")
             .contains("Bzlmod is disabled"));
+        let bazel_args = std::fs::read_to_string(&bazel_log).unwrap();
+        let query_args = format!(
+            "--bazelrc={} query //...:* --output=streamed_jsonproto --keep_going --bes_backend=",
+            bazelrc.display()
+        );
+        let mod_args = format!(
+            "--bazelrc={} mod graph --output=json --bes_backend=",
+            bazelrc.display()
+        );
+        assert!(bazel_args.lines().any(|line| line == query_args));
+        assert!(bazel_args.lines().any(|line| line == mod_args));
 
         let decoded = decode_zstd(&extracted.encoded.bytes).expect("valid zstd");
         assert_eq!(decoded.meta.workspace, "sample_app");
@@ -1398,10 +1461,109 @@ exit 1
     }
 
     #[test]
+    fn git_log_paths_are_relative_to_subworkspace() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("e2e/vanilla");
+        std::fs::create_dir_all(&nested).unwrap();
+        let fake_git = dir.path().join("fake-git");
+        write_executable(
+            &fake_git,
+            r#"#!/usr/bin/env bash
+if [[ "$1" == "-c" ]]; then
+  if [[ " $* " == *" --relative "* ]]; then
+    printf '___COMMIT___\nprivate/run.bzl\n'
+  else
+    printf '___COMMIT___\ne2e/vanilla/private/run.bzl\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "rev-parse" && "$2" == "--is-shallow-repository" ]]; then
+  if [[ -f "${0}.shallow" ]]; then
+    printf 'true\n'
+  else
+    printf 'false\n'
+  fi
+  exit 0
+fi
+if [[ "$1" == "rev-parse" && "$2" == "HEAD" ]]; then
+  printf 'deadbeef\n'
+  exit 0
+fi
+if [[ "$1" == "rev-parse" && "$2" == "--abbrev-ref" ]]; then
+  printf 'main\n'
+  exit 0
+fi
+exit 1
+"#,
+        );
+
+        let extracted =
+            run_git_extraction_with_git(&nested, "10 years ago", fake_git.to_str().unwrap());
+        let GitExtraction::Ok {
+            log_bytes,
+            commit,
+            branch,
+            ..
+        } = extracted
+        else {
+            panic!("git extraction failed");
+        };
+        let log = String::from_utf8(log_bytes).unwrap();
+        assert!(log.contains("\nprivate/run.bzl\n"), "{log}");
+        assert!(!log.contains("e2e/vanilla/private/run.bzl"), "{log}");
+        assert_eq!(commit.as_deref(), Some("deadbeef"));
+        assert_eq!(branch.as_deref(), Some("main"));
+
+        let fake_bazel = dir.path().join("fake-bazel");
+        write_executable(
+            &fake_bazel,
+            r#"#!/usr/bin/env bash
+printf '%s\n' '{"type":"SOURCE_FILE","sourceFile":{"name":"//private:run.bzl"}}'
+exit 3
+"#,
+        );
+        let args = PublishArgs {
+            workspace: Some("nested_ws".to_string()),
+            dir: nested.clone(),
+            bazel: Some(fake_bazel.to_string_lossy().into_owned()),
+            bazelrc: None,
+            api_url: None,
+            tenant: None,
+            since: "10 years ago".to_string(),
+            no_git: false,
+            no_modules: true,
+            dry_run: true,
+            github_oidc: false,
+            audience: None,
+        };
+        let extracted = extract_snapshot_blocking_with_git(&args, fake_git.to_str().unwrap())
+            .expect("complete history extraction");
+        assert!(extracted.meta.git_available);
+        let warning = extracted.meta.warning.as_deref().unwrap_or("");
+        assert!(warning.contains("exit code 3"), "{warning}");
+        assert!(!warning.contains("shallow"), "{warning}");
+        let decoded = decode_zstd(&extracted.encoded.bytes).unwrap();
+        assert_eq!(decoded.changes.len(), 1);
+        assert_eq!(decoded.changes[0].commits, 1);
+
+        std::fs::write(fake_git.with_extension("shallow"), "").unwrap();
+        let shallow = extract_snapshot_blocking_with_git(&args, fake_git.to_str().unwrap())
+            .expect("shallow history extraction");
+        let warning = shallow.meta.warning.as_deref().unwrap_or("");
+        assert!(warning.contains("exit code 3"), "{warning}");
+        assert!(warning.contains("shallow"), "{warning}");
+        let decoded = decode_zstd(&shallow.encoded.bytes).unwrap();
+        assert_eq!(decoded.changes.len(), 1);
+        assert_eq!(decoded.changes[0].commits, 1);
+    }
+
+    #[test]
     fn parse_publish_args_supports_github_oidc_and_derives_audience_origin() {
         let args: Vec<String> = [
             "--api-url",
             "https://app.ferris.build/sub/path",
+            "--bazelrc",
+            "custom.bazelrc",
             "--github-oidc",
         ]
         .into_iter()
@@ -1409,6 +1571,7 @@ exit 1
         .collect();
         let parsed = parse_publish_args(&args).unwrap().unwrap();
         assert!(parsed.github_oidc);
+        assert_eq!(parsed.bazelrc.as_deref(), Some(Path::new("custom.bazelrc")));
         assert_eq!(parsed.audience, None);
         assert_eq!(
             resolve_github_oidc_audience(None, "https://app.ferris.build/sub/path").unwrap(),

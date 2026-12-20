@@ -253,7 +253,7 @@ impl BesMcp {
     }
 
     #[tool(
-        description = "Global build statistics since `since`, the oldest build the retention kept: total/in-progress/successful/failed builds, and the actions of them. `probe_builds` failed by design (`FERRIS_PROBE` build metadata, as the digest pass of a deploy does) and are not in the failures. `executed_actions` ran on a worker or on the host and `cached_actions` came from a cache; `total_actions` also counts the internal ones (symlinks, file writes), so it is not work done. Read this first to know what to look for before listing builds or targets."
+        description = "Global build statistics since `since`, the oldest build the retention kept: total/in-progress/successful/failed builds, and the actions of them. `probe_builds` failed by design (`FERRIS_PROBE` build metadata, for a digest pass or expected-failure validations) and are not in the failures. `executed_actions` ran on a worker or on the host and `cached_actions` came from a cache; `total_actions` also counts the internal ones (symlinks, file writes), so it is not work done. Read this first to know what to look for before listing builds or targets."
     )]
     async fn rbe_stats(&self, McpCaller(caller): McpCaller) -> Result<CallToolResult, McpError> {
         let stats = self

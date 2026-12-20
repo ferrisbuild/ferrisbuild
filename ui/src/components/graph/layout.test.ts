@@ -200,6 +200,27 @@ describe("buildGraphLayout", () => {
     expect(isNavigableNode(leaf, null, "deps")).toBe(false);
     expect(isNavigableNode(leaf, ruleWithDeps, "parents")).toBe(true);
     expect(isNavigableNode(ruleWithDeps, leaf, "parents")).toBe(false);
+    expect(
+      isNavigableNode(
+        makeNode("//live:target", {
+          dep_count: 0,
+          dependent_count: 0,
+          build_overlay: { status: "done", navigable: true },
+        }),
+        null,
+        "deps",
+      ),
+    ).toBe(true);
+    expect(
+      isNavigableNode(
+        makeNode("//live:unmapped", {
+          dep_count: 2,
+          build_overlay: { status: "unmapped", navigable: false },
+        }),
+        null,
+        "deps",
+      ),
+    ).toBe(false);
 
     expect(splitNodeLabel("//pkg/sub:server")).toEqual({
       prefix: "//pkg/sub",

@@ -11,7 +11,7 @@ bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "protobuf", version = "32.1", repo_name = "com_google_protobuf")
 bazel_dep(name = "rules_cc", version = "0.2.25")
 bazel_dep(name = "rules_oci", version = "2.3.0")
-bazel_dep(name = "rules_py", version = "1.11.5", repo_name = "aspect_rules_py")
+bazel_dep(name = "rules_py", version = "2.0.0-rc1", repo_name = "aspect_rules_py")
 bazel_dep(name = "rules_rust", version = "0.70.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "rules_vite", version = "0.1.0")
@@ -39,12 +39,6 @@ single_version_override(
     patch_strip = 1,
     patches = ["//third_party/patches:rules_rust-0001-coverage-extra-objects.patch"],
     version = "0.70.0",
-)
-
-git_override(
-    module_name = "rules_py",
-    commit = "89c432d1a76e6bdcb35ca5507b80a090eaf03f37",
-    remote = "https://github.com/aspect-build/rules_py.git",
 )
 
 rust = use_extension("@rules_rust//rust:extensions.bzl", "rust", dev_dependency = True)

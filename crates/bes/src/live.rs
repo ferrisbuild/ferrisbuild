@@ -9,7 +9,7 @@
 //! the builds of its tenants, and the workers only when it may see the
 //! platform.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use axum::extract::State;
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::Router;
+use dashmap::DashMap;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +26,7 @@ use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
 use crate::api::Caller;
+use crate::build_graph::GraphDelta;
 use crate::models::{BuildListItem, TargetExecution};
 use crate::storage::BesStorage;
 use rbe_core::tenant::Membership;
@@ -36,6 +38,8 @@ const BUS_CAPACITY: usize = 8_192;
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 /// Interval at which the worker registry is compared for changes.
 const WORKERS_POLL: Duration = Duration::from_secs(2);
+/// Coalescing window for graph deltas of one invocation.
+const GRAPH_DELTA_FLUSH: Duration = Duration::from_millis(250);
 
 /// A delta pushed to live clients, serialized as `{"type": "<snake_case>", ...}`.
 #[derive(Debug, Clone, Serialize)]
@@ -65,6 +69,12 @@ pub enum LiveEvent {
         invocation_id: String,
         action: Value,
     },
+    /// Coalesced, redacted graph updates of one invocation.
+    GraphDelta {
+        invocation_id: String,
+        seq: i64,
+        deltas: Vec<GraphDelta>,
+    },
     /// The full worker list, sent whenever it changes.
     WorkersUpdated { workers: Vec<WorkerView> },
     /// The client fell behind the bus and must refetch its snapshot.
@@ -83,7 +93,8 @@ impl LiveEvent {
             LiveEvent::TargetCompleted { invocation_id, .. }
             | LiveEvent::TargetsUpdated { invocation_id, .. }
             | LiveEvent::LogAppended { invocation_id, .. }
-            | LiveEvent::ActionFailed { invocation_id, .. } => Some(invocation_id),
+            | LiveEvent::ActionFailed { invocation_id, .. }
+            | LiveEvent::GraphDelta { invocation_id, .. } => Some(invocation_id),
             _ => None,
         }
     }
@@ -93,6 +104,14 @@ impl LiveEvent {
 #[derive(Debug, Clone)]
 pub struct LiveBus {
     tx: broadcast::Sender<LiveEvent>,
+    graph_batches: Arc<DashMap<String, GraphBatch>>,
+}
+
+#[derive(Debug, Default)]
+struct GraphBatch {
+    deltas: BTreeMap<String, GraphDelta>,
+    seq: i64,
+    scheduled: bool,
 }
 
 impl Default for LiveBus {
@@ -104,13 +123,60 @@ impl Default for LiveBus {
 impl LiveBus {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(BUS_CAPACITY);
-        Self { tx }
+        Self {
+            tx,
+            graph_batches: Arc::new(DashMap::new()),
+        }
     }
 
     /// Broadcasts `event` to every connected client. With no client connected
     /// the event is discarded; the bus keeps no history.
     pub fn publish(&self, event: LiveEvent) {
         let _ = self.tx.send(event);
+    }
+
+    /// Coalesces graph deltas of one invocation into a 250 ms live update.
+    pub fn publish_graph_deltas(&self, invocation_id: String, seq: i64, deltas: Vec<GraphDelta>) {
+        if deltas.is_empty() {
+            return;
+        }
+        {
+            let mut batch = self.graph_batches.entry(invocation_id.clone()).or_default();
+            for delta in deltas {
+                if batch
+                    .deltas
+                    .get(&delta.label)
+                    .is_some_and(|current| current.status.rank() > delta.status.rank())
+                {
+                    continue;
+                }
+                batch.deltas.insert(delta.label.clone(), delta);
+            }
+            batch.seq = batch.seq.max(seq);
+            if batch.scheduled {
+                return;
+            }
+            batch.scheduled = true;
+        }
+        let bus = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(GRAPH_DELTA_FLUSH).await;
+            let (seq, deltas) = {
+                let mut batch = bus.graph_batches.entry(invocation_id.clone()).or_default();
+                batch.scheduled = false;
+                (batch.seq, std::mem::take(&mut batch.deltas))
+            };
+            bus.graph_batches.remove_if(&invocation_id, |_, batch| {
+                !batch.scheduled && batch.deltas.is_empty()
+            });
+            if !deltas.is_empty() {
+                bus.publish(LiveEvent::GraphDelta {
+                    invocation_id,
+                    seq,
+                    deltas: deltas.into_values().collect(),
+                });
+            }
+        });
     }
 
     /// A receiver for every event published from now on.
@@ -301,7 +367,7 @@ fn handle_client_message(
         Err(e) => {
             return Some(LiveEvent::Error {
                 message: format!("unrecognized message: {}", e),
-            })
+            });
         }
     };
     match message {
@@ -395,5 +461,69 @@ mod tests {
         assert!(matches!(m, ClientMessage::Subscribe(Topic::Builds)));
         let m: ClientMessage = serde_json::from_str(r#""ping""#).unwrap();
         assert!(matches!(m, ClientMessage::Ping));
+    }
+
+    #[tokio::test]
+    async fn graph_deltas_coalesce_per_invocation_without_raw_actions() {
+        let bus = LiveBus::new();
+        let mut receiver = bus.subscribe();
+        let delta = |label: &str| GraphDelta {
+            label: label.to_string(),
+            status: crate::build_graph::BuildNodeStatus::Done,
+            mnemonic: Some("Genrule".to_string()),
+            cached: None,
+            duration_ms: 1,
+            test_status: None,
+        };
+        bus.publish_graph_deltas("inv".to_string(), 1, vec![delta("//a:a")]);
+        bus.publish_graph_deltas("inv".to_string(), 2, vec![delta("//b:b")]);
+        let mut failed = delta("//a:a");
+        failed.status = crate::build_graph::BuildNodeStatus::Failed;
+        bus.publish_graph_deltas("inv".to_string(), 3, vec![failed]);
+        bus.publish_graph_deltas("inv".to_string(), 4, vec![delta("//a:a")]);
+        bus.publish_graph_deltas("inv".to_string(), 5, Vec::new());
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match event {
+            LiveEvent::GraphDelta {
+                invocation_id,
+                seq,
+                deltas,
+            } => {
+                assert_eq!(invocation_id, "inv");
+                assert_eq!(seq, 4);
+                assert_eq!(deltas.len(), 2);
+                assert_eq!(
+                    deltas
+                        .iter()
+                        .find(|delta| delta.label == "//a:a")
+                        .unwrap()
+                        .status,
+                    crate::build_graph::BuildNodeStatus::Failed
+                );
+                let body = serde_json::to_value(LiveEvent::GraphDelta {
+                    invocation_id,
+                    seq,
+                    deltas,
+                })
+                .unwrap();
+                assert!(body.get("action").is_none());
+            }
+            other => panic!("expected GraphDelta, got {other:?}"),
+        }
+        tokio::time::sleep(GRAPH_DELTA_FLUSH * 2).await;
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+        assert!(bus.graph_batches.is_empty());
     }
 }

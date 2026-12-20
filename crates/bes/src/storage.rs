@@ -26,19 +26,23 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, info, warn};
 
+use crate::build_graph::{
+    BuildGraph, BuildGraphCache, BuildGraphQuery, GraphDelta, GraphDeltaPage,
+};
 use crate::config::BesConfig;
 use crate::console::Console;
 use crate::live::{LiveBus, LiveEvent};
 use crate::models::{
     is_failed_probe, BuildInputs, BuildListItem, BuildPage, BuildStatus, BuildStatusCounts,
-    BuildSummary, GlobalStats, MnemonicTimeline, Page, TargetActionMetrics, TargetCacheMiss,
-    TargetExecution, TargetExecutionStatus, TargetSummary as TargetSummaryModel, TestExecution,
-    TestSummary as TestSummaryModel,
+    BuildStatusFilter, BuildSummary, GlobalStats, MnemonicTimeline, Page, TargetActionMetrics,
+    TargetCacheMiss, TargetExecution, TargetExecutionStatus, TargetSummary as TargetSummaryModel,
+    TestExecution, TestSummary as TestSummaryModel,
 };
 use crate::profile::BuildProfile;
 pub use rbe_core::page::MAX_PAGE_SIZE;
 use rbe_core::role::Role;
 use rbe_core::tenant::Tenant;
+use rbe_graph::GraphIndex;
 use rbe_metrics::Metrics;
 use rbe_proto::build::bazel::build_event_stream::build_event::Payload;
 use rbe_proto::build::bazel::build_event_stream::{
@@ -94,6 +98,8 @@ pub enum BesError {
     Json(#[from] serde_json::Error),
     #[error("Invocation not found: {0}")]
     InvocationNotFound(String),
+    #[error("Graph error: {0}")]
+    Graph(#[from] rbe_graph::GraphError),
 }
 
 /// Result of a BES storage operation.
@@ -348,6 +354,17 @@ fn knows_label<A>(stats: &DashMap<String, A>, label: &str) -> bool {
 /// A wait on `jsonl_lock` this long is logged: it serializes every history append.
 const JSONL_LOCK_SLOW: std::time::Duration = std::time::Duration::from_secs(10);
 
+#[derive(Clone)]
+pub struct BuildObserver {
+    sender: tokio::sync::mpsc::UnboundedSender<BuildSummary>,
+}
+
+impl std::fmt::Debug for BuildObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BuildObserver")
+    }
+}
+
 /// Persistent storage for BES invocations.
 ///
 /// Cheap to clone: every clone shares the same state.
@@ -370,6 +387,8 @@ pub struct BesStorage {
     /// Set once [`Self::warm_up`] has loaded the listing and the aggregates;
     /// until then a replica can serve builds while its history fills in.
     history_loaded: Arc<AtomicBool>,
+    build_observer: Option<BuildObserver>,
+    graph_cache: BuildGraphCache,
     action_cache_log: Option<Arc<ActionCacheLog>>,
     live: Option<LiveBus>,
     metrics: Option<Arc<Metrics>>,
@@ -1204,6 +1223,8 @@ impl BesStorage {
             test_stats: Arc::new(DashMap::new()),
             label_index_ready: Arc::new(AtomicBool::new(false)),
             history_loaded: Arc::new(AtomicBool::new(false)),
+            build_observer: None,
+            graph_cache: BuildGraphCache::from_env(),
             action_cache_log: None,
             live: None,
             metrics: None,
@@ -1434,6 +1455,33 @@ impl BesStorage {
         }
     }
 
+    /// Observes summaries in event order through a single consumer.
+    pub fn with_build_observer<Fut>(
+        mut self,
+        observer: impl Fn(BuildSummary) -> Fut + Send + Sync + 'static,
+    ) -> Self
+    where
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(summary) = receiver.recv().await {
+                observer(summary).await;
+            }
+        });
+        self.build_observer = Some(BuildObserver { sender });
+        self
+    }
+
+    fn publish_graph_deltas(&self, invocation_id: &str, sequence: i64, deltas: Vec<GraphDelta>) {
+        if deltas.is_empty() {
+            return;
+        }
+        if let Some(bus) = &self.live {
+            bus.publish_graph_deltas(invocation_id.to_string(), sequence, deltas);
+        }
+    }
+
     /// Joins the ActionCache hits and misses recorded in `log` into each
     /// finished build's target executions.
     pub fn with_action_cache_log(mut self, log: Arc<ActionCacheLog>) -> Self {
@@ -1443,6 +1491,7 @@ impl BesStorage {
 
     /// Exports each finished Bazel invocation's status, duration, warm image use and critical path.
     pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.graph_cache = self.graph_cache.with_metrics(metrics.clone());
         self.metrics = Some(metrics);
         self
     }
@@ -1672,14 +1721,35 @@ impl BesStorage {
     /// The `invocations` entry guard is never held across an `.await`: the
     /// map's readers run on the same runtime threads.
     pub async fn store_event(&self, invocation_id: &str, event: BuildEvent) -> Result<()> {
+        self.store_event_with_sequence(invocation_id, event, None)
+            .await
+    }
+
+    /// Records an event with its journal sequence, if known, as the additive `_seq` field.
+    pub async fn store_event_with_sequence(
+        &self,
+        invocation_id: &str,
+        event: BuildEvent,
+        sequence_number: Option<i64>,
+    ) -> Result<()> {
         let started = std::time::Instant::now();
-        let stored = self.store_event_timed(invocation_id, event).await;
+        let stored = self
+            .store_event_timed(invocation_id, event, sequence_number)
+            .await;
         self.record_store("event", started);
         stored
     }
 
-    async fn store_event_timed(&self, invocation_id: &str, event: BuildEvent) -> Result<()> {
-        let event_json = build_event_to_json(&event);
+    async fn store_event_timed(
+        &self,
+        invocation_id: &str,
+        event: BuildEvent,
+        sequence_number: Option<i64>,
+    ) -> Result<()> {
+        let mut event_json = build_event_to_json(&event);
+        if let Some(sequence_number) = sequence_number {
+            event_json["_seq"] = Value::from(sequence_number);
+        }
         let is_final = event.last_message;
 
         fs::create_dir_all(self.config.invocation_dir(invocation_id)).await?;
@@ -1690,10 +1760,19 @@ impl BesStorage {
             .await?;
 
         if is_final && !self.invocations.contains_key(invocation_id) {
+            let status = self.index.get(invocation_id).map(|item| item.status);
+            let graph_sequence = sequence_number
+                .unwrap_or_else(|| self.graph_cache.head_metadata(invocation_id).0 + 1);
+            let deltas =
+                self.graph_cache
+                    .record_event(invocation_id, &event_json, sequence_number, status);
+            self.publish_graph_deltas(invocation_id, graph_sequence, deltas);
             return Ok(());
         }
 
         let is_finished = matches!(&event.payload, Some(Payload::Finished(_)));
+        let graph_deltas;
+        let graph_sequence;
         let index_now;
         {
             let mut entry = self
@@ -1710,6 +1789,19 @@ impl BesStorage {
             state.last_event_at = Instant::now();
             state.stream_ended_at = None;
             update_summary(&mut state.summary, &mut state.known_targets, &event);
+            if summary_changed(&event) {
+                if let Some(observer) = &self.build_observer {
+                    let _ = observer.sender.send(state.summary.clone());
+                }
+            }
+            graph_sequence = sequence_number
+                .unwrap_or_else(|| self.graph_cache.head_metadata(invocation_id).0 + 1);
+            graph_deltas = self.graph_cache.record_event(
+                invocation_id,
+                &event_json,
+                sequence_number,
+                Some(state.summary.status),
+            );
             if matches!(&event.payload, Some(Payload::BuildMetrics(_))) {
                 state.has_metrics = true;
             }
@@ -1771,6 +1863,7 @@ impl BesStorage {
                 state.finalized_at = Some(Instant::now());
             }
         }
+        self.publish_graph_deltas(invocation_id, graph_sequence, graph_deltas);
 
         if index_now {
             let snapshot = self
@@ -1840,6 +1933,8 @@ impl BesStorage {
         let Some((_, state)) = self.invocations.remove(invocation_id) else {
             return Ok(());
         };
+        self.graph_cache
+            .set_build_status(invocation_id, state.summary.status);
         if !state.indexed {
             self.persist_finished(invocation_id, &state).await?;
         } else {
@@ -2188,7 +2283,7 @@ impl BesStorage {
         &self,
         limit: usize,
         cursor: Option<&str>,
-        status: Option<BuildStatus>,
+        status: Option<BuildStatusFilter>,
         base_filter: impl Fn(&BuildListItem) -> bool,
     ) -> Result<BuildPage> {
         let limit = limit.clamp(1, MAX_PAGE_SIZE);
@@ -2200,8 +2295,8 @@ impl BesStorage {
             if !base_filter(&build) {
                 continue;
             }
-            status_counts.record(build.status);
-            if status.is_none_or(|wanted| build.status == wanted) {
+            status_counts.record_build(build.status, &build.metadata);
+            if status.is_none_or(|wanted| wanted.matches(&build)) {
                 matching.push(build);
             }
         }
@@ -2330,6 +2425,112 @@ impl BesStorage {
         };
         events.iter_mut().for_each(super::redact::event);
         Ok(events)
+    }
+
+    /// Sequence and build metadata already held in memory for graph Loading responses.
+    pub fn get_build_graph_head_metadata(
+        &self,
+        invocation_id: &str,
+    ) -> (i64, i64, Option<BuildStatus>) {
+        self.graph_cache.head_metadata(invocation_id)
+    }
+
+    /// Builds the bounded BEP overlay of an invocation and its optional snapshot.
+    pub async fn get_build_graph(
+        &self,
+        invocation_id: &str,
+        index: Option<Arc<GraphIndex>>,
+        query: BuildGraphQuery,
+    ) -> Result<Arc<BuildGraph>> {
+        let summary = self
+            .get_build(invocation_id)
+            .await?
+            .ok_or_else(|| rbe_graph::GraphError::NotFound(invocation_id.to_string()))?;
+        if let Some(graph) =
+            self.graph_cache
+                .cached_snapshot(invocation_id, &summary, index.as_deref(), &query)
+        {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_build_graph_request(
+                    "snapshot",
+                    if graph.degraded.as_deref() == Some("traversal_limit") {
+                        "traversal_limit"
+                    } else {
+                        "ok"
+                    },
+                );
+            }
+            return Ok(graph);
+        }
+        let events = self.get_events(invocation_id, false).await?;
+        drop(
+            self.graph_cache
+                .delta(invocation_id, 0, &events, summary.status),
+        );
+        let fallback_summary = summary.clone();
+        let fallback_query = query.clone();
+        let result = match self
+            .graph_cache
+            .snapshot(invocation_id, events, summary, index, query)
+            .await
+        {
+            Err(rbe_graph::GraphError::TraversalLimit { .. }) => {
+                let events = self.get_events(invocation_id, false).await?;
+                let mut graph = self
+                    .graph_cache
+                    .snapshot(
+                        invocation_id,
+                        events,
+                        fallback_summary,
+                        None,
+                        fallback_query,
+                    )
+                    .await?;
+                Arc::make_mut(&mut graph).degraded = Some("traversal_limit".to_string());
+                Ok(graph)
+            }
+            result => result.map_err(BesError::from),
+        };
+        if let (Some(metrics), Ok(graph)) = (&self.metrics, &result) {
+            metrics.record_build_graph_request(
+                "snapshot",
+                if graph.degraded.as_deref() == Some("traversal_limit") {
+                    "traversal_limit"
+                } else {
+                    "ok"
+                },
+            );
+        }
+        result
+    }
+
+    /// Returns deltas newer than a sequence cursor without rereading an unchanged event log.
+    pub async fn get_build_graph_delta(
+        &self,
+        invocation_id: &str,
+        since_seq: i64,
+    ) -> Result<GraphDeltaPage> {
+        let summary = self
+            .get_build(invocation_id)
+            .await?
+            .ok_or_else(|| rbe_graph::GraphError::NotFound(invocation_id.to_string()))?;
+        if self.graph_cache.contains_head(invocation_id) {
+            let page = self
+                .graph_cache
+                .delta(invocation_id, since_seq, &[], summary.status);
+            if let Some(metrics) = &self.metrics {
+                metrics.record_build_graph_request("delta", "ok");
+            }
+            return Ok(page);
+        }
+        let events = self.get_events(invocation_id, false).await?;
+        let page = self
+            .graph_cache
+            .delta(invocation_id, since_seq, &events, summary.status);
+        if let Some(metrics) = &self.metrics {
+            metrics.record_build_graph_request("delta", "ok");
+        }
+        Ok(page)
     }
 
     /// The command line, options, client environment and workspace status a
@@ -3960,6 +4161,45 @@ fn prost_timestamp_to_rfc3339(ts: &prost_types::Timestamp) -> String {
     prost_timestamp_to_datetime(ts).to_rfc3339()
 }
 
+/// Configuration and aspect identity carried by selected BEP event IDs.
+fn event_identity(id: &BuildEventId) -> (Option<&str>, Option<&str>) {
+    let Some(inner) = &id.id else {
+        return (None, None);
+    };
+    let (configuration, aspect) = match inner {
+        build_event_id::Id::TargetCompleted(target) => (
+            target.configuration.as_ref().map(|c| c.id.as_str()),
+            Some(target.aspect.as_str()),
+        ),
+        build_event_id::Id::TargetConfigured(target) => (None, Some(target.aspect.as_str())),
+        build_event_id::Id::TestResult(target) => {
+            (target.configuration.as_ref().map(|c| c.id.as_str()), None)
+        }
+        build_event_id::Id::TestSummary(target) => {
+            (target.configuration.as_ref().map(|c| c.id.as_str()), None)
+        }
+        build_event_id::Id::ActionCompleted(target) => {
+            (target.configuration.as_ref().map(|c| c.id.as_str()), None)
+        }
+        build_event_id::Id::Configuration(configuration) => (Some(configuration.id.as_str()), None),
+        _ => (None, None),
+    };
+    (
+        configuration.filter(|value| !value.is_empty()),
+        aspect.filter(|value| !value.is_empty()),
+    )
+}
+
+/// Run, shard and attempt coordinates of a test result, including zero values.
+fn test_coordinates(id: &BuildEventId) -> Option<(i32, i32, i32)> {
+    match &id.id {
+        Some(build_event_id::Id::TestResult(target)) => {
+            Some((target.run, target.shard, target.attempt))
+        }
+        _ => None,
+    }
+}
+
 /// The stored and served JSON form of a build event.
 ///
 /// Carries the event id as a readable string, the payload kind and
@@ -3973,6 +4213,18 @@ fn build_event_to_json(event: &BuildEvent) -> Value {
     if let Some(id) = &event.id {
         obj["id"] = Value::String(build_event_id_kind(id));
         obj["children"] = Value::Array(event.children.iter().map(build_event_id_to_json).collect());
+        let (configuration_id, aspect) = event_identity(id);
+        if let Some(configuration_id) = configuration_id {
+            obj["configuration_id"] = Value::String(configuration_id.to_string());
+        }
+        if let Some(aspect) = aspect {
+            obj["aspect"] = Value::String(aspect.to_string());
+        }
+        if let Some((run, shard, attempt)) = test_coordinates(id) {
+            obj["run"] = Value::from(run);
+            obj["shard"] = Value::from(shard);
+            obj["attempt"] = Value::from(attempt);
+        }
     }
 
     if let Some(payload) = &event.payload {
@@ -4005,18 +4257,24 @@ fn build_event_to_json(event: &BuildEvent) -> Value {
                 }
             }),
             Payload::Expanded(_) => serde_json::json!({"Expanded": {}}),
-            Payload::Action(a) => serde_json::json!({
-                "ActionExecuted": {
-                    "success": a.success,
-                    "type": a.r#type,
-                    "exit_code": a.exit_code,
-                    "label": a.label,
-                    "start_time": a.start_time.as_ref().map(prost_timestamp_to_rfc3339),
-                    "end_time": a.end_time.as_ref().map(prost_timestamp_to_rfc3339),
-                    "stdout": a.stdout.as_ref().map(file_reference),
-                    "stderr": a.stderr.as_ref().map(file_reference),
+            Payload::Action(a) => {
+                let mut action = serde_json::json!({
+                    "ActionExecuted": {
+                        "success": a.success,
+                        "type": a.r#type,
+                        "exit_code": a.exit_code,
+                        "label": a.label,
+                        "start_time": a.start_time.as_ref().map(prost_timestamp_to_rfc3339),
+                        "end_time": a.end_time.as_ref().map(prost_timestamp_to_rfc3339),
+                        "stdout": a.stdout.as_ref().map(file_reference),
+                        "stderr": a.stderr.as_ref().map(file_reference),
+                    }
+                });
+                if let Some(cached) = action_cache_hit(a) {
+                    action["ActionExecuted"]["cached"] = Value::Bool(cached);
                 }
-            }),
+                action
+            }
             Payload::Completed(c) => serde_json::json!({
                 "Completed": {
                     "success": c.success,
@@ -4407,6 +4665,16 @@ fn extract_env_vars(events: &[Value]) -> HashMap<String, String> {
     explicit_env
 }
 
+/// The cache result carried by `SpawnExec`, absent for legacy or undecodable details.
+fn action_cache_hit(action: &ActionExecuted) -> Option<bool> {
+    action
+        .strategy_details
+        .iter()
+        .filter(|any| any.type_url.ends_with("SpawnExec"))
+        .find_map(|any| SpawnExec::decode(&*any.value).ok())
+        .map(|spawn| spawn.cache_hit)
+}
+
 /// Folds one executed action into its target's action totals. An action
 /// counts as cached when its `SpawnExec` strategy detail reports a cache hit.
 fn update_action_metrics(
@@ -4423,13 +4691,7 @@ fn update_action_metrics(
     let end = action.end_time.as_ref().map(prost_timestamp_to_datetime);
     let duration_ms = action_duration_ms(start, end, build_start);
 
-    let is_cached = action
-        .strategy_details
-        .iter()
-        .filter(|any| any.type_url.ends_with("SpawnExec"))
-        .find_map(|any| SpawnExec::decode(&*any.value).ok())
-        .map(|spawn| spawn.cache_hit)
-        .unwrap_or(false);
+    let is_cached = action_cache_hit(action).unwrap_or(false);
 
     let entry = metrics.entry(label).or_default();
     entry.action_count += 1;
@@ -4471,6 +4733,12 @@ fn build_event_id_to_json(id: &BuildEventId) -> Value {
                     "primary_output": a.primary_output,
                 });
             }
+            build_event_id::Id::TargetConfigured(t) => {
+                obj["target_configured"] = serde_json::json!({
+                    "label": t.label,
+                    "aspect": t.aspect,
+                });
+            }
             build_event_id::Id::TargetCompleted(t) => {
                 obj["target_completed"] = serde_json::json!({ "label": t.label });
             }
@@ -4499,6 +4767,7 @@ fn build_event_id_to_json(id: &BuildEventId) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rbe_proto::build::bazel::build_event_stream::BuildMetadata;
 
     #[test]
     fn the_critical_path_is_read_from_bazels_tool_log() {
@@ -4546,6 +4815,270 @@ mod tests {
             .runner_count
             .iter()
             .any(|r| r.name == "internal" && r.count == 1));
+    }
+
+    #[test]
+    fn additive_event_identity_coordinates_and_cached_fields_are_preserved() {
+        use prost_types::Any;
+        use rbe_proto::build::bazel::build_event_stream::build_event_id::{
+            ActionCompletedId, ConfigurationId, TargetCompletedId, TargetConfiguredId,
+            TestResultId, TestSummaryId,
+        };
+
+        let event = BuildEvent {
+            id: Some(BuildEventId {
+                id: Some(build_event_id::Id::TargetCompleted(TargetCompletedId {
+                    label: "//a:lib".to_string(),
+                    configuration: Some(ConfigurationId {
+                        id: "cfg-1".to_string(),
+                    }),
+                    aspect: "//tools:aspect.bzl%audit".to_string(),
+                })),
+            }),
+            children: vec![BuildEventId {
+                id: Some(build_event_id::Id::TargetConfigured(TargetConfiguredId {
+                    label: "//a:child".to_string(),
+                    aspect: "//tools:aspect.bzl%audit".to_string(),
+                })),
+            }],
+            payload: Some(Payload::Completed(TargetComplete {
+                success: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let json = build_event_to_json(&event);
+        assert_eq!(json["configuration_id"], "cfg-1");
+        assert_eq!(json["aspect"], "//tools:aspect.bzl%audit");
+        assert_eq!(
+            json["children"][0]["target_configured"]["label"],
+            "//a:child"
+        );
+        assert_eq!(
+            json["children"][0]["target_configured"]["aspect"],
+            "//tools:aspect.bzl%audit"
+        );
+
+        let result = build_event_to_json(&BuildEvent {
+            id: Some(BuildEventId {
+                id: Some(build_event_id::Id::TestResult(TestResultId {
+                    label: "//a:test".to_string(),
+                    run: 0,
+                    shard: 2,
+                    attempt: 0,
+                    ..Default::default()
+                })),
+            }),
+            payload: Some(Payload::TestResult(TestResult::default())),
+            ..Default::default()
+        });
+        assert_eq!(result["run"], 0);
+        assert_eq!(result["shard"], 2);
+        assert_eq!(result["attempt"], 0);
+
+        let test_summary = build_event_to_json(&BuildEvent {
+            id: Some(BuildEventId {
+                id: Some(build_event_id::Id::TestSummary(TestSummaryId {
+                    label: "//a:test".to_string(),
+                    configuration: Some(ConfigurationId {
+                        id: "cfg-1".to_string(),
+                    }),
+                })),
+            }),
+            payload: Some(Payload::TestSummary(
+                rbe_proto::build::bazel::build_event_stream::TestSummary::default(),
+            )),
+            ..Default::default()
+        });
+        assert_eq!(test_summary["configuration_id"], "cfg-1");
+        let action = build_event_to_json(&BuildEvent {
+            id: Some(BuildEventId {
+                id: Some(build_event_id::Id::ActionCompleted(ActionCompletedId {
+                    label: "//a:lib".to_string(),
+                    configuration: Some(ConfigurationId {
+                        id: "cfg-1".to_string(),
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            payload: Some(Payload::Action(ActionExecuted::default())),
+            ..Default::default()
+        });
+        assert_eq!(action["configuration_id"], "cfg-1");
+
+        let cached = ActionExecuted {
+            strategy_details: vec![Any {
+                type_url: "type.googleapis.com/build.bazel.remote.execution.v1.SpawnExec"
+                    .to_string(),
+                value: SpawnExec {
+                    cache_hit: true,
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            }],
+            ..Default::default()
+        };
+        let cached_json = build_event_to_json(&BuildEvent {
+            payload: Some(Payload::Action(cached)),
+            ..Default::default()
+        });
+        assert_eq!(cached_json["payload"]["ActionExecuted"]["cached"], true);
+        let legacy_json = build_event_to_json(&BuildEvent {
+            payload: Some(Payload::Action(ActionExecuted::default())),
+            ..Default::default()
+        });
+        assert!(legacy_json["payload"]["ActionExecuted"]
+            .get("cached")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn event_logs_mix_sequence_numbers_with_legacy_records() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = storage_in(temp.path()).await;
+        storage
+            .store_event_with_sequence("mixed", started("mixed", "2026-09-01T10:00:00Z"), Some(1))
+            .await
+            .unwrap();
+        storage
+            .store_event("mixed", finished(true, "2026-09-01T10:01:00Z"))
+            .await
+            .unwrap();
+        storage
+            .store_event_with_sequence("mixed", last_message(), Some(3))
+            .await
+            .unwrap();
+
+        let events = storage.get_events("mixed", false).await.unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["_seq"], 1);
+        assert!(events[1].get("_seq").is_none());
+        assert_eq!(events[2]["_seq"], 3);
+    }
+
+    #[tokio::test]
+    async fn unchanged_delta_does_not_reopen_the_event_log() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = storage_in(temp.path()).await;
+        storage
+            .store_event_with_sequence("live", started("live", "2026-09-01T10:00:00Z"), Some(7))
+            .await
+            .unwrap();
+        let events_path = storage.config.events_path("live");
+        std::fs::remove_file(&events_path).unwrap();
+        std::fs::create_dir(&events_path).unwrap();
+
+        let page = storage.get_build_graph_delta("live", 7).await.unwrap();
+        assert_eq!(page.next_seq, 7);
+        assert_eq!(page.summary_seq, 7);
+        assert_eq!(page.build_status, BuildStatus::InProgress);
+        assert!(page.deltas.is_empty());
+        let resync = storage.get_build_graph_delta("live", 0).await.unwrap();
+        assert!(resync.resync_required);
+    }
+
+    #[tokio::test]
+    async fn delta_rehydrates_stored_sequences_after_storage_restart() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = storage_in(temp.path()).await;
+        storage
+            .store_event_with_sequence("cold", started("cold", "2026-09-01T10:00:00Z"), Some(4))
+            .await
+            .unwrap();
+        storage
+            .store_event_with_sequence(
+                "cold",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::TargetCompleted(
+                            rbe_proto::build::bazel::build_event_stream::build_event_id::TargetCompletedId {
+                                label: "//a:lib".to_string(),
+                                configuration: None,
+                                aspect: String::new(),
+                            },
+                        )),
+                    }),
+                    payload: Some(Payload::Completed(TargetComplete {
+                        success: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                Some(8),
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event_with_sequence("cold", finished(true, "2026-09-01T10:01:00Z"), Some(10))
+            .await
+            .unwrap();
+        storage
+            .store_event_with_sequence("cold", last_message(), Some(11))
+            .await
+            .unwrap();
+
+        let replica = storage_in(temp.path()).await;
+        let page = replica.get_build_graph_delta("cold", 0).await.unwrap();
+        assert_eq!(page.next_seq, 11);
+        assert_eq!(page.summary_seq, 10);
+        assert_eq!(page.build_status, BuildStatus::Success);
+        assert_eq!(page.deltas.len(), 1);
+        assert_eq!(page.deltas[0].label, "//a:lib");
+        assert_eq!(
+            page.deltas[0].status,
+            crate::build_graph::BuildNodeStatus::Done
+        );
+
+        let snapshot = replica
+            .get_build_graph("cold", None, BuildGraphQuery::default())
+            .await
+            .unwrap();
+        std::fs::write(replica.config.events_path("cold"), "not json\n").unwrap();
+        let cached = replica
+            .get_build_graph("cold", None, BuildGraphQuery::default())
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &cached));
+        let previous = replica.get_build_graph_delta("cold", 7).await.unwrap();
+        assert_eq!(previous.deltas.len(), 1);
+        let empty = replica.get_build_graph_delta("cold", 11).await.unwrap();
+        assert_eq!(empty.next_seq, 11);
+        assert_eq!(empty.build_status, BuildStatus::Success);
+        assert!(empty.deltas.is_empty());
+    }
+
+    #[tokio::test]
+    async fn build_observer_applies_summaries_in_event_order() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let observed = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = observed.clone();
+        let storage = storage_in(temp.path())
+            .await
+            .with_build_observer(move |summary| {
+                let sink = sink.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    sink.lock().await.push(summary.status);
+                }
+            });
+        storage
+            .store_event("ordered", started("ordered", "2026-09-01T10:00:00Z"))
+            .await
+            .unwrap();
+        storage
+            .store_event("ordered", finished(true, "2026-09-01T10:01:00Z"))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if observed.lock().await.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            observed.lock().await.as_slice(),
+            [BuildStatus::InProgress, BuildStatus::Success]
+        );
     }
 
     #[tokio::test]
@@ -6083,6 +6616,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn listing_separates_expected_failure_probes_from_real_failures() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = storage_in(temp.path()).await;
+        storage
+            .store_event("probe", started("probe", "2026-09-01T10:00:00Z"))
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "probe",
+                BuildEvent {
+                    payload: Some(Payload::BuildMetadata(BuildMetadata {
+                        metadata: HashMap::from([(
+                            "FERRIS_PROBE".to_string(),
+                            "expect_failures".to_string(),
+                        )]),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event("probe", finished(false, "2026-09-01T10:01:00Z"))
+            .await
+            .unwrap();
+        storage.store_event("probe", last_message()).await.unwrap();
+        record_build(
+            &storage,
+            "failure",
+            "2026-09-02T10:00:00Z",
+            "2026-09-02T10:01:00Z",
+            false,
+        )
+        .await;
+        record_build(
+            &storage,
+            "success",
+            "2026-09-03T10:00:00Z",
+            "2026-09-03T10:01:00Z",
+            true,
+        )
+        .await;
+
+        let all = storage
+            .list_builds_page_for_status(10, None, None, |_| true)
+            .await
+            .unwrap();
+        assert_eq!(all.total, 3);
+        assert_eq!(all.status_counts.all, 3);
+        assert_eq!(all.status_counts.success, 1);
+        assert_eq!(all.status_counts.failure, 1);
+        assert_eq!(all.status_counts.probe, 1);
+        let failed = storage
+            .list_builds_page_for_status(10, None, Some(BuildStatusFilter::Failure), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(failed.total, 1);
+        assert_eq!(failed.builds[0].invocation_id, "failure");
+        let probes = storage
+            .list_builds_page_for_status(10, None, Some(BuildStatusFilter::Probe), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(probes.total, 1);
+        assert_eq!(probes.builds[0].invocation_id, "probe");
+
+        let stats = storage.stats().await.unwrap();
+        assert_eq!(stats.failed_builds, 1);
+        assert_eq!(stats.probe_builds, 1);
+    }
+
+    #[tokio::test]
     async fn listing_pages_newest_first_with_cursor() {
         let temp = tempfile::TempDir::new().unwrap();
         let storage = storage_in(temp.path()).await;
@@ -6126,7 +6731,7 @@ mod tests {
         assert!(third.next_cursor.is_none());
 
         let failed = storage
-            .list_builds_page_for_status(10, None, Some(BuildStatus::Failure), |_| true)
+            .list_builds_page_for_status(10, None, Some(BuildStatusFilter::Failure), |_| true)
             .await
             .unwrap();
         assert_eq!(failed.total, 3);
@@ -6138,6 +6743,7 @@ mod tests {
                 success: 2,
                 failure: 3,
                 interrupted: 0,
+                probe: 0,
             }
         );
 

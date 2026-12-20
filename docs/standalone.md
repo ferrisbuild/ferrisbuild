@@ -28,8 +28,7 @@ uses it, and Bazel ignores when FerrisBuild is not the root:
   Cosmos);
 - `git_override` of `rules_vite`, with
   `third_party/patches/rules_vite-0001-vite-build-in-a-dependency-module.patch`
-  (its `vite_build` takes the sources of a module that is not the root), and of
-  `rules_py`;
+  (its `vite_build` takes the sources of a module that is not the root);
 - `single_version_override` of `rules_rust` with the coverage patch
   ([coverage.md](coverage.md));
 - the Rust toolchain, registered as a dev dependency.

@@ -284,6 +284,13 @@ pub struct Metrics {
     graph_memory_bytes: Gauge,
     /// Total graph snapshot publish attempts, labelled by `outcome` (`ok` or `error`).
     graph_publishes_total: CounterVec,
+    github_webhook_total: CounterVec,
+    github_status_posts_total: CounterVec,
+    github_status_pending_age_seconds: Gauge,
+    /// Bounded per-build graph requests, labelled by `route` and `outcome`.
+    build_graph_requests_total: CounterVec,
+    /// Overlay entries evicted from the independent build graph LRU.
+    build_graph_cache_evictions_total: CounterVec,
 }
 
 impl Metrics {
@@ -860,6 +867,35 @@ impl Metrics {
                 "Total graph snapshot publish attempts, by outcome (ok or error)",
                 &["outcome"],
             ),
+            github_webhook_total: counter_vec(
+                r,
+                "rbe_github_webhook_total",
+                "GitHub webhook deliveries, by outcome",
+                &["outcome"],
+            ),
+            github_status_posts_total: counter_vec(
+                r,
+                "rbe_github_status_posts_total",
+                "GitHub Commit Status publishing attempts, by outcome",
+                &["outcome"],
+            ),
+            github_status_pending_age_seconds: gauge(
+                r,
+                "rbe_github_status_pending_age_seconds",
+                "Age of the oldest pending GitHub Commit Status",
+            ),
+            build_graph_requests_total: counter_vec(
+                r,
+                "rbe_build_graph_requests_total",
+                "Per-build graph requests, by route and outcome",
+                &["route", "outcome"],
+            ),
+            build_graph_cache_evictions_total: counter_vec(
+                r,
+                "rbe_build_graph_cache_evictions_total",
+                "Per-build overlay entries evicted from the LRU, by reason",
+                &["reason"],
+            ),
             registry,
         };
 
@@ -876,6 +912,53 @@ impl Metrics {
                 .with_label_values(&[outcome])
                 .inc_by(0.0);
         }
+        for outcome in [
+            "accepted",
+            "duplicate",
+            "ignored",
+            "invalid_signature",
+            "invalid_delivery",
+            "invalid_json",
+            "invalid_job",
+            "invalid_repository",
+            "unknown_tenant",
+            "wrong_host",
+            "too_large",
+            "unconfigured",
+            "storage_error",
+        ] {
+            metrics
+                .github_webhook_total
+                .with_label_values(&[outcome])
+                .inc_by(0.0);
+        }
+        for outcome in [
+            "success",
+            "deduplicated",
+            "reconciled",
+            "fenced",
+            "forbidden",
+            "not_found",
+            "retry",
+        ] {
+            metrics
+                .github_status_posts_total
+                .with_label_values(&[outcome])
+                .inc_by(0.0);
+        }
+        metrics.github_status_pending_age_seconds.set(0.0);
+        for route in ["snapshot", "delta"] {
+            for outcome in ["ok", "error", "loading", "not_found", "traversal_limit"] {
+                metrics
+                    .build_graph_requests_total
+                    .with_label_values(&[route, outcome])
+                    .inc_by(0.0);
+            }
+        }
+        metrics
+            .build_graph_cache_evictions_total
+            .with_label_values(&["lru"])
+            .inc_by(0.0);
         metrics
     }
 
@@ -1388,6 +1471,40 @@ impl Metrics {
         let outcome = if ok { "ok" } else { "error" };
         self.graph_publishes_total
             .with_label_values(&[outcome])
+            .inc();
+    }
+
+    /// Records a verified or rejected GitHub webhook delivery.
+    pub fn record_github_webhook(&self, outcome: &str) {
+        self.github_webhook_total
+            .with_label_values(&[outcome])
+            .inc();
+    }
+
+    /// Records a Commit Status POST, reconciliation or bounded retry.
+    pub fn record_github_status_post(&self, outcome: &str) {
+        self.github_status_posts_total
+            .with_label_values(&[outcome])
+            .inc();
+    }
+
+    /// Sets the age of the oldest queued pending Commit Status.
+    pub fn set_github_status_pending_age(&self, seconds: i64) {
+        self.github_status_pending_age_seconds
+            .set(seconds.max(0) as f64);
+    }
+
+    /// Records one per-build graph request without unbounded tenant or invocation labels.
+    pub fn record_build_graph_request(&self, route: &str, outcome: &str) {
+        self.build_graph_requests_total
+            .with_label_values(&[route, outcome])
+            .inc();
+    }
+
+    /// Records an overlay entry evicted from the independent build graph LRU.
+    pub fn record_build_graph_cache_eviction(&self, reason: &str) {
+        self.build_graph_cache_evictions_total
+            .with_label_values(&[reason])
             .inc();
     }
 

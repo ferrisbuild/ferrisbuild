@@ -61,8 +61,8 @@ use tracing::{error, info, warn};
 use rbe_bes::archive::Archive;
 use rbe_bes::journal::Journal;
 use rbe_bes::{
-    with_embedded_ui_config, BesApi, BesConfig, BesService, BesStorage, GraphRemote, GraphStore,
-    GraphStoreConfig, LiveBus,
+    with_embedded_ui_config, BesApi, BesConfig, BesService, BesStorage, GitHubStatusService,
+    GraphRemote, GraphStore, GraphStoreConfig, LiveBus,
 };
 use rbe_core::env::parsed_or;
 use rbe_kube::Kube;
@@ -387,6 +387,7 @@ pub struct RbeServer {
     cpu_quota: Arc<TenantCpuQuota>,
     bes_config: BesConfig,
     bes_storage: BesStorage,
+    github_status: Arc<GitHubStatusService>,
     graph_store: Arc<GraphStore>,
     live_bus: LiveBus,
     role: Role,
@@ -954,6 +955,43 @@ impl RbeServer {
             .with_role(role.clone());
         info!("BES storage opened at {:?}", bes_config.data_dir);
 
+        let (status_store, status_prefix): (Arc<dyn object_store::ObjectStore>, String) =
+            match cas_tiers.as_ref() {
+                Some((_, remote)) => (remote.store(), remote.prefix().to_string()),
+                None => {
+                    let root = PathBuf::from(&config.cache_dir).join("github-status");
+                    std::fs::create_dir_all(&root)?;
+                    (
+                        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(root)?),
+                        String::new(),
+                    )
+                }
+            };
+        let github_status = Arc::new(GitHubStatusService::from_env(
+            bes_storage.clone(),
+            role.clone(),
+            status_store,
+            status_prefix,
+            {
+                let auth = auth_state.clone();
+                Arc::new(move |repository, repository_id| {
+                    auth.github_tenant_for_repository(repository, repository_id)
+                })
+            },
+            {
+                let auth = auth_state.clone();
+                Arc::new(move |tenant| auth.is_tenant_disabled(tenant))
+            },
+            metrics.clone(),
+        )?);
+        bes_storage = bes_storage.with_build_observer({
+            let service = github_status.clone();
+            move |summary| {
+                let service = service.clone();
+                async move { service.observe_build(&summary).await }
+            }
+        });
+
         let mut durable_bes = None;
         if let Some((_, remote)) = cas_tiers.as_ref().filter(|_| config.bes_journal) {
             let (evicted_tx, evicted) = tokio::sync::mpsc::unbounded_channel();
@@ -1015,6 +1053,7 @@ impl RbeServer {
             cpu_quota,
             bes_config,
             bes_storage,
+            github_status,
             graph_store,
             live_bus,
             role,
@@ -1074,6 +1113,10 @@ impl RbeServer {
         let readiness = Arc::new(Readiness::new());
         let durable_bes = self.durable_bes.take();
         let journal = durable_bes.as_ref().map(|d| d.journal.clone());
+        tokio::spawn({
+            let service = self.github_status.clone();
+            async move { service.run().await }
+        });
         self.spawn_warm_ups(readiness.clone(), durable_bes.as_ref());
         if let Some(durable) = durable_bes {
             spawn_archiver(durable, self.role.clone());
@@ -1350,6 +1393,7 @@ impl RbeServer {
             .with_proxy(self.proxy_cache.clone())
             .with_metrics(self.metrics.clone())
             .with_graph_store(self.graph_store.clone())
+            .with_github_status(self.github_status.clone())
             .with_prometheus(PrometheusClient::from_env())
             .with_node_hourly_rates(node_rates_from_env(ENV_NODE_HOURLY_RATES))
             .with_node_ondemand_hourly_rates(node_rates_from_env(ENV_NODE_ONDEMAND_HOURLY_RATES));

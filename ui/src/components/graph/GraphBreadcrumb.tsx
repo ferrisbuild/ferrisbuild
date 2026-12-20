@@ -17,6 +17,7 @@ interface GraphBreadcrumbProps {
   onResetToRoots: () => void;
   onSelectIndex: (index: number) => void;
   actions?: ReactNode;
+  rootLabel?: string;
 }
 
 /** Collapsible breadcrumb trail with `--primary` accent on the active segment. */
@@ -26,9 +27,11 @@ export default function GraphBreadcrumb({
   onResetToRoots,
   onSelectIndex,
   actions,
+  rootLabel: customRootLabel,
 }: GraphBreadcrumbProps) {
   const { leading, collapsed, trailing } = collapseBreadcrumb(trail);
-  const rootLabel = view === "modules" ? "Modules" : "Entry points";
+  const rootLabel =
+    customRootLabel ?? (view === "modules" ? "Modules" : "Entry points");
   const lastIndex = trail.length - 1;
 
   const renderSegment = (segment: BreadcrumbSegment) => {

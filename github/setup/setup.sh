@@ -10,6 +10,11 @@ bes="${FERRIS_SETUP_BES-true}"
 remote_cache="${FERRIS_SETUP_REMOTE_CACHE-false}"
 remote_exec="${FERRIS_SETUP_REMOTE_EXEC-false}"
 remote_downloader="${FERRIS_SETUP_REMOTE_DOWNLOADER-false}"
+graph="${FERRIS_SETUP_GRAPH-false}"
+progress="${FERRIS_SETUP_PROGRESS-false}"
+workspace="${FERRIS_SETUP_WORKSPACE:-}"
+dir="${FERRIS_SETUP_DIR:-.}"
+default_branch="${FERRIS_SETUP_DEFAULT_BRANCH:-}"
 write_summary="${FERRIS_SETUP_WRITE_SUMMARY-true}"
 remote_download_outputs="${FERRIS_SETUP_REMOTE_DOWNLOAD_OUTPUTS-minimal}"
 jobs="${FERRIS_SETUP_JOBS-64}"
@@ -27,7 +32,23 @@ validate_bool "bes" "$bes"
 validate_bool "remote-cache" "$remote_cache"
 validate_bool "remote-execution" "$remote_exec"
 validate_bool "remote-downloader" "$remote_downloader"
+validate_bool "graph" "$graph"
+validate_bool "progress" "$progress"
 validate_bool "write-summary" "$write_summary"
+
+urlencode() {
+  local input="$1" hex
+  while read -r -n2 hex; do
+    case "$hex" in
+      3[0-9] | 4[1-9A-F] | 5[0-9A] | 6[1-9A-F] | 7[0-9A] | 2D | 2E | 5F | 7E)
+        printf '%b' "\\x${hex}"
+        ;;
+      *)
+        printf '%%%s' "$hex"
+        ;;
+    esac
+  done < <(printf '%s' "$input" | od -An -v -tx1 | tr -d '[:space:]' | tr 'a-f' 'A-F')
+}
 
 case "$remote_download_outputs" in
   minimal | toplevel | all) ;;
@@ -57,6 +78,11 @@ if [[ ! "${FERRIS_SETUP_TENANT:-}" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ ]]; then
   exit 1
 fi
 
+if [[ -n "$workspace" && ( ! "$workspace" =~ ^[a-z0-9][a-z0-9._-]{0,62}$ || "$workspace" == *..* ) ]]; then
+  echo "::error::invalid workspace name: ${workspace}"
+  exit 1
+fi
+
 for value in \
   "${FERRIS_SETUP_GRPC_ENDPOINT:-}" \
   "${FERRIS_SETUP_BES_URL:-}" \
@@ -64,6 +90,9 @@ for value in \
   "${FERRIS_SETUP_CACHE_DURATION:-}" \
   "${FERRIS_SETUP_BAZELRC:-}" \
   "${FERRIS_SETUP_PR_HEAD_SHA:-}" \
+  "${workspace}" \
+  "${dir}" \
+  "${default_branch}" \
   "${remote_download_outputs}" \
   "${jobs}"; do
   if [[ "$value" == *$'\n'* || "$value" == *$'\r'* ]]; then
@@ -78,11 +107,11 @@ grpc_host_port="${grpc_no_scheme%%/*}"
 grpc_host="${grpc_host_port%%:*}"
 
 bes_url="${FERRIS_SETUP_BES_URL:-}"
-if [[ "$bes" == "true" && -z "$bes_url" ]]; then
+if [[ ( "$bes" == "true" || "$graph" == "true" ) && -z "$bes_url" ]]; then
   if [[ "$grpc_endpoint" == grpcs://* && -n "$grpc_host" ]]; then
     bes_url="https://${grpc_host}"
   else
-    echo "::error::bes-url is required when bes is true and grpc-endpoint is not grpcs://"
+    echo "::error::bes-url is required when bes or graph is true and grpc-endpoint is not grpcs://"
     exit 1
   fi
 fi
@@ -90,12 +119,13 @@ fi
 bazelrc="${FERRIS_SETUP_BAZELRC:-.bazelrc.ferris}"
 mkdir -p "$(dirname "$bazelrc")"
 
-if [[ "$bes" == "false" && "$remote_cache" == "false" && "$remote_exec" == "false" ]]; then
+if [[ "$bes" == "false" && "$remote_cache" == "false" && "$remote_exec" == "false" && "$graph" == "false" ]]; then
   : > "$bazelrc"
   echo "enabled=false" >> "$GITHUB_OUTPUT"
   echo "bazelrc=$bazelrc" >> "$GITHUB_OUTPUT"
   echo "builds-url=" >> "$GITHUB_OUTPUT"
-  echo "::notice::FerrisBuild disabled (bes, remote-cache, and remote-execution are all false)"
+  echo "ferris-cli=" >> "$GITHUB_OUTPUT"
+  echo "::notice::FerrisBuild disabled (bes, remote-cache, remote-execution, and graph are all false)"
   exit 0
 fi
 
@@ -109,6 +139,7 @@ if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_T
   echo "enabled=false" >> "$GITHUB_OUTPUT"
   echo "bazelrc=$bazelrc" >> "$GITHUB_OUTPUT"
   echo "builds-url=" >> "$GITHUB_OUTPUT"
+  echo "ferris-cli=" >> "$GITHUB_OUTPUT"
   echo "::notice::GitHub OIDC token is unavailable (for example on a fork PR); running locally without FerrisBuild"
   exit 0
 fi
@@ -250,6 +281,9 @@ fi
     printf 'common --bes_instance_name=%s\n' "$FERRIS_SETUP_TENANT"
     printf 'common --bes_results_url=%s/builds/\n' "$bes_base"
     printf 'common --bes_upload_mode=nowait_for_upload_complete\n'
+    if [[ "$progress" == "true" ]]; then
+      printf 'common --build_event_publish_all_actions\n'
+    fi
     printf 'common --build_metadata=REPO_URL=%s\n' "$repo_url"
     repo_root="${GITHUB_WORKSPACE:-}"
     repo_root="${repo_root//$'\r'/}"
@@ -267,11 +301,20 @@ fi
     if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
       printf 'common --build_metadata=GITHUB_RUN_ID=%s\n' "$GITHUB_RUN_ID"
     fi
+    if [[ -n "${GITHUB_RUN_ATTEMPT:-}" ]]; then
+      printf 'common --build_metadata=GITHUB_RUN_ATTEMPT=%s\n' "$GITHUB_RUN_ATTEMPT"
+    fi
     job_name="${FERRIS_SETUP_JOB_NAME:-${JOB_NAME:-${GITHUB_JOB:-}}}"
     job_name="${job_name//$'\r'/}"
     job_name="${job_name//$'\n'/}"
     if [[ -n "$job_name" ]]; then
       printf 'common --build_metadata=JOB_NAME=%s\n' "$job_name"
+    fi
+    if [[ -n "${FERRIS_SETUP_JOB_NAME:-}" && -n "$job_name" ]]; then
+      printf 'common --build_metadata=JOB_NAME_EXPLICIT=true\n'
+    fi
+    if [[ -n "$workspace" ]]; then
+      printf 'common --build_metadata=GRAPH_WORKSPACE=%s\n' "$workspace"
     fi
     if [[ -n "$pr_number" ]]; then
       printf 'common --build_metadata=PR_NUMBER=%s\n' "$pr_number"
@@ -282,9 +325,18 @@ fi
 builds_url=""
 if [[ "$bes" == "true" ]]; then
   bes_base="${bes_url%/}"
-  builds_url="${bes_base}/builds?tenant=${FERRIS_SETUP_TENANT}"
+  builds_url="${bes_base}/builds?tenant=$(urlencode "$FERRIS_SETUP_TENANT")"
+  if [[ -n "$job_name" ]]; then
+    builds_url="${builds_url}&job=$(urlencode "$job_name")"
+  fi
+  if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
+    builds_url="${builds_url}&run_id=$(urlencode "$GITHUB_RUN_ID")"
+  fi
+  if [[ -n "${GITHUB_RUN_ATTEMPT:-}" ]]; then
+    builds_url="${builds_url}&attempt=$(urlencode "$GITHUB_RUN_ATTEMPT")"
+  fi
   if [[ -n "$commit_sha" ]]; then
-    builds_url="${builds_url}&commit=${commit_sha}"
+    builds_url="${builds_url}&commit=$(urlencode "$commit_sha")"
   fi
   if [[ "$write_summary" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
     printf '### FerrisBuild builds\n\n- [View builds for `%s` on `%s`](%s)\n' \
@@ -292,6 +344,26 @@ if [[ "$bes" == "true" ]]; then
   fi
 fi
 
+if [[ -n "$default_branch" && "${GITHUB_REF:-}" == "refs/heads/${default_branch}" && "$graph" == "true" && ( "${GITHUB_EVENT_NAME:-}" == "push" || "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ) ]]; then
+  bazelrc_dir="$(cd "$(dirname "$bazelrc")" && pwd)"
+  graph_args=(
+    graph publish
+    --api-url "${bes_url%/}"
+    --tenant "$FERRIS_SETUP_TENANT"
+    --dir "$dir"
+    --bazelrc "${bazelrc_dir}/$(basename "$bazelrc")"
+    --github-oidc
+    --audience "$audience"
+  )
+  if [[ -n "$workspace" ]]; then
+    graph_args+=(--workspace "$workspace")
+  fi
+  if ! "$cli_path" "${graph_args[@]}"; then
+    echo "::warning::graph publish failed for ${workspace:-auto}; continuing build"
+  fi
+fi
+
 echo "enabled=true" >> "$GITHUB_OUTPUT"
 echo "bazelrc=$bazelrc" >> "$GITHUB_OUTPUT"
 echo "builds-url=$builds_url" >> "$GITHUB_OUTPUT"
+echo "ferris-cli=$cli_path" >> "$GITHUB_OUTPUT"

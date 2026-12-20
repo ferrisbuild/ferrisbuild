@@ -1,7 +1,7 @@
 import axios from "axios";
 import type {
   BuildPage,
-  BuildStatus,
+  BuildStatusFilter,
   Page,
   BuildSummary,
   GlobalStats,
@@ -18,12 +18,7 @@ import type {
   TestExecution,
   InvoiceReport,
 } from "../types";
-import {
-  authHeader,
-  isAnonymousPublic,
-  login,
-  signsIn,
-} from "../auth/oidc";
+import { authHeader, isAnonymousPublic, login, signsIn } from "../auth/oidc";
 
 const api = axios.create({
   baseURL: "/api",
@@ -76,7 +71,10 @@ export interface BuildsQuery {
   commit?: string;
   branch?: string;
   pr?: string;
-  status?: BuildStatus;
+  job?: string;
+  run_id?: string;
+  attempt?: string;
+  status?: BuildStatusFilter;
 }
 
 export async function getBuilds(query: BuildsQuery = {}): Promise<BuildPage> {

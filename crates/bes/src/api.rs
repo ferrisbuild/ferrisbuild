@@ -18,7 +18,8 @@ use std::fmt::Display;
 use std::sync::Arc;
 
 use axum::{
-    extract::{FromRequestParts, Path, Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, FromRequestParts, Path, Query, State},
     http::{header, request::Parts, StatusCode},
     response::{IntoResponse, Json, Response},
     routing::{get, post, put},
@@ -27,10 +28,15 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tracing::{error, warn};
 
+use crate::build_graph::{BuildGraphQuery, BuildNodeStatus, GraphDirection};
 use crate::config::{is_invocation_id, BesConfig};
-use crate::graph_store::GraphStore;
+use crate::github_status::{GitHubStatusService, MAX_WEBHOOK_BODY_BYTES};
+use crate::graph_api::{error_state_response_with_build, loading_response_with_build, GraphReader};
+use crate::graph_store::{GraphLookup, GraphStore};
 use crate::lease::{fits, LeaseRequest, WarmLeases};
-use crate::models::{BuildListItem, BuildStatus, HealthResponse, TargetExecutionStatus};
+use crate::models::{
+    BuildListItem, BuildStatus, BuildStatusFilter, HealthResponse, TargetExecutionStatus,
+};
 use crate::profile::ProfileLookup;
 use crate::storage::{BesStorage, DEFAULT_PAGE_SIZE};
 use crate::warm::{warm_profiles, WarmQuery};
@@ -39,6 +45,7 @@ use rbe_core::tenant::{Membership, Tenant};
 use rbe_core::types::DigestInfo;
 use rbe_core::warm_protocol::warm_image_label;
 use rbe_fleet::WorkerRegistry;
+use rbe_graph::{GraphError, GraphIndex};
 use rbe_metrics::Metrics;
 use rbe_proxy::PullThroughCache;
 use rbe_report::prometheus::{node_groups_at, savings_at, NodeGroupsError, PrometheusClient};
@@ -85,6 +92,8 @@ pub struct BesApiState {
     pub sandboxes: Option<Arc<Sandboxes>>,
     /// Backs /api/graphs/*.
     pub graph_store: Option<Arc<GraphStore>>,
+    /// Receives signed GitHub workflow_job deliveries.
+    pub github_status: Option<Arc<GitHubStatusService>>,
     /// Live per-tenant kill switch enforced on warm endpoints and tenant CAS
     /// blob routes.
     pub tenant_disabled: Option<TenantDisabledFn>,
@@ -115,6 +124,7 @@ impl BesApi {
                 leases: Arc::default(),
                 sandboxes: None,
                 graph_store: None,
+                github_status: None,
                 tenant_disabled: None,
             }),
         }
@@ -206,6 +216,13 @@ impl BesApi {
         self
     }
 
+    /// Enables signed GitHub workflow_job webhook deliveries.
+    pub fn with_github_status(mut self, service: Arc<GitHubStatusService>) -> Self {
+        let state = Arc::make_mut(&mut self.state);
+        state.github_status = Some(service);
+        self
+    }
+
     /// Enables `GET /api/proxy/externals`.
     pub fn with_proxy(mut self, proxy: Arc<PullThroughCache>) -> Self {
         let state = Arc::make_mut(&mut self.state);
@@ -224,11 +241,20 @@ impl BesApi {
         let state = self.state.clone();
         Router::new()
             .route("/api/health", get(health_handler))
+            .route(
+                "/api/webhooks/github",
+                post(github_webhook_handler).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES)),
+            )
             .route("/api/stats", get(stats_handler))
             .route("/api/report", post(report_handler))
             .route("/api/workers", get(list_workers_handler))
             .route("/api/builds", get(list_builds_handler))
             .route("/api/builds/{id}", get(get_build_handler))
+            .route("/api/builds/{id}/graph", get(build_graph_handler))
+            .route(
+                "/api/builds/{id}/graph/delta",
+                get(build_graph_delta_handler),
+            )
             .route("/api/builds/{id}/events", get(get_events_handler))
             .route(
                 "/api/builds/{id}/timeline",
@@ -273,6 +299,30 @@ impl BesApi {
             .route("/api/sandboxes/{id}/log", get(sandbox_log_handler))
             .with_state(self.state.clone())
     }
+}
+
+async fn github_webhook_handler(
+    State(state): State<Arc<BesApiState>>,
+    headers: axum::http::HeaderMap,
+    body: Result<Bytes, axum::extract::rejection::BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(_) => {
+            if let Some(service) = &state.github_status {
+                service.record_body_too_large();
+            }
+            return (StatusCode::PAYLOAD_TOO_LARGE, "webhook body exceeds 1 MiB").into_response();
+        }
+    };
+    let Some(service) = &state.github_status else {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "GitHub webhook is not configured",
+        )
+            .into_response();
+    };
+    service.webhook(&headers, &body).await.into_response()
 }
 
 /// `result` as a JSON `200`, or a logged `500` whose log line reads
@@ -542,16 +592,22 @@ struct BuildsQuery {
     branch: Option<String>,
     /// Exact match against the PR_NUMBER build metadata.
     pr: Option<String>,
+    /// Exact match against the JOB_NAME build metadata.
+    job: Option<String>,
+    /// Exact match against the GITHUB_RUN_ID build metadata.
+    run_id: Option<String>,
+    /// Exact match against the GITHUB_RUN_ATTEMPT build metadata.
+    attempt: Option<String>,
     /// Page size; clamped to the server maximum.
     limit: Option<usize>,
     /// `next_cursor` of the previous page.
     cursor: Option<String>,
-    /// Only builds in this status, e.g. `in_progress`.
-    status: Option<BuildStatus>,
+    /// Only builds in this status, including expected-failure probes separately.
+    status: Option<BuildStatusFilter>,
 }
 
-/// Whether `build` matches the requested tenant, commit, branch, and pull
-/// request filters. An absent filter matches every build.
+/// Whether `build` matches the requested tenant, commit, branch, pull request,
+/// job, run and attempt filters. An absent filter matches every build.
 fn matches_build_filters(build: &BuildListItem, query: &BuildsQuery) -> bool {
     let metadata_matches = |key: &str, want: Option<&str>| match want {
         None => true,
@@ -564,6 +620,9 @@ fn matches_build_filters(build: &BuildListItem, query: &BuildsQuery) -> bool {
         && metadata_matches("COMMIT_SHA", query.commit.as_deref())
         && metadata_matches("BRANCH_NAME", query.branch.as_deref())
         && metadata_matches("PR_NUMBER", query.pr.as_deref())
+        && metadata_matches("JOB_NAME", query.job.as_deref())
+        && metadata_matches("GITHUB_RUN_ID", query.run_id.as_deref())
+        && metadata_matches("GITHUB_RUN_ATTEMPT", query.attempt.as_deref())
 }
 
 async fn list_builds_handler(
@@ -987,6 +1046,180 @@ impl FromRequestParts<Arc<BesApiState>> for InvocationPath {
         } else {
             Err(StatusCode::NOT_FOUND)
         }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BuildGraphParams {
+    focus: Option<String>,
+    direction: Option<String>,
+    status: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BuildDeltaParams {
+    since_seq: Option<i64>,
+}
+
+fn graph_index_for_build(
+    state: &BesApiState,
+    invocation_id: &str,
+    summary: &crate::models::BuildSummary,
+    readonly: bool,
+) -> Result<Option<Arc<GraphIndex>>, Response> {
+    let Some(workspace) = summary.metadata.get("GRAPH_WORKSPACE") else {
+        return Ok(None);
+    };
+    let Some(store) = &state.graph_store else {
+        return Ok(None);
+    };
+    let tenant = state
+        .storage
+        .tenant_of(invocation_id)
+        .and_then(|tenant| Tenant::parse(&tenant))
+        .unwrap_or_else(Tenant::shared);
+    match store.get_or_load(&tenant, workspace) {
+        GraphLookup::Ready { index, .. } => Ok(Some(index)),
+        GraphLookup::Loading { meta } => {
+            let (next_seq, summary_seq, status) =
+                state.storage.get_build_graph_head_metadata(invocation_id);
+            if let Some(metrics) = &state.metrics {
+                metrics.record_build_graph_request("snapshot", "loading");
+            }
+            Err(loading_response_with_build(
+                meta,
+                next_seq,
+                summary_seq,
+                status.unwrap_or(summary.status),
+            ))
+        }
+        GraphLookup::Error { meta, message } => {
+            let (next_seq, summary_seq, status) =
+                state.storage.get_build_graph_head_metadata(invocation_id);
+            if let Some(metrics) = &state.metrics {
+                metrics.record_build_graph_request("snapshot", "error");
+            }
+            Err(error_state_response_with_build(
+                meta,
+                message,
+                readonly,
+                next_seq,
+                summary_seq,
+                status.unwrap_or(summary.status),
+            ))
+        }
+        GraphLookup::NotFound => Ok(None),
+    }
+}
+
+fn build_graph_error(
+    state: &BesApiState,
+    error: crate::storage::BesError,
+    route: &str,
+) -> Response {
+    let outcome = match &error {
+        crate::storage::BesError::Graph(GraphError::TraversalLimit { .. }) => "traversal_limit",
+        crate::storage::BesError::Graph(GraphError::NotFound(_))
+        | crate::storage::BesError::InvocationNotFound(_) => "not_found",
+        _ => "error",
+    };
+    if let Some(metrics) = &state.metrics {
+        metrics.record_build_graph_request(route, outcome);
+    }
+    match error {
+        crate::storage::BesError::Graph(GraphError::NotFound(message))
+        | crate::storage::BesError::InvocationNotFound(message) => {
+            (StatusCode::NOT_FOUND, message).into_response()
+        }
+        crate::storage::BesError::Graph(GraphError::InvalidQuery(message)) => {
+            (StatusCode::BAD_REQUEST, message).into_response()
+        }
+        crate::storage::BesError::Graph(GraphError::TraversalLimit { resource, limit }) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("traversal_limit: {resource} budget of {limit} exceeded"),
+        )
+            .into_response(),
+        other => {
+            error!("Failed to build graph: {other}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn build_graph_handler(
+    State(state): State<Arc<BesApiState>>,
+    InvocationPath(id): InvocationPath,
+    reader: GraphReader,
+    Query(params): Query<BuildGraphParams>,
+) -> Response {
+    let summary = match state.storage.get_build(&id).await {
+        Ok(Some(summary)) => summary,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            error!("Failed to get build {id}: {error}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let direction = match params.direction.as_deref() {
+        None | Some("children") => GraphDirection::Children,
+        Some("parents") => GraphDirection::Parents,
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid direction '{other}'"),
+            )
+                .into_response();
+        }
+    };
+    let status = match params.status.as_deref() {
+        None => None,
+        Some("done") => Some(BuildNodeStatus::Done),
+        Some("failed") => Some(BuildNodeStatus::Failed),
+        Some("cached") => Some(BuildNodeStatus::Cached),
+        Some("pending") => Some(BuildNodeStatus::Pending),
+        Some("unreported") => Some(BuildNodeStatus::Unreported),
+        Some("non_target") => Some(BuildNodeStatus::NonTarget),
+        Some("outside_scope") => Some(BuildNodeStatus::OutsideScope),
+        Some("unmapped") => Some(BuildNodeStatus::Unmapped),
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("invalid graph status '{other}'"),
+            )
+                .into_response();
+        }
+    };
+    let index = match graph_index_for_build(&state, &id, &summary, reader.readonly) {
+        Ok(index) => index,
+        Err(response) => return response,
+    };
+    let query = BuildGraphQuery {
+        focus: params.focus,
+        direction,
+        status,
+        offset: params.offset.unwrap_or(0),
+        limit: params.limit.unwrap_or(50),
+    };
+    match state.storage.get_build_graph(&id, index, query).await {
+        Ok(graph) => Json(graph).into_response(),
+        Err(error) => build_graph_error(&state, error, "snapshot"),
+    }
+}
+
+async fn build_graph_delta_handler(
+    State(state): State<Arc<BesApiState>>,
+    InvocationPath(id): InvocationPath,
+    Query(params): Query<BuildDeltaParams>,
+) -> Response {
+    match state
+        .storage
+        .get_build_graph_delta(&id, params.since_seq.unwrap_or(0))
+        .await
+    {
+        Ok(page) => Json(page).into_response(),
+        Err(error) => build_graph_error(&state, error, "delta"),
     }
 }
 
@@ -1550,6 +1783,7 @@ async fn get_test_history_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::BuildStatusCounts;
     use axum::body::Body;
     use rbe_fleet::WorkerState;
     use std::time::Instant;
@@ -1570,6 +1804,22 @@ mod tests {
             None => api,
         }
         .router()
+    }
+
+    #[tokio::test]
+    async fn github_webhook_rejects_bodies_over_one_mib() {
+        let app = api_with_workers(None).await;
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/webhooks/github")
+                    .body(Body::from(vec![b'x'; MAX_WEBHOOK_BODY_BYTES + 1]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]
@@ -2038,6 +2288,251 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn builds_endpoint_decodes_job_filters_and_separates_multi_workspace_probes() {
+        use rbe_proto::build::bazel::build_event_stream::{
+            build_event::Payload, build_finished::ExitCode, BuildEvent, BuildFinished,
+            BuildMetadata, BuildStarted,
+        };
+
+        struct Fixture<'a> {
+            id: &'a str,
+            tenant: &'a str,
+            workspace: &'a str,
+            command: &'a str,
+            success: bool,
+            probe: bool,
+            job: &'a str,
+        }
+
+        async fn record(storage: &BesStorage, fixture: Fixture<'_>) {
+            let Fixture {
+                id,
+                tenant,
+                workspace,
+                command,
+                success,
+                probe,
+                job,
+            } = fixture;
+            storage
+                .claim_tenant(id, &Tenant::parse(tenant).unwrap())
+                .await
+                .unwrap();
+            storage
+                .store_event(
+                    id,
+                    BuildEvent {
+                        payload: Some(Payload::Started(BuildStarted {
+                            uuid: id.to_string(),
+                            command: command.to_string(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let mut metadata = std::collections::HashMap::from([
+                ("COMMIT_SHA".to_string(), "abc123".to_string()),
+                ("JOB_NAME".to_string(), job.to_string()),
+                ("GITHUB_RUN_ID".to_string(), "9001".to_string()),
+                ("GITHUB_RUN_ATTEMPT".to_string(), "2".to_string()),
+                ("GRAPH_WORKSPACE".to_string(), workspace.to_string()),
+            ]);
+            if probe {
+                metadata.insert("FERRIS_PROBE".to_string(), "expect_failures".to_string());
+            }
+            storage
+                .store_event(
+                    id,
+                    BuildEvent {
+                        payload: Some(Payload::BuildMetadata(BuildMetadata { metadata })),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            storage
+                .store_event(
+                    id,
+                    BuildEvent {
+                        payload: Some(Payload::Finished(BuildFinished {
+                            exit_code: Some(ExitCode {
+                                code: if success { 0 } else { 1 },
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+            storage
+                .store_event(
+                    id,
+                    BuildEvent {
+                        last_message: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        async fn get_for_tenant(router: Router, tenant: &str, path: &str) -> serde_json::Value {
+            let response = router
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(path)
+                        .extension(Principal {
+                            role: Role::Client,
+                            name: "static:test".to_string(),
+                            membership: Membership::Of(vec![Tenant::parse(tenant).unwrap()]),
+                            sandboxes: false,
+                            readonly: false,
+                            issuer: rbe_core::principal::IssuerKind::Primary,
+                            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+                        })
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: temp.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for fixture in [
+            Fixture {
+                id: "inv-probe",
+                tenant: "gh-rules-thrift",
+                workspace: "rules_thrift-e2e-fbthrift",
+                command: "test",
+                success: false,
+                probe: true,
+                job: "ferris (root)",
+            },
+            Fixture {
+                id: "inv-success",
+                tenant: "gh-rules-thrift",
+                workspace: "rules_thrift",
+                command: "test --norun_validations",
+                success: true,
+                probe: false,
+                job: "ferris (root)",
+            },
+            Fixture {
+                id: "inv-failure",
+                tenant: "gh-rules-thrift",
+                workspace: "rules_thrift-gazelle",
+                command: "test",
+                success: false,
+                probe: false,
+                job: "ferris (root)",
+            },
+            Fixture {
+                id: "other-job",
+                tenant: "gh-rules-thrift",
+                workspace: "other-workspace",
+                command: "test",
+                success: true,
+                probe: false,
+                job: "other-job",
+            },
+            Fixture {
+                id: "other-tenant",
+                tenant: "gh-other",
+                workspace: "other-workspace",
+                command: "test",
+                success: true,
+                probe: false,
+                job: "ferris (root)",
+            },
+        ] {
+            record(&storage, fixture).await;
+        }
+        let router = BesApi::new(storage, BesConfig::default()).router();
+        let filters =
+            "tenant=gh-rules-thrift&job=ferris%20(root)&run_id=9001&attempt=2&commit=abc123";
+
+        let probes = get_for_tenant(
+            router.clone(),
+            "gh-rules-thrift",
+            &format!("/api/builds?{filters}&status=probe"),
+        )
+        .await;
+        assert_eq!(probes["total"], 1);
+        assert_eq!(probes["builds"][0]["invocation_id"], "inv-probe");
+        assert_eq!(probes["builds"][0]["status"], "failure");
+        assert_eq!(
+            probes["builds"][0]["metadata"]["GRAPH_WORKSPACE"],
+            "rules_thrift-e2e-fbthrift"
+        );
+
+        let failures = get_for_tenant(
+            router.clone(),
+            "gh-rules-thrift",
+            &format!("/api/builds?{filters}&status=failure"),
+        )
+        .await;
+        assert_eq!(failures["total"], 1);
+        assert_eq!(failures["builds"][0]["invocation_id"], "inv-failure");
+
+        let all = get_for_tenant(
+            router.clone(),
+            "gh-rules-thrift",
+            &format!("/api/builds?{filters}"),
+        )
+        .await;
+        assert_eq!(all["total"], 3);
+        assert_eq!(all["status_counts"]["success"], 1);
+        assert_eq!(all["status_counts"]["failure"], 1);
+        assert_eq!(all["status_counts"]["probe"], 1);
+        let mut workspaces: Vec<&str> = all["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|build| build["metadata"]["GRAPH_WORKSPACE"].as_str().unwrap())
+            .collect();
+        workspaces.sort_unstable();
+        assert_eq!(
+            workspaces,
+            vec![
+                "rules_thrift",
+                "rules_thrift-e2e-fbthrift",
+                "rules_thrift-gazelle"
+            ]
+        );
+        let success = all["builds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|build| build["invocation_id"] == "inv-success")
+            .unwrap();
+        assert_eq!(success["command"], "test --norun_validations");
+
+        let other_tenant = get_for_tenant(
+            router,
+            "gh-other",
+            &format!("/api/builds?{filters}&status=probe"),
+        )
+        .await;
+        assert_eq!(other_tenant["total"], 0);
+    }
+
+    #[tokio::test]
     async fn each_tenant_sees_only_its_builds_and_operators_the_platform() {
         use rbe_core::principal::Role;
         use rbe_core::tenant::Tenant;
@@ -2407,6 +2902,73 @@ mod tests {
             }
         ));
         assert!(matches_build_filters(&build, &BuildsQuery::default()));
+    }
+
+    #[test]
+    fn build_filters_match_job_run_attempt_and_separate_probes() {
+        let build = build_with_metadata(&[
+            ("JOB_NAME", "test-ubuntu-8.0.0"),
+            ("GITHUB_RUN_ID", "9001"),
+            ("GITHUB_RUN_ATTEMPT", "2"),
+            ("FERRIS_PROBE", "expect_failures"),
+        ]);
+        for (json, expected) in [
+            ("\"in_progress\"", BuildStatusFilter::InProgress),
+            ("\"success\"", BuildStatusFilter::Success),
+            ("\"failure\"", BuildStatusFilter::Failure),
+            ("\"interrupted\"", BuildStatusFilter::Interrupted),
+            ("\"probe\"", BuildStatusFilter::Probe),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<BuildStatusFilter>(json).unwrap(),
+                expected
+            );
+        }
+        let query = BuildsQuery {
+            job: Some("test-ubuntu-8.0.0".into()),
+            run_id: Some("9001".into()),
+            attempt: Some("2".into()),
+            ..Default::default()
+        };
+        assert!(matches_build_filters(&build, &query));
+        assert!(!matches_build_filters(
+            &build,
+            &BuildsQuery {
+                job: Some("another-job".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_build_filters(
+            &build,
+            &BuildsQuery {
+                run_id: Some("9002".into()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_build_filters(
+            &build,
+            &BuildsQuery {
+                attempt: Some("3".into()),
+                ..Default::default()
+            }
+        ));
+
+        let mut probe = build.clone();
+        probe.status = BuildStatus::Failure;
+        assert!(BuildStatusFilter::Probe.matches(&probe));
+        assert!(!BuildStatusFilter::Failure.matches(&probe));
+        let mut real_failure = build.clone();
+        real_failure.status = BuildStatus::Failure;
+        real_failure.metadata.remove("FERRIS_PROBE");
+        assert!(BuildStatusFilter::Failure.matches(&real_failure));
+        assert!(!BuildStatusFilter::Probe.matches(&real_failure));
+
+        let mut counts = BuildStatusCounts::default();
+        counts.record_build(probe.status, &probe.metadata);
+        counts.record_build(real_failure.status, &real_failure.metadata);
+        assert_eq!(counts.all, 2);
+        assert_eq!(counts.probe, 1);
+        assert_eq!(counts.failure, 1);
     }
 
     #[test]

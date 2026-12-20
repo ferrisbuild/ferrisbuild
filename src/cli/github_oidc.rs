@@ -474,6 +474,7 @@ mod tests {
                 .env("GITHUB_REPOSITORY", "xangcastle/rules_vite")
                 .env("GITHUB_SHA", "deadbeef1234")
                 .env("GITHUB_RUN_ID", "777")
+                .env("GITHUB_RUN_ATTEMPT", "2")
                 .env("GITHUB_JOB", "test")
                 .env("FERRIS_SETUP_TENANT", "gh-rules-vite")
                 .env(
@@ -556,13 +557,17 @@ mod tests {
             "{rc_text}"
         );
         assert!(
+            rc_text.contains("--build_metadata=GITHUB_RUN_ATTEMPT=2"),
+            "{rc_text}"
+        );
+        assert!(
             !rc_text.contains("--invocation_id"),
             "must not pin a single invocation_id"
         );
         let summary_text = std::fs::read_to_string(&pr_summary).unwrap();
         assert!(
             summary_text.contains(
-                "https://rbe.example.com/builds?tenant=gh-rules-vite&commit=deadbeef1234"
+                "https://rbe.example.com/builds?tenant=gh-rules-vite&job=test&run_id=777&attempt=2&commit=deadbeef1234"
             ),
             "{summary_text}"
         );

@@ -1,6 +1,10 @@
 import axios from "axios";
 import api from "./bes";
 import type {
+  BuildGraph,
+  BuildGraphDirection,
+  BuildNodeStatus,
+  GraphDeltaPage,
   GraphKind,
   GraphListResponse,
   GraphUnavailableResponse,
@@ -44,6 +48,15 @@ export interface GraphHotspotsQuery {
   limit?: number;
 }
 
+/** Query options for `GET /api/builds/{id}/graph`. */
+export interface BuildGraphQuery {
+  focus?: string;
+  direction?: BuildGraphDirection;
+  status?: BuildNodeStatus;
+  offset?: number;
+  limit?: number;
+}
+
 /** Structured error thrown when a graph query hits HTTP 503 because the snapshot is still loading. */
 export class GraphLoadingError extends Error {
   readonly payload: GraphUnavailableResponse;
@@ -60,6 +73,39 @@ export class GraphLoadingError extends Error {
 /** Type guard for [`GraphLoadingError`]. */
 export function isGraphLoadingError(error: unknown): error is GraphLoadingError {
   return error instanceof GraphLoadingError;
+}
+
+/** Structured error thrown when a graph query hits HTTP 503 with `state: "error"`. */
+export class GraphSnapshotError extends Error {
+  readonly payload: GraphUnavailableResponse;
+
+  constructor(payload: GraphUnavailableResponse) {
+    super(payload.error || `Failed to load graph snapshot for "${payload.workspace}"`);
+    this.name = "GraphSnapshotError";
+    this.payload = payload;
+  }
+}
+
+/** Type guard for [`GraphSnapshotError`]. */
+export function isGraphSnapshotError(
+  error: unknown,
+): error is GraphSnapshotError {
+  return error instanceof GraphSnapshotError;
+}
+
+/** Structured error thrown when a build graph closure exceeds server traversal limits. */
+export class GraphTraversalLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GraphTraversalLimitError";
+  }
+}
+
+/** Type guard for [`GraphTraversalLimitError`]. */
+export function isGraphTraversalLimitError(
+  error: unknown,
+): error is GraphTraversalLimitError {
+  return error instanceof GraphTraversalLimitError;
 }
 
 /**
@@ -140,7 +186,7 @@ export function parseGraphLoadingResponse(
     candidate.state !== "loading" ||
     typeof candidate.workspace !== "string" ||
     typeof candidate.tenant !== "string" ||
-    !candidate.meta
+    candidate.meta === undefined
   ) {
     return null;
   }
@@ -153,7 +199,63 @@ export function parseGraphLoadingResponse(
   );
 }
 
-/** Re-throws HTTP 503 loading responses as [`GraphLoadingError`]. */
+/** Builds clean query parameters for `GET /api/builds/{id}/graph`, clamping `limit` to `1..50`. */
+export function buildBuildGraphParams(
+  query: BuildGraphQuery = {},
+): Record<string, string | number> {
+  const params: Record<string, string | number> = {};
+  if (query.focus !== undefined && query.focus.trim() !== "") {
+    params.focus = query.focus.trim();
+  }
+  if (query.direction !== undefined) params.direction = query.direction;
+  if (query.status !== undefined) params.status = query.status;
+  if (query.offset !== undefined && query.offset > 0) {
+    params.offset = query.offset;
+  }
+  if (query.limit !== undefined) {
+    params.limit = Math.max(1, Math.min(50, Math.floor(query.limit)));
+  }
+  return params;
+}
+
+/** Parses an HTTP 503 response body when the server reports `state: "error"`. */
+export function parseGraphErrorResponse(
+  status: number | undefined,
+  data: unknown,
+): GraphSnapshotError | null {
+  if (status !== 503 || !data || typeof data !== "object") return null;
+  const candidate = data as Partial<GraphUnavailableResponse>;
+  if (
+    candidate.state !== "error" ||
+    typeof candidate.workspace !== "string" ||
+    typeof candidate.tenant !== "string" ||
+    candidate.meta === undefined
+  ) {
+    return null;
+  }
+  return new GraphSnapshotError(candidate as GraphUnavailableResponse);
+}
+
+/** Parses an HTTP 422 response body when a traversal budget is exceeded. */
+export function parseGraphTraversalLimitResponse(
+  status: number | undefined,
+  data: unknown,
+): GraphTraversalLimitError | null {
+  if (status !== 422) return null;
+  if (typeof data === "string") {
+    if (!data.includes("traversal_limit")) return null;
+    return new GraphTraversalLimitError(data);
+  }
+  if (data && typeof data === "object" && "error" in data) {
+    const message = (data as { error?: unknown }).error;
+    if (typeof message === "string" && message.trim() !== "") {
+      return new GraphTraversalLimitError(message);
+    }
+  }
+  return null;
+}
+
+/** Re-throws structured HTTP 503/422 graph errors as typed errors. */
 function rethrowGraphError(error: unknown): never {
   if (axios.isAxiosError(error)) {
     const loading = parseGraphLoadingResponse(
@@ -162,6 +264,16 @@ function rethrowGraphError(error: unknown): never {
       error.response?.headers?.["retry-after"],
     );
     if (loading) throw loading;
+    const snapshotError = parseGraphErrorResponse(
+      error.response?.status,
+      error.response?.data,
+    );
+    if (snapshotError) throw snapshotError;
+    const traversal = parseGraphTraversalLimitResponse(
+      error.response?.status,
+      error.response?.data,
+    );
+    if (traversal) throw traversal;
   }
   throw error;
 }
@@ -302,4 +414,32 @@ export async function deleteGraph(
   await api.delete(graphBasePath(workspace), {
     params: encodedTenant !== undefined ? { tenant: encodedTenant } : {},
   });
+}
+
+/** Fetches one bounded layer of a build's live dependency graph overlay. */
+export async function getBuildGraph(
+  id: string,
+  query: BuildGraphQuery = {},
+): Promise<BuildGraph> {
+  try {
+    const { data } = await api.get<BuildGraph>(
+      `/builds/${encodeURIComponent(id)}/graph`,
+      { params: buildBuildGraphParams(query) },
+    );
+    return data;
+  } catch (error) {
+    rethrowGraphError(error);
+  }
+}
+
+/** Fetches build graph deltas newer than `sinceSeq` plus current build status metadata. */
+export async function getBuildGraphDelta(
+  id: string,
+  sinceSeq: number,
+): Promise<GraphDeltaPage> {
+  const { data } = await api.get<GraphDeltaPage>(
+    `/builds/${encodeURIComponent(id)}/graph/delta`,
+    { params: { since_seq: sinceSeq } },
+  );
+  return data;
 }

@@ -1,3 +1,5 @@
+import type { BuildStatus } from "./index";
+
 /** Lifecycle state reported by `/api/graphs/{workspace}/status` and workspace listings. */
 export type WorkspaceState = "ready" | "loading" | "error" | "empty";
 
@@ -73,13 +75,112 @@ export interface GraphListResponse {
   workspaces: WorkspaceStatus[];
 }
 
-/** Response body returned with HTTP 503 while a workspace reloads into memory. */
+/** Response body returned with HTTP 503 while a workspace reloads into memory or fails to load. */
 export interface GraphUnavailableResponse {
   state: WorkspaceState;
   tenant: string;
   workspace: string;
-  meta: GraphMeta;
+  meta: GraphMeta | null;
   error?: string;
+  next_seq?: number;
+  summary_seq?: number;
+  build_status?: BuildStatus;
+}
+
+/** Execution state of one build graph node, derived only from direct BEP evidence. */
+export type BuildNodeStatus =
+  | "done"
+  | "failed"
+  | "cached"
+  | "pending"
+  | "unreported"
+  | "non_target"
+  | "outside_scope"
+  | "unmapped";
+
+/** Availability of the snapshot structure beneath a build's BEP overlay. */
+export type BuildGraphState =
+  | "ready"
+  | "stale"
+  | "unavailable"
+  | "outside_scope";
+
+/** Direction of a one-hop expansion in the build graph endpoint. */
+export type BuildGraphDirection = "children" | "parents";
+
+/** One failed test configuration, aspect or attempt for a node tooltip. */
+export interface FailedAttempt {
+  configuration_id: string;
+  aspect: string;
+  run?: number | null;
+  shard?: number | null;
+  attempt?: number | null;
+  status: string;
+}
+
+/** Public, redacted view of one target in the live build graph. */
+export interface BuildGraphNode {
+  label: string;
+  node_type: string;
+  kind?: string | null;
+  status: BuildNodeStatus;
+  mnemonic?: string | null;
+  cached?: boolean | null;
+  duration_ms: number;
+  test_status?: string | null;
+  failed_attempts: FailedAttempt[];
+}
+
+/** Directed dependency between two labels visible in a build graph response. */
+export interface BuildGraphEdge {
+  from: string;
+  to: string;
+}
+
+/** One-hop, page-bounded response for `GET /api/builds/{id}/graph`. */
+export interface BuildGraph {
+  state: BuildGraphState;
+  build_status: BuildStatus;
+  next_seq: number;
+  summary_seq: number;
+  total: number;
+  offset: number;
+  limit: number;
+  focus?: BuildGraphNode | null;
+  nodes: BuildGraphNode[];
+  edges: BuildGraphEdge[];
+  degraded?: string | null;
+}
+
+/** Minimal coalesced live update for one target in a build graph. */
+export interface GraphDelta {
+  label: string;
+  status: BuildNodeStatus;
+  mnemonic?: string | null;
+  cached?: boolean | null;
+  duration_ms: number;
+  test_status?: string | null;
+}
+
+/** Delta response for `GET /api/builds/{id}/graph/delta`, including metadata when empty. */
+export interface GraphDeltaPage {
+  next_seq: number;
+  summary_seq: number;
+  build_status: BuildStatus;
+  deltas: GraphDelta[];
+  resync_required: boolean;
+}
+
+/** Optional live build execution overlay attached to a canvas node in `?tab=graph`. */
+export interface BuildNodeOverlay {
+  status: BuildNodeStatus;
+  expectedFailure?: boolean;
+  mnemonic?: string | null;
+  cached?: boolean | null;
+  duration_ms?: number;
+  test_status?: string | null;
+  failed_attempts?: FailedAttempt[];
+  navigable?: boolean;
 }
 
 /** One target or Bzlmod module node returned by `/roots`, `/children`, and `/parents`. */
@@ -93,6 +194,7 @@ export interface NodeView {
   dependent_count: number;
   transitive_dependents: number;
   changes: number;
+  build_overlay?: BuildNodeOverlay;
 }
 
 /** Paginated response for `GET /api/graphs/{workspace}/roots`. */

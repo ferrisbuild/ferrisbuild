@@ -790,7 +790,9 @@ impl AuthState {
                     worker_members.push((token.to_string(), membership, pool));
                 }
                 None => {
-                    warn!("FERRIS_AUTH_WORKER_TOKENS: skipping malformed pool-scoped worker token entry");
+                    warn!(
+                        "FERRIS_AUTH_WORKER_TOKENS: skipping malformed pool-scoped worker token entry"
+                    );
                 }
             }
         }
@@ -808,7 +810,9 @@ impl AuthState {
                     warm_reader_members.push((token, membership));
                 }
                 None => {
-                    warn!("FERRIS_AUTH_WARM_READER_TOKENS: skipping entry without <tenant>:<token> non-shared tenant scope");
+                    warn!(
+                        "FERRIS_AUTH_WARM_READER_TOKENS: skipping entry without <tenant>:<token> non-shared tenant scope"
+                    );
                 }
             }
         }
@@ -819,7 +823,9 @@ impl AuthState {
                     warm_producer_members.push((token, membership));
                 }
                 None => {
-                    warn!("FERRIS_AUTH_WARM_PRODUCER_TOKENS: skipping entry without <tenant>:<token> non-shared tenant scope");
+                    warn!(
+                        "FERRIS_AUTH_WARM_PRODUCER_TOKENS: skipping entry without <tenant>:<token> non-shared tenant scope"
+                    );
                 }
             }
         }
@@ -872,7 +878,9 @@ impl AuthState {
             .collect();
         if config.tenancy.enabled() {
             if !config.grpc_enabled {
-                warn!("Tenancy is configured but gRPC auth is off: every call acts for the shared namespace");
+                warn!(
+                    "Tenancy is configured but gRPC auth is off: every call acts for the shared namespace"
+                );
             }
             let tenantless = static_members
                 .iter()
@@ -1078,6 +1086,31 @@ impl AuthState {
             .is_some_and(|github| github.config.is_tenant_disabled(tenant))
     }
 
+    /// Resolves an exact GitHub repository to its configured tenant, optionally
+    /// checking the numeric repository id from a signed webhook.
+    pub fn github_tenant_for_repository(
+        &self,
+        repository: &str,
+        repository_id: Option<&str>,
+    ) -> Option<Tenant> {
+        self.current_github()?
+            .config
+            .repos
+            .iter()
+            .find_map(|policy| {
+                if repository_id.is_some_and(|id| id != policy.repository_id) {
+                    return None;
+                }
+                let matches = policy.allowed_workflow_ref_prefixes.iter().any(|prefix| {
+                    prefix
+                        .split("/.github/workflows/")
+                        .next()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(repository))
+                });
+                matches.then(|| Tenant::parse(&policy.tenant)).flatten()
+            })
+    }
+
     /// Whether `tenant` is a configured GitHub OIDC (public) tenant.
     pub fn is_public_tenant(&self, tenant: &Tenant) -> bool {
         self.current_github().is_some_and(|github| {
@@ -1118,6 +1151,7 @@ impl AuthState {
         if let Some(github) = self.current_github() {
             tenants.extend(github.config.public_bes_tenants());
         }
+        tenants.retain(|tenant| !self.is_tenant_disabled(tenant));
         tenants.sort();
         tenants.dedup();
         tenants
@@ -1659,8 +1693,16 @@ fn is_public_bes_read_path(path: &str) -> bool {
             | [
                 "builds",
                 _,
-                "events" | "timeline" | "log" | "inputs" | "profile" | "misses" | "targets"
+                "events"
+                    | "timeline"
+                    | "log"
+                    | "inputs"
+                    | "profile"
+                    | "misses"
+                    | "targets"
+                    | "graph"
             ]
+            | ["builds", _, "graph", "delta"]
             | ["builds", _, "blobs", _, _]
             | [
                 "graphs",
@@ -1744,6 +1786,9 @@ pub async fn auth_middleware(
     next: Next,
 ) -> Response {
     if !state.config.enabled || !needs_auth(req.uri().path()) {
+        return next.run(req).await;
+    }
+    if req.method() == Method::POST && req.uri().path() == "/api/webhooks/github" {
         return next.run(req).await;
     }
 
@@ -3459,6 +3504,7 @@ mod tests {
                         "xangcastle/rules_vite/.github/workflows/ferris-ci.yml@"
                     ],
                     "disabled": disabled,
+                    "public_bes": true,
                     "max_cpu_minutes_per_day": max_cpu_minutes_per_day,
                 }]
             });
@@ -3484,7 +3530,7 @@ mod tests {
             claims: ClaimMapping::default(),
             github_oidc: Some(initial),
             github_oidc_path: Some(path.clone()),
-            public_bes_tenants: vec![],
+            public_bes_tenants: vec![Tenant::parse("gh-rules-vite").unwrap()],
         }));
 
         let tenant = Tenant::parse("gh-rules-vite").unwrap();
@@ -3493,6 +3539,7 @@ mod tests {
         let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
 
         assert!(!state.is_tenant_disabled(&tenant));
+        assert_eq!(state.public_bes_tenants(), vec![tenant.clone()]);
         assert_eq!(state.github_cpu_limit_minutes(&tenant), Some(120));
         assert_eq!(
             grpc_status_of(state.clone(), CAS_PATH, Some(&bearer)).await,
@@ -3502,6 +3549,7 @@ mod tests {
         write_config(true, Some(30));
         state.reload_github_config_now();
         assert!(state.is_tenant_disabled(&tenant));
+        assert!(state.public_bes_tenants().is_empty());
         assert_eq!(state.github_cpu_limit_minutes(&tenant), Some(30));
         assert_eq!(
             grpc_status_of(state.clone(), CAS_PATH, Some(&bearer)).await,
@@ -3515,6 +3563,7 @@ mod tests {
             state.is_tenant_disabled(&tenant),
             "invalid reload must keep the previous valid policy active"
         );
+        assert!(state.public_bes_tenants().is_empty());
         assert_eq!(
             grpc_status_of(state.clone(), CAS_PATH, Some(&bearer)).await,
             denied
@@ -3523,6 +3572,7 @@ mod tests {
         write_config(false, Some(240));
         state.reload_github_config_now();
         assert!(!state.is_tenant_disabled(&tenant));
+        assert_eq!(state.public_bes_tenants(), vec![tenant.clone()]);
         assert_eq!(state.github_cpu_limit_minutes(&tenant), Some(240));
         assert_eq!(
             grpc_status_of(state.clone(), CAS_PATH, Some(&bearer)).await,
@@ -3675,6 +3725,18 @@ mod tests {
             state.public_bes_tenants(),
             vec![Tenant::parse("gh-rules-vite").unwrap()]
         );
+        assert_eq!(
+            state.github_tenant_for_repository("xangcastle/rules_vite", Some("1398659858")),
+            Tenant::parse("gh-rules-vite")
+        );
+        assert_eq!(
+            state.github_tenant_for_repository("xangcastle/rules_vite", Some("other")),
+            None
+        );
+        assert_eq!(
+            state.github_tenant_for_repository("xangcastle/other", None),
+            None
+        );
 
         let echo = |principal: Option<axum::Extension<Principal>>| async move {
             match principal {
@@ -3716,6 +3778,8 @@ mod tests {
             "/api/builds/inv-1/profile",
             "/api/builds/inv-1/misses",
             "/api/builds/inv-1/targets",
+            "/api/builds/inv-1/graph",
+            "/api/builds/inv-1/graph/delta?since_seq=7",
             "/api/builds/inv-1/blobs/abcd/12",
             "/api/targets",
             "/api/targets/%2F%2Fpkg%3At",
@@ -3780,6 +3844,8 @@ mod tests {
             "/mcp",
             "/mcp/sse",
             "/api/builds/inv-1/blobs/abcd/12/extra",
+            "/api/builds/inv-1/delta",
+            "/api/builds/inv-1/graph/delta/extra",
             "/api/builds/../workers",
         ];
         for path in denied {
@@ -3797,6 +3863,19 @@ mod tests {
                 resp.status(),
                 StatusCode::UNAUTHORIZED,
                 "anonymous {method} /api/graphs/rules-vite must be 401"
+            );
+        }
+        assert_eq!(
+            send(Method::POST, "/api/webhooks/github", None)
+                .await
+                .status(),
+            StatusCode::OK,
+            "only the exact signed webhook bypasses Bearer"
+        );
+        for path in ["/api/webhooks/github/", "/api/webhooks/other"] {
+            assert_eq!(
+                send(Method::POST, path, None).await.status(),
+                StatusCode::UNAUTHORIZED
             );
         }
 
