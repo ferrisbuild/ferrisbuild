@@ -1,6 +1,7 @@
 /** @vitest-environment jsdom */
 
 import { act, renderHook } from "@testing-library/react";
+import { AxiosError, AxiosHeaders } from "axios";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   getBuild,
@@ -80,6 +81,17 @@ function page(builds: BuildSummary[]) {
       probe: 0,
     },
   };
+}
+
+function httpError(status: number) {
+  const config = { headers: new AxiosHeaders() };
+  return new AxiosError(
+    `Request failed with status code ${status}`,
+    "ERR_BAD_REQUEST",
+    config,
+    undefined,
+    { status, statusText: "", headers: {}, config, data: "" },
+  );
 }
 
 async function advance(ms: number) {
@@ -287,6 +299,50 @@ describe("anonymous polling behavior", () => {
     expect(vi.mocked(getBuildTargets)).toHaveBeenCalled();
     expect(vi.mocked(getEvents)).toHaveBeenCalled();
     expect(vi.mocked(getLog)).toHaveBeenCalled();
+    unmount();
+  });
+
+  it("stops polling a build the server answers 404 for", async () => {
+    vi.mocked(getBuild).mockRejectedValue(httpError(404));
+    const { result, unmount } = renderHook(() => useLiveBuild("inv-1"));
+    await advance(0);
+    expect(result.current.notFound).toBe(true);
+    const calls = vi.mocked(getBuild).mock.calls.length;
+
+    await advance(60_000);
+    expect(vi.mocked(getBuild).mock.calls.length).toBe(calls);
+    unmount();
+  });
+
+  it("does not report other load errors as not found", async () => {
+    vi.mocked(getBuild).mockRejectedValue(httpError(500));
+    const { result, unmount } = renderHook(() => useLiveBuild("inv-1"));
+    await advance(0);
+    expect(result.current.error).toBe("Request failed with status code 500");
+    expect(result.current.notFound).toBe(false);
+    unmount();
+  });
+
+  it("clears not found and polls again after moving to a visible build", async () => {
+    vi.mocked(getBuild).mockImplementation(async (id) => {
+      if (id === "inv-1") throw httpError(404);
+      return { ...build, invocation_id: id, status: "in_progress" };
+    });
+    const { result, rerender, unmount } = renderHook(
+      ({ id }) => useLiveBuild(id),
+      { initialProps: { id: "inv-1" } },
+    );
+    await advance(0);
+    expect(result.current.notFound).toBe(true);
+
+    rerender({ id: "inv-2" });
+    await advance(0);
+    expect(result.current.notFound).toBe(false);
+    expect(result.current.build?.invocation_id).toBe("inv-2");
+    const calls = vi.mocked(getBuild).mock.calls.length;
+
+    await advance(1000);
+    expect(vi.mocked(getBuild).mock.calls.length).toBeGreaterThan(calls);
     unmount();
   });
 });

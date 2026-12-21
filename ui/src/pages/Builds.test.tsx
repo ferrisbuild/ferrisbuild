@@ -143,6 +143,7 @@ describe("build navigation", () => {
       log: "",
       loading: false,
       error: null,
+      notFound: false,
       refreshSummary: vi.fn(),
       refreshFinal: vi.fn(),
     });

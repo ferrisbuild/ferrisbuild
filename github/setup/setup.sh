@@ -50,6 +50,17 @@ urlencode() {
   done < <(printf '%s' "$input" | od -An -v -tx1 | tr -d '[:space:]' | tr 'a-f' 'A-F')
 }
 
+bazelrc_build_metadata() {
+  local key="$1" value="$2"
+  if [[ "$value" =~ ^[A-Za-z0-9._/:@+,=%-]*$ ]]; then
+    printf 'common --build_metadata=%s=%s\n' "$key" "$value"
+    return
+  fi
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf 'common "--build_metadata=%s=%s"\n' "$key" "$value"
+}
+
 case "$remote_download_outputs" in
   minimal | toplevel | all) ;;
   *)
@@ -284,40 +295,40 @@ fi
     if [[ "$progress" == "true" ]]; then
       printf 'common --build_event_publish_all_actions\n'
     fi
-    printf 'common --build_metadata=REPO_URL=%s\n' "$repo_url"
+    bazelrc_build_metadata REPO_URL "$repo_url"
     repo_root="${GITHUB_WORKSPACE:-}"
     repo_root="${repo_root//$'\r'/}"
     repo_root="${repo_root//$'\n'/}"
     repo_root="${repo_root%/}"
     if [[ -n "$repo_root" ]]; then
-      printf 'common --build_metadata=REPO_ROOT=%s\n' "$repo_root"
+      bazelrc_build_metadata REPO_ROOT "$repo_root"
     fi
     if [[ -n "$branch_name" ]]; then
-      printf 'common --build_metadata=BRANCH_NAME=%s\n' "$branch_name"
+      bazelrc_build_metadata BRANCH_NAME "$branch_name"
     fi
     if [[ -n "$commit_sha" ]]; then
-      printf 'common --build_metadata=COMMIT_SHA=%s\n' "$commit_sha"
+      bazelrc_build_metadata COMMIT_SHA "$commit_sha"
     fi
     if [[ -n "${GITHUB_RUN_ID:-}" ]]; then
-      printf 'common --build_metadata=GITHUB_RUN_ID=%s\n' "$GITHUB_RUN_ID"
+      bazelrc_build_metadata GITHUB_RUN_ID "$GITHUB_RUN_ID"
     fi
     if [[ -n "${GITHUB_RUN_ATTEMPT:-}" ]]; then
-      printf 'common --build_metadata=GITHUB_RUN_ATTEMPT=%s\n' "$GITHUB_RUN_ATTEMPT"
+      bazelrc_build_metadata GITHUB_RUN_ATTEMPT "$GITHUB_RUN_ATTEMPT"
     fi
     job_name="${FERRIS_SETUP_JOB_NAME:-${JOB_NAME:-${GITHUB_JOB:-}}}"
     job_name="${job_name//$'\r'/}"
     job_name="${job_name//$'\n'/}"
     if [[ -n "$job_name" ]]; then
-      printf 'common --build_metadata=JOB_NAME=%s\n' "$job_name"
+      bazelrc_build_metadata JOB_NAME "$job_name"
     fi
     if [[ -n "${FERRIS_SETUP_JOB_NAME:-}" && -n "$job_name" ]]; then
       printf 'common --build_metadata=JOB_NAME_EXPLICIT=true\n'
     fi
     if [[ -n "$workspace" ]]; then
-      printf 'common --build_metadata=GRAPH_WORKSPACE=%s\n' "$workspace"
+      bazelrc_build_metadata GRAPH_WORKSPACE "$workspace"
     fi
     if [[ -n "$pr_number" ]]; then
-      printf 'common --build_metadata=PR_NUMBER=%s\n' "$pr_number"
+      bazelrc_build_metadata PR_NUMBER "$pr_number"
     fi
   fi
 } > "$bazelrc"

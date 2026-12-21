@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ArrowLeftIcon, SearchXIcon } from "lucide-react";
+import { ArrowLeftIcon, LogInIcon, SearchXIcon } from "lucide-react";
+import { isAnonymousPublic, login, signsIn } from "@/auth/oidc";
 import { useLiveBuild, useLiveBuilds } from "@/hooks/useLive";
 import StatusBadge, { buildStatus } from "@/components/StatusBadge";
 import { BuildOrigin, invocationTitle } from "@/components/BuildMeta";
@@ -230,6 +231,7 @@ export default function BuildDetail() {
     log,
     loading,
     error,
+    notFound,
     refreshSummary,
     refreshFinal,
   } = useLiveBuild(id, requestedTab);
@@ -245,6 +247,22 @@ export default function BuildDetail() {
         <Skeleton className="h-96 rounded-xl" />
       </div>
     );
+  if (error && notFound && isAnonymousPublic())
+    return (
+      <div className="space-y-3">
+        <p className="text-sm text-muted-foreground">
+          This build is private or does not exist.
+        </p>
+        {signsIn && (
+          <Button size="sm" onClick={() => void login()}>
+            <LogInIcon />
+            Sign in
+          </Button>
+        )}
+      </div>
+    );
+  if (error && notFound)
+    return <p className="text-sm text-muted-foreground">Build not found.</p>;
   if (error) return <p className="text-sm text-destructive">{error}</p>;
   if (!build)
     return <p className="text-sm text-muted-foreground">Build not found.</p>;

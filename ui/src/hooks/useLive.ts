@@ -1,3 +1,4 @@
+import axios from "axios";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   getBuild,
@@ -394,6 +395,7 @@ export function useLiveBuild(
   const [log, setLog] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [notFound, setNotFound] = useState(false);
   const pendingLog = useRef<{ from: number; lines: string[] }[]>([]);
   const flush = useRef<number | null>(null);
   const activeIdRef = useRef(id);
@@ -426,6 +428,7 @@ export function useLiveBuild(
       setTargets(targetsData);
       setLog(logText);
       setError(null);
+      setNotFound(false);
       return {
         ok: true as const,
         data: {
@@ -437,6 +440,9 @@ export function useLiveBuild(
       };
     } catch (err) {
       if (activeIdRef.current !== id) return { ok: false as const };
+      setNotFound(
+        axios.isAxiosError(err) && err.response?.status === 404,
+      );
       setError(err instanceof Error ? err.message : "Failed to load build");
       return { ok: false as const };
     } finally {
@@ -451,6 +457,7 @@ export function useLiveBuild(
       if (activeIdRef.current !== id) return { ok: false as const };
       setBuild(buildData);
       setError(null);
+      setNotFound(false);
       return { ok: true as const, data: buildData };
     } catch {
       return { ok: false as const };
@@ -474,6 +481,7 @@ export function useLiveBuild(
         setBuild(buildData);
         setTargets(targetsData);
         setError(null);
+        setNotFound(false);
         return { ok: true as const, data: { build: buildData, targets: targetsData } };
       }
       if (tab === "output") {
@@ -491,6 +499,7 @@ export function useLiveBuild(
         setFailures(failedActionsOf(eventsData));
         setLog(logText);
         setError(null);
+        setNotFound(false);
         return {
           ok: true as const,
           data: { build: buildData, events: eventsData, log: logText },
@@ -503,9 +512,13 @@ export function useLiveBuild(
       }
       setBuild(buildData);
       setError(null);
+      setNotFound(false);
       return { ok: true as const, data: { build: buildData } };
     } catch (err) {
       if (activeIdRef.current !== id) return { ok: false as const };
+      setNotFound(
+        axios.isAxiosError(err) && err.response?.status === 404,
+      );
       setError(err instanceof Error ? err.message : "Failed to load build");
       return { ok: false as const };
     }
@@ -514,6 +527,7 @@ export function useLiveBuild(
   useEffect(() => {
     if (!id) return;
     setLoading(true);
+    setNotFound(false);
     void snapshot();
     const applyLog = () => {
       flush.current = null;
@@ -602,6 +616,7 @@ export function useLiveBuild(
   useAnonymousPolling<BuildTabPollSnapshot>(
     Boolean(id) &&
       !loading &&
+      !notFound &&
       tab !== "graph" &&
       (!build || build.status === "in_progress"),
     pollTab,
@@ -617,6 +632,7 @@ export function useLiveBuild(
     log,
     loading,
     error,
+    notFound,
     refreshSummary,
     refreshFinal: snapshot,
   };

@@ -1,9 +1,9 @@
 # FerrisBuild on its own
 
 FerrisBuild is a Bazel module, `ferrisbuild`, that builds with this directory as
-the workspace. Cosmos, the monorepo it grew in, keeps it in `bazel/rbe` and
-names it `@ferrisbuild`, a dependency wired with `local_path_override`; here it
-is the main repository.
+the workspace. When consumed as a dependency from a larger workspace, it is
+wired with `local_path_override` (or a registry release); here it is the main
+repository.
 
 ```bash
 bazel build --config=linux-arm64 //...
@@ -16,16 +16,15 @@ The server and worker OCI images build for both `linux/amd64`
 registering the hermetic LLVM toolchain the C dependencies build with; release
 archives carry the server, the worker and `ferris-runner` for both, and CRIU
 targets Linux on `arm64`.
-CRIU is the module `criu`, in `third_party/criu` (`../criu` inside Cosmos),
-the same 4.2.1 the product ships.
+CRIU is the module `criu`, in `third_party/criu`, the same 4.2.1 the product
+ships.
 
 ## What only applies here
 
 `MODULE.bazel` carries what a dependency's module cannot impose on the one that
 uses it, and Bazel ignores when FerrisBuild is not the root:
 
-- `local_path_override` of `criu` to `third_party/criu` (`../criu` inside
-  Cosmos);
+- `local_path_override` of `criu` to `third_party/criu`;
 - `git_override` of `rules_vite`, with
   `third_party/patches/rules_vite-0001-vite-build-in-a-dependency-module.patch`
   (its `vite_build` takes the sources of a module that is not the root);
@@ -33,11 +32,10 @@ uses it, and Bazel ignores when FerrisBuild is not the root:
   ([coverage.md](coverage.md));
 - the Rust toolchain, registered as a dev dependency.
 
-Cosmos applies the same overrides in its own `MODULE.bazel`, so both build the
-same thing. The module asks for rules_js 3.6.1 or later: before 3.5.1 its
-package store pointed its symlinks two characters off when the `node_modules`
-tree lives in an external repository, which is where it lives when Cosmos
-depends on this module.
+A parent workspace depending on `ferrisbuild` must apply the same overrides in
+its own `MODULE.bazel` so both build the same thing. The module asks for
+rules_js 3.6.1 or later: before 3.5.1 its package store pointed its symlinks two
+characters off when the `node_modules` tree lives in an external repository.
 
 ## Remote cache and execution
 
@@ -53,5 +51,6 @@ common --credential_helper=<host>=<helper>
 
 ## CI
 
-Cosmos's `rbe:standalone` job runs those three commands whenever the module or
-CRIU changes, against the cluster's FerrisBuild.
+GitHub Actions (`.github/workflows/ci.yml`) runs the `linux/arm64` test and lint
+commands plus `linux/amd64` worker sandbox verification and image builds on pull
+requests and pushes to `main`.

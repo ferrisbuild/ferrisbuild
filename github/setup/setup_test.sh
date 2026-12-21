@@ -313,6 +313,14 @@ run_setup "job-name-rfc3986" \
 assert_eq "$last_status" "0" "job-name-rfc3986 exit"
 assert_file_contains "$last_out" "job=ferris%20%28root%29%40%5B%5D%5C%5E%60%7B%7D%7C%7F" "job-name-rfc3986 encoded job"
 
+run_setup "bazelrc-quotes-metadata" \
+  "GITHUB_WORKSPACE=/home/runner/my work" \
+  'FERRIS_SETUP_JOB_NAME=ferris (react) "x" \ # y'
+assert_eq "$last_status" "0" "bazelrc-quotes-metadata exit"
+assert_file_contains "$last_rc" 'common "--build_metadata=JOB_NAME=ferris (react) \"x\" \\ # y"' "bazelrc-quotes-metadata job name is one bazelrc token"
+assert_file_contains "$last_rc" 'common "--build_metadata=REPO_ROOT=/home/runner/my work"' "bazelrc-quotes-metadata repo root is one bazelrc token"
+assert_file_not_contains "$last_rc" "common --build_metadata=JOB_NAME=ferris (react)" "bazelrc-quotes-metadata no bare job name"
+
 run_setup "bes-no-summary" \
   "FERRIS_SETUP_BES=true" \
   "FERRIS_SETUP_REMOTE_CACHE=false" \
