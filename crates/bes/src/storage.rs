@@ -217,12 +217,15 @@ impl TargetAggregate {
         match ex.status {
             TargetExecutionStatus::Success => self.success += 1,
             TargetExecutionStatus::Failure => self.failure += 1,
+            TargetExecutionStatus::ExpectedFailure => {}
             TargetExecutionStatus::Cached => self.cached += 1,
             TargetExecutionStatus::Dependency => {}
         }
         self.action_count += ex.action_count;
         self.cached_actions += ex.cached_actions;
-        self.failed_actions += ex.failed_actions;
+        if ex.status != TargetExecutionStatus::ExpectedFailure {
+            self.failed_actions += ex.failed_actions;
+        }
         if ex.action_duration_ms > 0 && !replayed_action_time(ex) {
             self.timed += 1;
             self.total_action_ms += ex.action_duration_ms;
@@ -3520,7 +3523,7 @@ impl BesStorage {
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
                             if failed {
-                                targets[at].status = TargetExecutionStatus::Failure;
+                                targets[at].status = target_failure_status(summary);
                             }
                             continue;
                         }
@@ -3557,16 +3560,23 @@ impl BesStorage {
             }
         }
 
+        let mut recorded_labels = completed_labels;
         for (label, stats) in cache_stats {
-            if completed_labels.contains(label) {
+            if recorded_labels.contains(label) {
                 continue;
             }
+            recorded_labels.insert(label.clone());
             let metrics = action_metrics.get(label).cloned().unwrap_or_default();
+            let status = if metrics.failed_actions > 0 {
+                target_failure_status(summary)
+            } else {
+                TargetExecutionStatus::Dependency
+            };
             targets.push(TargetExecution {
                 label: label.clone(),
                 target_kind: target_kinds.get(label).cloned().unwrap_or_default(),
                 invocation_id: invocation_id.to_string(),
-                status: TargetExecutionStatus::Dependency,
+                status,
                 tags: Vec::new(),
                 build_start_time: summary.start_time.clone(),
                 build_end_time: summary.end_time.clone(),
@@ -3580,6 +3590,38 @@ impl BesStorage {
                 cache_misses: stats.misses,
                 missed_mnemonics: stats.missed_mnemonics.clone(),
                 heaviest_inputs: stats.heaviest_inputs.clone(),
+                tenant: summary.tenant.clone(),
+            });
+        }
+
+        let mut unrecorded_failed: Vec<&String> = action_metrics
+            .iter()
+            .filter(|(label, metrics)| {
+                metrics.failed_actions > 0 && !recorded_labels.contains(*label)
+            })
+            .map(|(label, _)| label)
+            .collect();
+        unrecorded_failed.sort();
+        for label in unrecorded_failed {
+            let metrics = &action_metrics[label];
+            targets.push(TargetExecution {
+                label: label.clone(),
+                target_kind: target_kinds.get(label).cloned().unwrap_or_default(),
+                invocation_id: invocation_id.to_string(),
+                status: target_failure_status(summary),
+                tags: Vec::new(),
+                build_start_time: summary.start_time.clone(),
+                build_end_time: summary.end_time.clone(),
+                build_duration_ms: summary.duration_ms,
+                action_duration_ms: metrics.duration_ms,
+                action_count: metrics.action_count,
+                cached_actions: metrics.cached_actions,
+                failed_actions: metrics.failed_actions,
+                env_vars: env_vars.clone(),
+                cache_hits: 0,
+                cache_misses: 0,
+                missed_mnemonics: BTreeMap::new(),
+                heaviest_inputs: None,
                 tenant: summary.tenant.clone(),
             });
         }
@@ -4486,6 +4528,14 @@ fn target_label_from_id(id: &BuildEventId) -> Option<String> {
     })
 }
 
+fn target_failure_status(summary: &BuildSummary) -> TargetExecutionStatus {
+    if is_failed_probe(summary.status, &summary.metadata) {
+        TargetExecutionStatus::ExpectedFailure
+    } else {
+        TargetExecutionStatus::Failure
+    }
+}
+
 /// The execution record of a requested target from its `TargetComplete`
 /// payload, the build's summary and its action totals.
 fn build_target_execution(
@@ -4501,10 +4551,10 @@ fn build_target_execution(
         .get("success")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let status = if success {
+    let status = if success && metrics.failed_actions == 0 {
         TargetExecutionStatus::Success
     } else {
-        TargetExecutionStatus::Failure
+        target_failure_status(summary)
     };
     let tags = completed
         .get("tag")
@@ -5191,6 +5241,291 @@ mod tests {
             storage.get_target_history("//a:lib").await.unwrap().len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn target_with_successful_completion_but_failed_validation_action_is_marked_failure() {
+        use rbe_proto::build::bazel::build_event_stream::build_event_id::{
+            ActionCompletedId, TargetCompletedId,
+        };
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = storage_in(temp.path()).await;
+        storage
+            .store_event("val", started("val", "2026-10-02T10:00:00Z"))
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "val",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::TargetCompleted(TargetCompletedId {
+                            label: "//:invalid_target".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    payload: Some(Payload::Completed(TargetComplete {
+                        success: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "val",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::ActionCompleted(ActionCompletedId {
+                            label: "//:invalid_target".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    payload: Some(Payload::Action(ActionExecuted {
+                        success: false,
+                        r#type: "ValidationAction".to_string(),
+                        exit_code: 1,
+                        label: "//:invalid_target".to_string(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event("val", finished(false, "2026-10-02T10:00:05Z"))
+            .await
+            .unwrap();
+        storage.store_event("val", last_message()).await.unwrap();
+
+        let targets = storage.get_build_targets("val").await.unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].label, "//:invalid_target");
+        assert_eq!(targets[0].status, TargetExecutionStatus::Failure);
+        assert_eq!(targets[0].failed_actions, 1);
+    }
+
+    #[tokio::test]
+    async fn probe_target_failures_are_marked_expected_and_excluded_from_failure_aggregates() {
+        use rbe_proto::build::bazel::build_event_stream::build_event_id::{
+            ActionCompletedId, BuildMetadataId, TargetCompletedId,
+        };
+        use rbe_proto::build::bazel::build_event_stream::BuildMetadata;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = storage_in(temp.path()).await;
+
+        storage
+            .store_event("probe-inv", started("probe-inv", "2026-10-02T10:00:00Z"))
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "probe-inv",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::BuildMetadata(BuildMetadataId {})),
+                    }),
+                    payload: Some(Payload::BuildMetadata(BuildMetadata {
+                        metadata: HashMap::from([(
+                            "FERRIS_PROBE".to_string(),
+                            "expect_failures".to_string(),
+                        )]),
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "probe-inv",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::TargetCompleted(TargetCompletedId {
+                            label: "//:probe_target".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    payload: Some(Payload::Completed(TargetComplete {
+                        success: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "probe-inv",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::ActionCompleted(ActionCompletedId {
+                            label: "//:probe_target".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    payload: Some(Payload::Action(ActionExecuted {
+                        success: false,
+                        r#type: "ValidationAction".to_string(),
+                        exit_code: 1,
+                        label: "//:probe_target".to_string(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "probe-inv",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::ActionCompleted(ActionCompletedId {
+                            label: "//:shared_target".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    payload: Some(Payload::Action(ActionExecuted {
+                        success: false,
+                        r#type: "ValidationAction".to_string(),
+                        exit_code: 1,
+                        label: "//:shared_target".to_string(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event("probe-inv", finished(false, "2026-10-02T10:00:05Z"))
+            .await
+            .unwrap();
+        storage
+            .store_event("probe-inv", last_message())
+            .await
+            .unwrap();
+
+        storage
+            .store_event("normal-inv", started("normal-inv", "2026-10-02T10:01:00Z"))
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "normal-inv",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::TargetCompleted(TargetCompletedId {
+                            label: "//:shared_target".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    payload: Some(Payload::Completed(TargetComplete {
+                        success: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "normal-inv",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::TargetCompleted(TargetCompletedId {
+                            label: "//:real_failure".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    payload: Some(Payload::Completed(TargetComplete {
+                        success: false,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event(
+                "normal-inv",
+                BuildEvent {
+                    id: Some(BuildEventId {
+                        id: Some(build_event_id::Id::ActionCompleted(ActionCompletedId {
+                            label: "//:real_failure".to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                    payload: Some(Payload::Action(ActionExecuted {
+                        success: false,
+                        r#type: "Compile".to_string(),
+                        exit_code: 1,
+                        label: "//:real_failure".to_string(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        storage
+            .store_event("normal-inv", finished(false, "2026-10-02T10:01:05Z"))
+            .await
+            .unwrap();
+        storage
+            .store_event("normal-inv", last_message())
+            .await
+            .unwrap();
+
+        let probe_targets = storage.get_build_targets("probe-inv").await.unwrap();
+        assert_eq!(probe_targets.len(), 2);
+        assert!(probe_targets
+            .iter()
+            .all(|t| t.status == TargetExecutionStatus::ExpectedFailure));
+
+        let failed_page = storage
+            .list_targets_page(10, 0, "", Some(TargetExecutionStatus::Failure), |_| true)
+            .await
+            .unwrap();
+        assert_eq!(failed_page.total, 1);
+        assert_eq!(failed_page.items[0].label, "//:real_failure");
+        assert_eq!(failed_page.items[0].failure_count, 1);
+        assert_eq!(failed_page.items[0].failed_actions, 1);
+
+        let all_page = storage
+            .list_targets_page(10, 0, "", None, |_| true)
+            .await
+            .unwrap();
+        let probe_summary = all_page
+            .items
+            .iter()
+            .find(|t| t.label == "//:probe_target")
+            .unwrap();
+        assert_eq!(
+            probe_summary.latest_status,
+            TargetExecutionStatus::ExpectedFailure
+        );
+        assert_eq!(probe_summary.failure_count, 0);
+        assert_eq!(probe_summary.failed_actions, 0);
+
+        let shared_summary = all_page
+            .items
+            .iter()
+            .find(|t| t.label == "//:shared_target")
+            .unwrap();
+        assert_eq!(shared_summary.latest_status, TargetExecutionStatus::Success);
+        assert_eq!(shared_summary.total_executions, 2);
+        assert_eq!(shared_summary.success_count, 1);
+        assert_eq!(shared_summary.failure_count, 0);
+        assert_eq!(shared_summary.failed_actions, 0);
     }
 
     #[test]

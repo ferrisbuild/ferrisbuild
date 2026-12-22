@@ -899,6 +899,7 @@ mod tests {
             readonly,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         }
     }
 
@@ -1580,6 +1581,7 @@ mod tests {
             readonly: true,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         assert_eq!(

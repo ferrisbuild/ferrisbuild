@@ -1262,6 +1262,7 @@ mod tests {
                 default_branch: true,
             },
             worker_pool: rbe_core::principal::WorkerPool::default(),
+            native_ci: None,
         }
     }
 

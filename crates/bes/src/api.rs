@@ -2393,6 +2393,7 @@ mod tests {
                             readonly: false,
                             issuer: rbe_core::principal::IssuerKind::Primary,
                             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+                            native_ci: None,
                         })
                         .body(Body::empty())
                         .unwrap(),
@@ -2585,6 +2586,7 @@ mod tests {
                                 readonly: false,
                                 issuer: rbe_core::principal::IssuerKind::Primary,
                                 worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+                                native_ci: None,
                             })
                             .body(Body::empty())
                             .unwrap(),
@@ -3062,6 +3064,7 @@ mod tests {
             readonly: false,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         let alice = sandbox_ids_seen_by(
@@ -3275,6 +3278,7 @@ mod tests {
             readonly: false,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         });
         let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -3441,6 +3445,7 @@ mod tests {
             readonly: false,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         });
         let response = router.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -3679,6 +3684,7 @@ mod tests {
             readonly: false,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
         let bob = || Principal {
             role: rbe_core::principal::Role::Developer,
@@ -3688,6 +3694,7 @@ mod tests {
             readonly: false,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         let request = |uri: String, principal: Principal| {
@@ -3951,6 +3958,7 @@ mod tests {
             readonly: false,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         let acme_direct = post_sandbox(
@@ -4068,6 +4076,7 @@ mod tests {
                     memory_request: Some("4Gi".to_string()),
                     memory_limit: Some("8Gi".to_string()),
                     allowed_owners: Vec::new(),
+                    ..Default::default()
                 },
             ),
             (
@@ -4084,6 +4093,7 @@ mod tests {
                     memory_request: Some("8Gi".to_string()),
                     memory_limit: Some("16Gi".to_string()),
                     allowed_owners: vec!["keycloak:release-bot".to_string()],
+                    ..Default::default()
                 },
             ),
         ]);
@@ -4127,6 +4137,7 @@ mod tests {
             readonly: false,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
         let dev = || principal("keycloak:dev", Membership::Unscoped);
         let release_bot = || principal("keycloak:release-bot", Membership::Unscoped);
@@ -4294,6 +4305,7 @@ mod tests {
             readonly: false,
             issuer: rbe_core::principal::IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
         let post = |payload: serde_json::Value| {
             let router = router.clone();
@@ -4414,6 +4426,7 @@ mod tests {
                     readonly: false,
                     issuer: rbe_core::principal::IssuerKind::Primary,
                     worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+                    native_ci: None,
                 });
                 router.oneshot(req).await.unwrap()
             }
@@ -4619,6 +4632,7 @@ mod tests {
             readonly: false,
             issuer: IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         let mut profile_req = axum::http::Request::builder()
@@ -4689,6 +4703,7 @@ mod tests {
             readonly: false,
             issuer: IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
         let operator_principal = Principal {
             role: Role::Developer,
@@ -4698,6 +4713,7 @@ mod tests {
             readonly: false,
             issuer: IssuerKind::Primary,
             worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         let mut tenant_put = axum::http::Request::builder()
@@ -4894,6 +4910,7 @@ mod tests {
             readonly: true,
             issuer: IssuerKind::Primary,
             worker_pool: WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         let get_as = |uri: String| {
@@ -5097,6 +5114,7 @@ mod tests {
             readonly: true,
             issuer: IssuerKind::Primary,
             worker_pool: WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         let get_json = |uri: &str| {
@@ -5219,6 +5237,7 @@ mod tests {
             readonly,
             issuer: IssuerKind::Primary,
             worker_pool: WorkerPool::default_pool(),
+            native_ci: None,
         };
 
         let producer_a = make_principal(Role::Client, "static:prod-a", &tenant_a, false);

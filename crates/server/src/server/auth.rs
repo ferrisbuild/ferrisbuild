@@ -36,7 +36,7 @@
 //! A credential also carries the tenants it may act for (see
 //! [`rbe_core::tenant`]), on gRPC calls and HTTP requests alike.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -60,8 +60,16 @@ use tracing::{debug, info, warn};
 
 use crate::server::audit;
 use anyhow::Context as _;
-use rbe_core::github_oidc::{GitHubClaims, GitHubOidcConfig, GitHubPolicyError};
-use rbe_core::principal::{IssuerKind, Principal, Role, WorkerPool};
+use futures::TryStreamExt as _;
+use object_store::path::Path as ObjectPath;
+use object_store::ObjectStore;
+use rbe_core::github_oidc::{
+    GitHubClaims, GitHubOidcConfig, GitHubPolicyError, GitHubRepoPolicy, NativeCiPolicy,
+};
+use rbe_core::native_ci_token::{
+    is_valid_jti, NativeCiTokenError, NativeCiTokenKeys, NATIVE_CI_TOKEN_PREFIX,
+};
+use rbe_core::principal::{IssuerKind, NativeCiIdentity, Principal, Role, WorkerPool};
 use rbe_core::tenant::{Membership, TenancyConfig, Tenant};
 
 /// Minimum spacing between JWKS fetches. A token signed with an unknown key
@@ -134,6 +142,8 @@ const GITHUB_EXEC_AND_WRITE_PATHS: &[&str] = &[
 /// verification per CAS read would dominate the latency of small blobs.
 const VERIFIED_TOKEN_TTL: Duration = Duration::from_secs(300);
 const VERIFIED_TOKEN_CAPACITY: u64 = 10_000;
+const CI_REVOKED_DIR: &str = "ci-revoked";
+const CI_REVOKED_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Who may call the protected HTTP surfaces, from the `FERRIS_AUTH_*` and
 /// `FERRIS_OIDC_*` environment.
@@ -196,6 +206,9 @@ pub struct AuthConfig {
     /// from `FERRIS_PUBLIC_BES_TENANTS` (merged with `public_bes: true` entries
     /// in `FERRIS_GITHUB_OIDC_CONFIG`).
     pub public_bes_tenants: Vec<Tenant>,
+    /// Shared 32-byte HMAC-SHA256 key set for `ferris_ci_v1` ephemeral tokens
+    /// (`FERRIS_CI_TOKEN_KEY_FILE` + optional `FERRIS_CI_TOKEN_KEY_PREVIOUS_FILE`).
+    pub native_ci_keys: Option<NativeCiTokenKeys>,
 }
 
 /// Where an issuer's access tokens carry what the server reads, from
@@ -371,6 +384,14 @@ impl AuthConfig {
         }
         public_bes_tenants.sort();
         public_bes_tenants.dedup();
+        let native_ci_key_path = non_blank("FERRIS_CI_TOKEN_KEY_FILE").map(PathBuf::from);
+        let native_ci_prev_path = non_blank("FERRIS_CI_TOKEN_KEY_PREVIOUS_FILE").map(PathBuf::from);
+        let native_ci_keys = load_native_ci_keys_from(
+            native_ci_key_path,
+            native_ci_prev_path,
+            std::path::Path::new(DEFAULT_NATIVE_CI_KEY_PATH),
+            std::path::Path::new(DEFAULT_NATIVE_CI_PREVIOUS_KEY_PATH),
+        )?;
         Ok(Self {
             enabled,
             grpc_enabled,
@@ -389,11 +410,70 @@ impl AuthConfig {
             github_oidc,
             github_oidc_path,
             public_bes_tenants,
+            native_ci_keys,
         })
     }
 
     pub fn from_env() -> Self {
         Self::try_from_env().expect("invalid auth configuration")
+    }
+}
+
+const DEFAULT_NATIVE_CI_KEY_PATH: &str = "/etc/ferris-ci-token/key";
+const DEFAULT_NATIVE_CI_PREVIOUS_KEY_PATH: &str = "/etc/ferris-ci-token-previous/key";
+
+fn load_native_ci_keys_from(
+    explicit_current: Option<PathBuf>,
+    explicit_previous: Option<PathBuf>,
+    default_current: &std::path::Path,
+    default_previous: &std::path::Path,
+) -> anyhow::Result<Option<NativeCiTokenKeys>> {
+    match (explicit_current, explicit_previous) {
+        (Some(current), previous) => Ok(Some(
+            NativeCiTokenKeys::from_files(&current, previous.as_deref()).with_context(|| {
+                format!(
+                    "loading FERRIS_CI_TOKEN_KEY_FILE from {}",
+                    current.display()
+                )
+            })?,
+        )),
+        (None, Some(_)) => {
+            anyhow::bail!("FERRIS_CI_TOKEN_KEY_PREVIOUS_FILE requires FERRIS_CI_TOKEN_KEY_FILE");
+        }
+        (None, None) => {
+            match std::fs::metadata(default_current) {
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "checking default native CI key {}",
+                            default_current.display()
+                        )
+                    });
+                }
+            }
+            let previous = match std::fs::metadata(default_previous) {
+                Ok(_) => Some(default_previous),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "checking default previous native CI key {}",
+                            default_previous.display()
+                        )
+                    });
+                }
+            };
+            Ok(Some(
+                NativeCiTokenKeys::from_files(default_current, previous).with_context(|| {
+                    format!(
+                        "loading default native CI key from {}",
+                        default_current.display()
+                    )
+                })?,
+            ))
+        }
     }
 }
 
@@ -457,6 +537,12 @@ pub enum AuthError {
 
     #[error("GitHub OIDC policy denied {0}: {1}")]
     PolicyDenied(String, #[source] GitHubPolicyError),
+
+    #[error("native CI token invalid: {0}")]
+    NativeCiToken(#[from] NativeCiTokenError),
+
+    #[error("native CI token revoked")]
+    TokenRevoked,
 }
 
 fn principal_of_token(
@@ -476,6 +562,7 @@ fn principal_of_token(
         readonly,
         issuer: IssuerKind::Primary,
         worker_pool,
+        native_ci: None,
     }
 }
 
@@ -756,6 +843,237 @@ struct GitHubConfigWatch {
     last_digest: Option<[u8; 32]>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RevokedMarker {
+    exp: u64,
+}
+
+struct CiRevocationStore {
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+}
+
+impl CiRevocationStore {
+    fn list_prefix(&self) -> ObjectPath {
+        let joined = if self.prefix.is_empty() {
+            CI_REVOKED_DIR.to_string()
+        } else {
+            format!("{}/{CI_REVOKED_DIR}", self.prefix.trim_end_matches('/'))
+        };
+        ObjectPath::from(joined)
+    }
+
+    fn key_for(&self, jti: &str) -> ObjectPath {
+        let joined = if self.prefix.is_empty() {
+            format!("{CI_REVOKED_DIR}/{jti}.json")
+        } else {
+            format!(
+                "{}/{CI_REVOKED_DIR}/{jti}.json",
+                self.prefix.trim_end_matches('/')
+            )
+        };
+        ObjectPath::from(joined)
+    }
+}
+
+#[derive(Default)]
+struct RevocationMap {
+    entries: HashMap<String, u64>,
+    last_sync: Option<Instant>,
+}
+
+/// In-memory revocation cache for `ferris_ci_v1` `jti`s backed by
+/// `ci-revoked/<jti>.json` in S3 / ObjectStore.
+///
+/// Never polls S3 at rest: refreshes at most once every `refresh_interval`
+/// (5 s) and only when a `ferris_ci_v1` token is verified while native CI is
+/// enabled.
+struct CiRevocationCache {
+    store: Option<CiRevocationStore>,
+    map: RwLock<RevocationMap>,
+    sync_lock: tokio::sync::Mutex<()>,
+    refresh_interval: Duration,
+    #[cfg(test)]
+    remote_get_count: std::sync::atomic::AtomicUsize,
+}
+
+impl CiRevocationCache {
+    fn new(store: Option<(Arc<dyn ObjectStore>, String)>, refresh_interval: Duration) -> Self {
+        Self {
+            store: store.map(|(store, prefix)| CiRevocationStore { store, prefix }),
+            map: RwLock::new(RevocationMap::default()),
+            sync_lock: tokio::sync::Mutex::new(()),
+            refresh_interval,
+            #[cfg(test)]
+            remote_get_count: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    async fn is_revoked(&self, jti: &str, now_unix: u64, native_ci_enabled: bool) -> bool {
+        {
+            let guard = self.map.read().await;
+            if guard.entries.get(jti).is_some_and(|&exp| exp > now_unix) {
+                return true;
+            }
+            if self.store.is_none()
+                || !native_ci_enabled
+                || guard
+                    .last_sync
+                    .is_some_and(|synced| synced.elapsed() < self.refresh_interval)
+            {
+                return false;
+            }
+        }
+        let Some(store) = &self.store else {
+            return false;
+        };
+        let _sync_guard = self.sync_lock.lock().await;
+        let known_active: HashSet<String> = {
+            let guard = self.map.read().await;
+            if guard.entries.get(jti).is_some_and(|&exp| exp > now_unix) {
+                return true;
+            }
+            if guard
+                .last_sync
+                .is_some_and(|synced| synced.elapsed() < self.refresh_interval)
+            {
+                return false;
+            }
+            guard
+                .entries
+                .iter()
+                .filter(|&(_, &exp)| exp > now_unix)
+                .map(|(k, _)| k.clone())
+                .collect()
+        };
+        let fetched = self
+            .fetch_remote_entries(store, now_unix, &known_active)
+            .await;
+        let mut guard = self.map.write().await;
+        if let Ok(remote) = fetched {
+            guard.entries.retain(|_, exp| *exp > now_unix);
+            for (remote_jti, exp) in remote {
+                guard
+                    .entries
+                    .entry(remote_jti)
+                    .and_modify(|cur| *cur = (*cur).max(exp))
+                    .or_insert(exp);
+            }
+            guard.last_sync = Some(Instant::now());
+        } else {
+            guard.last_sync = Some(Instant::now());
+        }
+        guard.entries.get(jti).is_some_and(|&exp| exp > now_unix)
+    }
+
+    async fn fetch_remote_entries(
+        &self,
+        store: &CiRevocationStore,
+        now_unix: u64,
+        known_active: &HashSet<String>,
+    ) -> anyhow::Result<HashMap<String, u64>> {
+        let prefix = store.list_prefix();
+        let metas: Vec<_> = store.store.list(Some(&prefix)).try_collect().await?;
+        let mut entries = HashMap::new();
+        for meta in metas {
+            let Some(file_name) = meta.location.filename() else {
+                continue;
+            };
+            let Some(jti) = file_name.strip_suffix(".json") else {
+                continue;
+            };
+            if known_active.contains(jti) {
+                continue;
+            }
+            #[cfg(test)]
+            self.remote_get_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let bytes = match store.store.get(&meta.location).await {
+                Ok(result) => match result.bytes().await {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        warn!("reading ci-revoked/{file_name}: {e}");
+                        continue;
+                    }
+                },
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(e) => {
+                    warn!("fetching ci-revoked/{file_name}: {e}");
+                    continue;
+                }
+            };
+            match serde_json::from_slice::<RevokedMarker>(&bytes) {
+                Ok(marker) if marker.exp > now_unix => {
+                    entries.insert(jti.to_string(), marker.exp);
+                }
+                Ok(_) => {}
+                Err(e) => warn!("parsing ci-revoked/{file_name}: {e}"),
+            }
+        }
+        Ok(entries)
+    }
+
+    async fn revoke(&self, jti: &str, exp: u64) -> anyhow::Result<()> {
+        if !is_valid_jti(jti) {
+            anyhow::bail!("invalid native CI token jti {jti:?}");
+        }
+        {
+            let mut guard = self.map.write().await;
+            guard
+                .entries
+                .entry(jti.to_string())
+                .and_modify(|cur| *cur = (*cur).max(exp))
+                .or_insert(exp);
+        }
+        if let Some(store) = &self.store {
+            let payload = serde_json::to_vec(&RevokedMarker { exp })?;
+            store
+                .store
+                .put(&store.key_for(jti), bytes::Bytes::from(payload).into())
+                .await
+                .with_context(|| format!("writing ci-revoked/{jti}.json"))?;
+        }
+        Ok(())
+    }
+
+    async fn sweep_expired(&self, now_unix: u64) -> usize {
+        let mut removed = 0usize;
+        {
+            let mut guard = self.map.write().await;
+            let before = guard.entries.len();
+            guard.entries.retain(|_, exp| *exp > now_unix);
+            removed += before.saturating_sub(guard.entries.len());
+        }
+        let Some(store) = &self.store else {
+            return removed;
+        };
+        let prefix = store.list_prefix();
+        let Ok(metas) = store
+            .store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+        else {
+            return removed;
+        };
+        for meta in metas {
+            let Ok(result) = store.store.get(&meta.location).await else {
+                continue;
+            };
+            let Ok(bytes) = result.bytes().await else {
+                continue;
+            };
+            let Ok(marker) = serde_json::from_slice::<RevokedMarker>(&bytes) else {
+                continue;
+            };
+            if marker.exp <= now_unix && store.store.delete(&meta.location).await.is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+}
+
 /// Configuration plus each configured OIDC issuer's signing keys, fetched
 /// lazily and cached by key id.
 pub struct AuthState {
@@ -779,6 +1097,12 @@ pub struct AuthState {
     /// SHA-256 of verified OIDC tokens mapped to their `exp` and principal;
     /// see [`VERIFIED_TOKEN_TTL`].
     verified: moka::future::Cache<[u8; 32], (u64, Arc<Principal>)>,
+    /// Shared HMAC-SHA256 keys for `ferris_ci_v1` ephemeral job tokens.
+    native_ci_keys: Option<NativeCiTokenKeys>,
+    /// Revoked `jti` cache backed by `ci-revoked/` with zero S3 polling at rest.
+    ci_revocations: CiRevocationCache,
+    /// Optional Prometheus metrics registry for `rbe_github_ci_token_auth_total`.
+    metrics: Option<Arc<rbe_metrics::Metrics>>,
 }
 
 impl AuthState {
@@ -929,6 +1253,7 @@ impl AuthState {
                 last_digest,
             })
         });
+        let native_ci_keys = config.native_ci_keys.clone();
         Self {
             config,
             http,
@@ -944,7 +1269,51 @@ impl AuthState {
                 .max_capacity(VERIFIED_TOKEN_CAPACITY)
                 .time_to_live(VERIFIED_TOKEN_TTL)
                 .build(),
+            native_ci_keys,
+            ci_revocations: CiRevocationCache::new(None, CI_REVOKED_REFRESH_INTERVAL),
+            metrics: None,
         }
+    }
+
+    /// Attaches Prometheus metrics for native CI token authentication counters.
+    pub fn with_metrics(mut self, metrics: Arc<rbe_metrics::Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// Attaches the shared S3/ObjectStore backing `ci-revoked/` for HA
+    /// `ferris_ci_v1` token revocation across replicas.
+    pub fn with_ci_revocation_store(mut self, store: Arc<dyn ObjectStore>, prefix: String) -> Self {
+        self.ci_revocations =
+            CiRevocationCache::new(Some((store, prefix)), CI_REVOKED_REFRESH_INTERVAL);
+        self
+    }
+
+    #[cfg(test)]
+    fn with_ci_revocation_store_and_interval(
+        mut self,
+        store: Arc<dyn ObjectStore>,
+        prefix: String,
+        interval: Duration,
+    ) -> Self {
+        self.ci_revocations = CiRevocationCache::new(Some((store, prefix)), interval);
+        self
+    }
+
+    /// Shared HMAC keys for signing/verifying `ferris_ci_v1` ephemeral job tokens.
+    pub fn native_ci_keys(&self) -> Option<&NativeCiTokenKeys> {
+        self.native_ci_keys.as_ref()
+    }
+
+    /// Immediately revokes `jti` locally and persists `ci-revoked/<jti>.json`
+    /// so every HA replica rejects the token on its next refresh.
+    pub async fn revoke_native_ci_token(&self, jti: &str, exp: u64) -> anyhow::Result<()> {
+        self.ci_revocations.revoke(jti, exp).await
+    }
+
+    /// Removes expired `ci-revoked/` markers locally and in ObjectStore.
+    pub async fn sweep_expired_native_ci_revocations(&self, now_unix: u64) -> usize {
+        self.ci_revocations.sweep_expired(now_unix).await
     }
 
     pub fn config(&self) -> &AuthConfig {
@@ -1127,6 +1496,26 @@ impl AuthState {
     pub fn is_warm_runners_allowed(&self, tenant: &Tenant) -> bool {
         self.current_github()
             .is_some_and(|github| github.config.is_warm_runners_allowed(tenant))
+    }
+
+    /// Returns the configured default branch for `tenant` when `native_ci` is
+    /// enabled (and `public_bes` is true and the tenant is not disabled), or
+    /// `None` otherwise.
+    pub fn github_native_ci_default_branch(&self, tenant: &Tenant) -> Option<String> {
+        let github = self.current_github()?;
+        let (repo, _) = github.config.active_native_ci(tenant)?;
+        Some(repo.default_branch.clone())
+    }
+
+    /// Returns cloned repository and native CI policies for `tenant` when
+    /// `native_ci` is active (`enabled && public_bes && !disabled`).
+    pub fn github_native_ci_policy(
+        &self,
+        tenant: &Tenant,
+    ) -> Option<(GitHubRepoPolicy, NativeCiPolicy)> {
+        let github = self.current_github()?;
+        let (repo, native_ci) = github.config.active_native_ci(tenant)?;
+        Some((repo.clone(), native_ci.clone()))
     }
 
     /// Live daily UTC CPU-minute limit configured for `tenant` in
@@ -1348,6 +1737,9 @@ impl AuthState {
                 WorkerPool::default_pool(),
             ));
         }
+        if token.starts_with(NATIVE_CI_TOKEN_PREFIX) {
+            return self.authorize_native_ci(token).await;
+        }
         let github = self.current_github();
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         if let Some((exp, principal)) = self.verified.get(&digest).await {
@@ -1407,6 +1799,7 @@ impl AuthState {
                 readonly: false,
                 issuer: IssuerKind::Primary,
                 worker_pool: WorkerPool::default_pool(),
+                native_ci: None,
             };
             (claims.exp, principal)
         } else {
@@ -1418,6 +1811,95 @@ impl AuthState {
             .insert(digest, (exp, Arc::new(principal.clone())))
             .await;
         Ok(principal)
+    }
+
+    /// Verifies a `ferris_ci_v1` shared-key HMAC-SHA256 token without inserting
+    /// it into [`Self::verified`], enforcing live `current_github()` policy and
+    /// `jti` revocation on every call.
+    async fn authorize_native_ci(&self, token: &str) -> Result<Principal, AuthError> {
+        let record = |outcome: &str| {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_github_ci_token_auth(outcome);
+            }
+        };
+        let Some(keys) = &self.native_ci_keys else {
+            record("invalid");
+            return Err(AuthError::NativeCiToken(
+                NativeCiTokenError::InvalidSignature,
+            ));
+        };
+        let now = unix_now();
+        let claims = match keys.verify(token, now) {
+            Ok(claims) => claims,
+            Err(NativeCiTokenError::Expired) => {
+                record("expired");
+                return Err(AuthError::NativeCiToken(NativeCiTokenError::Expired));
+            }
+            Err(err) => {
+                record("invalid");
+                return Err(AuthError::NativeCiToken(err));
+            }
+        };
+        let Some(tenant) = Tenant::parse(&claims.tenant).filter(|t| !t.is_shared()) else {
+            record("invalid");
+            return Err(AuthError::NativeCiToken(NativeCiTokenError::InvalidClaims(
+                "tenant",
+            )));
+        };
+        let principal_name = format!(
+            "github-ci:{}:{}:{}",
+            claims.tenant, claims.run_id, claims.job_slug
+        );
+        let Some(github) = self.current_github() else {
+            record("denied");
+            return Err(AuthError::PolicyDenied(
+                principal_name,
+                GitHubPolicyError::TenantDisabled(claims.tenant),
+            ));
+        };
+        let Some((repo, _native_ci)) = github.config.active_native_ci(&tenant) else {
+            record("denied");
+            return Err(AuthError::PolicyDenied(
+                principal_name,
+                GitHubPolicyError::TenantDisabled(claims.tenant),
+            ));
+        };
+        let expected_role = if claims.default_branch {
+            Role::Client
+        } else {
+            repo.pr_role.into_role()
+        };
+        let role = claims.role.into_role();
+        if role != expected_role {
+            record("denied");
+            return Err(AuthError::PolicyDenied(
+                principal_name,
+                GitHubPolicyError::EventNotAllowed("native_ci_role_mismatch".into(), claims.tenant),
+            ));
+        }
+        if self.ci_revocations.is_revoked(&claims.jti, now, true).await {
+            record("revoked");
+            return Err(AuthError::TokenRevoked);
+        }
+        record("ok");
+        Ok(Principal {
+            role,
+            name: principal_name,
+            membership: Membership::Of(vec![tenant]),
+            sandboxes: false,
+            readonly: role != Role::Client,
+            issuer: IssuerKind::GitHub {
+                default_branch: claims.default_branch,
+            },
+            worker_pool: WorkerPool::default_pool(),
+            native_ci: Some(NativeCiIdentity {
+                jti: claims.jti,
+                run_id: claims.run_id,
+                attempt: claims.attempt,
+                job_slug: claims.job_slug,
+                job_name: claims.job_name,
+            }),
+        })
     }
 
     /// What the static token `token` may act for; `None` when it is not one.
@@ -1687,6 +2169,8 @@ fn is_public_bes_read_path(path: &str) -> bool {
             | ["targets"]
             | ["tests"]
             | ["graphs"]
+            | ["ci-jobs"]
+            | ["ci-jobs", _, _, _, "log"]
             | ["builds", _]
             | ["targets", _]
             | ["tests", _]
@@ -1806,6 +2290,7 @@ pub async fn auth_middleware(
                     readonly: true,
                     issuer: IssuerKind::Primary,
                     worker_pool: WorkerPool::default_pool(),
+                    native_ci: None,
                 });
                 return next.run(req).await;
             }
@@ -2094,6 +2579,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         });
         assert!(state.authorize("s3cret").await.is_ok());
         assert!(matches!(
@@ -2122,6 +2608,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
         let app = Router::new()
             .route("/api/stats", get(|| async { "stats" }))
@@ -2159,6 +2646,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
         let app = Router::new()
             .route("/api/stats", get(|| async { "stats" }))
@@ -2209,6 +2697,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
         let app = Router::new()
             .route("/api/stats", get(|| async { "stats" }))
@@ -2272,6 +2761,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         })
     }
 
@@ -2417,6 +2907,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }))
     }
 
@@ -2646,6 +3137,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }))
     }
 
@@ -2718,6 +3210,7 @@ mod tests {
             readonly: false,
             issuer: IssuerKind::Primary,
             worker_pool: WorkerPool::default_pool(),
+            native_ci: None,
         }
     }
 
@@ -2780,6 +3273,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
 
         let ro = state.authorize("ro-token").await.unwrap();
@@ -2891,6 +3385,7 @@ mod tests {
                 allow_execute: true,
                 allow_remote_downloader: false,
                 allow_warm_runners: false,
+                native_ci: None,
             }],
         };
         let state = Arc::new(AuthState::new(AuthConfig {
@@ -2911,6 +3406,7 @@ mod tests {
             github_oidc: Some(github_oidc),
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
         (state, primary_issuer, github_issuer)
     }
@@ -3404,6 +3900,7 @@ mod tests {
                 readonly: true,
                 issuer,
                 worker_pool: WorkerPool::default_pool(),
+                native_ci: None,
             };
             for allowed in CACHE_READ_PATHS {
                 assert!(
@@ -3440,6 +3937,7 @@ mod tests {
                 allow_execute: true,
                 allow_remote_downloader: false,
                 allow_warm_runners: false,
+                native_ci: None,
             }],
         };
         let state = Arc::new(AuthState::new(AuthConfig {
@@ -3460,6 +3958,7 @@ mod tests {
             github_oidc: Some(github_oidc),
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
 
         let pr_token = github_jwt(&github_issuer, "pull_request", "refs/pull/7/merge");
@@ -3531,6 +4030,7 @@ mod tests {
             github_oidc: Some(initial),
             github_oidc_path: Some(path.clone()),
             public_bes_tenants: vec![Tenant::parse("gh-rules-vite").unwrap()],
+            native_ci_keys: None,
         }));
 
         let tenant = Tenant::parse("gh-rules-vite").unwrap();
@@ -3607,6 +4107,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         });
 
         let pub_worker = state.authorize("pub-secret").await.unwrap();
@@ -3664,6 +4165,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         });
 
         let default_worker = state.authorize("default-tok").await.unwrap();
@@ -3698,6 +4200,7 @@ mod tests {
                 allow_execute: true,
                 allow_remote_downloader: false,
                 allow_warm_runners: false,
+                native_ci: None,
             }],
         };
         let state = Arc::new(AuthState::new(AuthConfig {
@@ -3718,6 +4221,7 @@ mod tests {
             github_oidc: Some(github_oidc),
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
 
         assert!(state.has_public_bes());
@@ -3946,6 +4450,7 @@ mod tests {
                     allow_execute: true,
                     allow_remote_downloader: false,
                     allow_warm_runners: false,
+                    native_ci: None,
                 },
                 rbe_core::github_oidc::GitHubRepoPolicy {
                     tenant: "gh-private-repo".to_string(),
@@ -3964,6 +4469,7 @@ mod tests {
                     allow_execute: true,
                     allow_remote_downloader: false,
                     allow_warm_runners: false,
+                    native_ci: None,
                 },
                 rbe_core::github_oidc::GitHubRepoPolicy {
                     tenant: "gh-disabled-pub".to_string(),
@@ -3982,6 +4488,7 @@ mod tests {
                     allow_execute: true,
                     allow_remote_downloader: false,
                     allow_warm_runners: false,
+                    native_ci: None,
                 },
             ],
         };
@@ -4003,6 +4510,7 @@ mod tests {
             github_oidc: Some(github_oidc),
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
 
         let echo = |principal: Option<axum::Extension<Principal>>| async move {
@@ -4153,6 +4661,7 @@ mod tests {
                 allow_execute: true,
                 allow_remote_downloader: false,
                 allow_warm_runners: false,
+                native_ci: None,
             }],
         };
         let state = Arc::new(AuthState::new(AuthConfig {
@@ -4173,6 +4682,7 @@ mod tests {
             github_oidc: Some(github_oidc),
             github_oidc_path: None,
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
 
         let app = axum::Router::new()
@@ -4265,10 +4775,12 @@ mod tests {
                     allow_execute: true,
                     allow_remote_downloader: false,
                     allow_warm_runners: false,
+                    native_ci: None,
                 }],
             }),
             github_oidc_path: None,
             public_bes_tenants: vec![Tenant::parse("gh-extra").unwrap()],
+            native_ci_keys: None,
         });
 
         assert!(
@@ -4325,6 +4837,7 @@ mod tests {
             github_oidc: Some(initial),
             github_oidc_path: Some(path.clone()),
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
 
         let push_bearer = format!(
@@ -4453,6 +4966,7 @@ mod tests {
             github_oidc: Some(initial),
             github_oidc_path: Some(path.clone()),
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
 
         let push_bearer = format!(
@@ -4571,6 +5085,7 @@ mod tests {
             github_oidc: Some(initial_gh),
             github_oidc_path: Some(cfg_path.clone()),
             public_bes_tenants: vec![],
+            native_ci_keys: None,
         }));
 
         assert!(state.is_warm_runners_allowed(&Tenant::parse("gh-a").unwrap()));
@@ -4883,6 +5398,400 @@ mod tests {
             .await,
             denied,
             "kill switch must immediately reject warm-producer on gRPC"
+        );
+    }
+
+    #[tokio::test]
+    async fn native_ci_token_ha_isolation_kill_switch_and_cross_replica_revocation() {
+        use rbe_core::github_oidc::{ForkPolicy, GitHubPrRole, GitHubRepoPolicy, NativeCiPolicy};
+        use rbe_core::native_ci_token::{NativeCiTokenClaims, NativeCiTokenRole};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("github_oidc.json");
+        let write_policy = |disabled: bool, native_enabled: bool, allow_execute: bool| {
+            let json = serde_json::json!({
+                "audience": "https://rbe.example.com",
+                "repos": [{
+                    "tenant": "gh-rules-vite",
+                    "repository_id": "1398659858",
+                    "repository_owner_id": "13787208",
+                    "public_bes": true,
+                    "disabled": disabled,
+                    "allow_execute": allow_execute,
+                    "allow_remote_downloader": false,
+                    "allowed_workflow_ref_prefixes": ["acme/rules_vite/.github/workflows/ci.yml@"],
+                    "native_ci": {
+                        "enabled": native_enabled,
+                        "pool": "oss-github-ci",
+                        "allowed_images": {
+                            "default": "ghcr.io/ferrisbuild/ferris-ci-runner@sha256:abc"
+                        },
+                        "default_image": "default",
+                        "fork_policy": "trusted_only"
+                    }
+                }]
+            });
+            std::fs::write(&config_path, serde_json::to_vec(&json).unwrap()).unwrap();
+        };
+        write_policy(false, true, false);
+
+        let key_old = [0xAAu8; 32];
+        let key_new = [0xBBu8; 32];
+        let shared_store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+
+        let make_replica = |keys: NativeCiTokenKeys| {
+            let gh_cfg = GitHubOidcConfig {
+                issuer: rbe_core::github_oidc::DEFAULT_GITHUB_OIDC_ISSUER.to_string(),
+                audience: "https://rbe.example.com".to_string(),
+                repos: vec![GitHubRepoPolicy {
+                    tenant: "gh-rules-vite".to_string(),
+                    repository_id: "1398659858".to_string(),
+                    repository_owner_id: "13787208".to_string(),
+                    default_branch: "main".to_string(),
+                    allow_release_tags: false,
+                    pr_role: GitHubPrRole::Developer,
+                    allowed_workflow_ref_prefixes: vec![
+                        "acme/rules_vite/.github/workflows/ci.yml@".to_string(),
+                    ],
+                    disabled: false,
+                    max_cpu_minutes_per_day: None,
+                    max_cas_bytes: None,
+                    public_bes: true,
+                    allow_execute: false,
+                    allow_remote_downloader: false,
+                    allow_warm_runners: false,
+                    native_ci: Some(NativeCiPolicy {
+                        enabled: true,
+                        pool: "oss-github-ci".to_string(),
+                        allowed_images: BTreeMap::from([(
+                            "default".to_string(),
+                            "ghcr.io/ferrisbuild/ferris-ci-runner@sha256:abc".to_string(),
+                        )]),
+                        default_image: "default".to_string(),
+                        max_concurrent_runs: 4,
+                        max_concurrent_jobs: 8,
+                        max_jobs_per_run: 32,
+                        max_job_timeout_secs: 1800,
+                        scheduling_timeout_secs: 300,
+                        fork_policy: ForkPolicy::TrustedOnly,
+                        allow_warm_main: false,
+                    }),
+                }],
+            };
+            gh_cfg.validate().unwrap();
+            Arc::new(
+                AuthState::new(AuthConfig {
+                    enabled: true,
+                    grpc_enabled: true,
+                    issuer: None,
+                    allowed_clients: Vec::new(),
+                    required_role: None,
+                    required_group: None,
+                    static_tokens: Vec::new(),
+                    readonly_tokens: Vec::new(),
+                    warm_reader_tokens: Vec::new(),
+                    warm_producer_tokens: Vec::new(),
+                    worker_tokens: Vec::new(),
+                    tenancy: TenancyConfig::default(),
+                    sandbox_role: None,
+                    claims: ClaimMapping::default(),
+                    github_oidc: Some(gh_cfg),
+                    github_oidc_path: Some(config_path.clone()),
+                    public_bes_tenants: Vec::new(),
+                    native_ci_keys: Some(keys),
+                })
+                .with_ci_revocation_store_and_interval(
+                    shared_store.clone(),
+                    "rbe".to_string(),
+                    Duration::from_millis(10),
+                ),
+            )
+        };
+
+        let replica_0 = make_replica(NativeCiTokenKeys::new(key_old, None));
+        let replica_1 = make_replica(NativeCiTokenKeys::new(key_new, Some(key_old)));
+
+        let exp = unix_now() + 600;
+        let pr_claims = NativeCiTokenClaims {
+            jti: "jti-pr-1".into(),
+            tenant: "gh-rules-vite".into(),
+            role: NativeCiTokenRole::Developer,
+            default_branch: false,
+            run_id: 1_000_000_000_000_100,
+            attempt: 1,
+            job_slug: "test-bazel-9".into(),
+            job_name: "test (bazel 9)".into(),
+            exp,
+        };
+        let pr_token = replica_0
+            .native_ci_keys()
+            .unwrap()
+            .sign(&pr_claims)
+            .unwrap();
+
+        let main_claims = NativeCiTokenClaims {
+            jti: "jti-main-1".into(),
+            tenant: "gh-rules-vite".into(),
+            role: NativeCiTokenRole::Client,
+            default_branch: true,
+            run_id: 1_000_000_000_000_200,
+            attempt: 1,
+            job_slug: "graph-publish".into(),
+            job_name: "graph publish".into(),
+            exp,
+        };
+        let main_token = replica_0
+            .native_ci_keys()
+            .unwrap()
+            .sign(&main_claims)
+            .unwrap();
+
+        let principal = replica_1.authorize(&pr_token).await.unwrap();
+        assert_eq!(principal.role, Role::Developer);
+        assert!(!principal.sandboxes);
+        assert!(principal.readonly);
+        assert_eq!(
+            principal.issuer,
+            IssuerKind::GitHub {
+                default_branch: false
+            }
+        );
+        assert_eq!(
+            principal.membership,
+            Membership::Of(vec![Tenant::parse("gh-rules-vite").unwrap()])
+        );
+        assert_eq!(
+            principal.native_ci,
+            Some(NativeCiIdentity {
+                jti: "jti-pr-1".into(),
+                run_id: 1_000_000_000_000_100,
+                attempt: 1,
+                job_slug: "test-bazel-9".into(),
+                job_name: "test (bazel 9)".into(),
+            })
+        );
+
+        let app = Router::new()
+            .route(
+                "/api/graphs/rules_vite",
+                axum::routing::put(|| async { "ok" }),
+            )
+            .route("/api/sandboxes", axum::routing::post(|| async { "ok" }))
+            .route_layer(axum::middleware::from_fn_with_state(
+                replica_1.clone(),
+                auth_middleware,
+            ));
+
+        let send_http = |method: &str, path: &str, tok: &str| {
+            let app = app.clone();
+            let req = HttpRequest::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .body(Body::empty())
+                .unwrap();
+            async move { app.oneshot(req).await.unwrap().status() }
+        };
+
+        assert_eq!(
+            send_http("PUT", "/api/graphs/rules_vite", &pr_token).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_http("POST", "/api/sandboxes", &pr_token).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send_http("PUT", "/api/graphs/rules_vite", &main_token).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_http("POST", "/api/sandboxes", &main_token).await,
+            StatusCode::FORBIDDEN
+        );
+
+        let pr_bearer = format!("Bearer {pr_token}");
+        let main_bearer = format!("Bearer {main_token}");
+        assert_eq!(
+            grpc_status_of(
+                replica_1.clone(),
+                "/google.devtools.build.v1.PublishBuildEvent/PublishBuildToolEventStream",
+                Some(&pr_bearer),
+            )
+            .await,
+            None
+        );
+        let denied = Some((tonic::Code::PermissionDenied as i32).to_string());
+        assert_eq!(
+            grpc_status_of(
+                replica_1.clone(),
+                UPDATE_ACTION_RESULT_PATH,
+                Some(&pr_bearer),
+            )
+            .await,
+            denied
+        );
+        assert_eq!(
+            grpc_status_of(
+                replica_1.clone(),
+                "/build.bazel.remote.execution.v2.Execution/Execute",
+                Some(&pr_bearer),
+            )
+            .await,
+            denied
+        );
+        assert_eq!(
+            grpc_status_of(
+                replica_1.clone(),
+                UPDATE_ACTION_RESULT_PATH,
+                Some(&main_bearer),
+            )
+            .await,
+            None
+        );
+
+        replica_0
+            .revoke_native_ci_token("jti-pr-1", exp)
+            .await
+            .unwrap();
+        assert!(matches!(
+            replica_0.authorize(&pr_token).await,
+            Err(AuthError::TokenRevoked)
+        ));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(matches!(
+            replica_1.authorize(&pr_token).await,
+            Err(AuthError::TokenRevoked)
+        ));
+
+        let swept = replica_0.sweep_expired_native_ci_revocations(exp + 1).await;
+        assert!(swept >= 1);
+
+        write_policy(false, false, false);
+        replica_1.reload_github_config_now();
+        assert!(matches!(
+            replica_1.authorize(&main_token).await,
+            Err(AuthError::PolicyDenied(..))
+        ));
+    }
+
+    #[tokio::test]
+    async fn ci_revocation_cache_skips_get_for_known_jti_and_rejects_invalid_jti() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let writer = CiRevocationCache::new(
+            Some((store.clone(), "rbe".to_string())),
+            Duration::from_millis(10),
+        );
+        let reader = CiRevocationCache::new(
+            Some((store.clone(), "rbe".to_string())),
+            Duration::from_millis(10),
+        );
+
+        let now = unix_now();
+        let exp = now + 600;
+        for bad in ["", "../escape", "a/b", "bad space", &"x".repeat(129)] {
+            assert!(
+                writer.revoke(bad, exp).await.is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        writer.revoke("jti-cached-1", exp).await.unwrap();
+        assert!(reader.is_revoked("jti-cached-1", now, true).await);
+        assert_eq!(
+            reader
+                .remote_get_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        writer.revoke("jti-cached-2", exp).await.unwrap();
+        assert!(reader.is_revoked("jti-cached-2", now, true).await);
+        assert_eq!(
+            reader
+                .remote_get_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!reader.is_revoked("jti-unknown", now, true).await);
+        assert_eq!(
+            reader
+                .remote_get_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[test]
+    fn public_bes_read_paths_include_ci_jobs_and_logs_only() {
+        assert!(is_public_bes_read_path("/api/ci-jobs"));
+        assert!(is_public_bes_read_path(
+            "/api/ci-jobs/1000000000000001/1/abcdef0123456789/log"
+        ));
+        assert!(!is_public_bes_read_path("/api/ci-jobs/123/1/abc/delete"));
+        assert!(!is_public_bes_read_path("/api/ci-jobs/../secrets"));
+    }
+
+    #[test]
+    fn native_ci_keys_support_optional_default_mount_and_fail_closed_when_explicit() {
+        use rbe_core::native_ci_token::{NativeCiTokenClaims, NativeCiTokenRole};
+        let dir = tempfile::tempdir().unwrap();
+        let default_cur = dir.path().join("current/key");
+        let default_prev = dir.path().join("previous/key");
+
+        assert!(
+            load_native_ci_keys_from(None, None, &default_cur, &default_prev)
+                .unwrap()
+                .is_none()
+        );
+        assert!(load_native_ci_keys_from(
+            Some(default_cur.clone()),
+            None,
+            &default_cur,
+            &default_prev
+        )
+        .is_err());
+        assert!(load_native_ci_keys_from(
+            None,
+            Some(default_prev.clone()),
+            &default_cur,
+            &default_prev
+        )
+        .is_err());
+
+        std::fs::create_dir_all(default_cur.parent().unwrap()).unwrap();
+        std::fs::write(&default_cur, [7u8; 32]).unwrap();
+        let loaded = load_native_ci_keys_from(None, None, &default_cur, &default_prev)
+            .unwrap()
+            .expect("default mount key loaded");
+        let claims = NativeCiTokenClaims {
+            jti: "jti-default-mount".into(),
+            tenant: "gh-rules-vite".into(),
+            role: NativeCiTokenRole::Developer,
+            default_branch: false,
+            run_id: 1,
+            attempt: 1,
+            job_slug: "test".into(),
+            job_name: "test".into(),
+            exp: unix_now() + 60,
+        };
+        let token = loaded.sign(&claims).unwrap();
+        assert_eq!(loaded.verify(&token, unix_now()).unwrap().jti, claims.jti);
+
+        std::fs::create_dir_all(default_prev.parent().unwrap()).unwrap();
+        std::fs::write(&default_prev, [9u8; 32]).unwrap();
+        let prev_only = NativeCiTokenKeys::new([9u8; 32], None);
+        let old_token = prev_only.sign(&claims).unwrap();
+        let rotated = load_native_ci_keys_from(None, None, &default_cur, &default_prev)
+            .unwrap()
+            .expect("rotated default mount keys loaded");
+        assert_eq!(
+            rotated.verify(&old_token, unix_now()).unwrap().jti,
+            claims.jti
         );
     }
 }

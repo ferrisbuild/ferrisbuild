@@ -122,3 +122,22 @@ disk like a gp3 volume and `PKGS=<n>` sizes the workspace.
 floor written only afterwards, starts threads at low TIDs and its dump fails
 with `Unable to create a thread: -17` in a namespace with a process on one of
 them; `ferris-runner resume` writes the floor first and the dump restores anywhere.
+
+## Native GitHub CI: `github-ci/e2e.sh`
+
+Runs `//oci:server.arm64.image` and real `//oci:ci-runner.arm64.image` containers
+in podman against local mock GitHub and Kubernetes APIs (`mock_services.py`),
+exercising:
+
+- non-Linux platform rejection (`FerrisBuild / config = error`);
+- `fork_policy: trusted_only` holding external PRs behind the 1-click Check Run
+  `"FerrisBuild / approval"` (`"Approve and run"`), denying non-`write+` clicks
+  without touching `actions`, approving on `write+` with `pull_requests = []`
+  resolved via `external_id`, and ignoring duplicate clicks idempotently;
+- acyclic `needs` DAG execution inside `//oci:ci-runner` (`uid=1001`, zero token
+  in `.bazelrc`, `FETCH_HEAD == FERRIS_COMMIT_SHA`);
+- alternative `ferris:run` label approval (`triage+`) with immediate label
+  deletion, failing step pod log capture using Kubernetes `tailLines`, redaction
+  via `GET /api/ci-jobs` and `/log` (`text/plain` + `X-Content-Type-Options: nosniff`);
+- `/ferris rerun` rejection on unapproved PRs and `attempt + 1` on approved PRs;
+- Prometheus `rbe_github_ci_*` metrics exposure.

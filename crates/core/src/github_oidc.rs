@@ -5,7 +5,7 @@
 //! repository renames and ownership transfers never inherit access.
 //! `pull_request_target` is unconditionally refused server-side.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::Deserialize;
 use thiserror::Error;
@@ -28,6 +28,78 @@ fn default_true() -> bool {
     true
 }
 
+fn default_max_concurrent_runs() -> usize {
+    4
+}
+
+fn default_max_concurrent_jobs() -> usize {
+    8
+}
+
+fn default_max_jobs_per_run() -> usize {
+    32
+}
+
+fn default_max_job_timeout_secs() -> u64 {
+    1800
+}
+
+fn default_scheduling_timeout_secs() -> u64 {
+    300
+}
+
+/// Approval policy controlling which pull requests execute automatically under
+/// native GitHub CI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForkPolicy {
+    /// Only PRs whose author holds `write`, `maintain`, or `admin` permission
+    /// on the base repository run automatically; all others wait for manual
+    /// approval via the `"Approve and run"` check action or `ferris:run` label.
+    #[default]
+    TrustedOnly,
+    /// Opt-in per repository: runs automatically when the author holds
+    /// `write`/`maintain`/`admin` or `author_association` is `CONTRIBUTOR`,
+    /// `COLLABORATOR`, `MEMBER`, or `OWNER`.
+    FirstTimeOnly,
+    /// Opt-in per repository: runs every pull request without manual approval.
+    Always,
+}
+
+/// Server-side guardrails and quotas for native GitHub CI (`native_ci` block
+/// inside [`GitHubRepoPolicy`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeCiPolicy {
+    /// Independent kill switch for native GitHub CI on this repository.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Target sandbox pool name (for example `"oss-github-ci"`).
+    pub pool: String,
+    /// Map of logical image alias -> immutable Linux `arm64` OCI reference
+    /// approved by the operator.
+    #[serde(default)]
+    pub allowed_images: BTreeMap<String, String>,
+    /// Key inside [`Self::allowed_images`] used when `.ferris/ci.yaml` omits
+    /// `image`.
+    pub default_image: String,
+    #[serde(default = "default_max_concurrent_runs")]
+    pub max_concurrent_runs: usize,
+    #[serde(default = "default_max_concurrent_jobs")]
+    pub max_concurrent_jobs: usize,
+    #[serde(default = "default_max_jobs_per_run")]
+    pub max_jobs_per_run: usize,
+    #[serde(default = "default_max_job_timeout_secs")]
+    pub max_job_timeout_secs: u64,
+    #[serde(default = "default_scheduling_timeout_secs")]
+    pub scheduling_timeout_secs: u64,
+    #[serde(default)]
+    pub fork_policy: ForkPolicy,
+    /// Opt-in for CRIU warm snapshots on `push` to `default_branch` only.
+    #[serde(default)]
+    pub allow_warm_main: bool,
+}
+
 /// Role granted to a same-repository `pull_request` event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,7 +115,8 @@ pub enum GitHubPrRole {
 }
 
 impl GitHubPrRole {
-    fn into_role(self) -> Role {
+    /// Maps the configured pull-request role to a runtime [`Role`].
+    pub fn into_role(self) -> Role {
         match self {
             Self::Developer => Role::Developer,
             Self::Client => Role::Client,
@@ -122,6 +195,10 @@ pub struct GitHubRepoPolicy {
     /// via isolated OSS warm runners. Defaults to `false` (strict opt-in).
     #[serde(default)]
     pub allow_warm_runners: bool,
+    /// Optional native GitHub CI policy (Linux `arm64` pods managed directly
+    /// by FerrisBuild without GitHub Actions).
+    #[serde(default)]
+    pub native_ci: Option<NativeCiPolicy>,
 }
 
 /// Claims read from a cryptographically verified GitHub Actions OIDC JWT.
@@ -182,6 +259,12 @@ pub enum GitHubConfigError {
 
     #[error("max_cas_bytes for tenant {0} must be greater than zero")]
     ZeroCasQuota(String),
+
+    #[error("native_ci.enabled for tenant {0} requires public_bes = true")]
+    NativeCiRequiresPublicBes(String),
+
+    #[error("invalid native_ci configuration for tenant {0}: {1}")]
+    InvalidNativeCi(String, &'static str),
 
     #[error("invalid github oidc config json: {0}")]
     InvalidJson(String),
@@ -296,6 +379,9 @@ impl GitHubOidcConfig {
             if repo.max_cas_bytes == Some(0) {
                 return Err(GitHubConfigError::ZeroCasQuota(repo.tenant.clone()));
             }
+            if let Some(native_ci) = &repo.native_ci {
+                validate_native_ci(&repo.tenant, repo.public_bes, native_ci)?;
+            }
         }
         Ok(())
     }
@@ -346,6 +432,41 @@ impl GitHubOidcConfig {
             .iter()
             .find(|repo| repo.tenant == tenant.as_str())
             .is_some_and(|repo| repo.allow_warm_runners && !repo.disabled)
+    }
+
+    /// Returns the configured [`GitHubRepoPolicy`] for `tenant`, if any.
+    pub fn repo_policy_for_tenant(&self, tenant: &Tenant) -> Option<&GitHubRepoPolicy> {
+        if tenant.is_shared() {
+            return None;
+        }
+        self.repos
+            .iter()
+            .find(|repo| repo.tenant == tenant.as_str())
+    }
+
+    /// Returns the active [`NativeCiPolicy`] for `tenant` only when the
+    /// repository is not disabled, has `public_bes: true`, and has
+    /// `native_ci.enabled: true`.
+    pub fn active_native_ci(
+        &self,
+        tenant: &Tenant,
+    ) -> Option<(&GitHubRepoPolicy, &NativeCiPolicy)> {
+        let repo = self.repo_policy_for_tenant(tenant)?;
+        if repo.disabled || !repo.public_bes {
+            return None;
+        }
+        let native_ci = repo.native_ci.as_ref().filter(|cfg| cfg.enabled)?;
+        Some((repo, native_ci))
+    }
+
+    /// Whether at least one enabled, non-disabled repository has native GitHub
+    /// CI active.
+    pub fn has_any_native_ci_enabled(&self) -> bool {
+        self.repos.iter().any(|repo| {
+            !repo.disabled
+                && repo.public_bes
+                && repo.native_ci.as_ref().is_some_and(|cfg| cfg.enabled)
+        })
     }
 
     /// Optional per-repository daily UTC CPU-minute quota for `tenant`.
@@ -504,8 +625,104 @@ impl GitHubOidcConfig {
             readonly: role != Role::Client,
             issuer: IssuerKind::GitHub { default_branch },
             worker_pool: crate::principal::WorkerPool::default_pool(),
+            native_ci: None,
         })
     }
+}
+
+fn is_valid_ci_slug(value: &str) -> bool {
+    let edges_ok = value
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && value
+            .bytes()
+            .last()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    !value.is_empty()
+        && value.len() <= 63
+        && edges_ok
+        && value.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn validate_native_ci(
+    tenant: &str,
+    public_bes: bool,
+    native_ci: &NativeCiPolicy,
+) -> Result<(), GitHubConfigError> {
+    if native_ci.enabled && !public_bes {
+        return Err(GitHubConfigError::NativeCiRequiresPublicBes(
+            tenant.to_string(),
+        ));
+    }
+    if !is_valid_ci_slug(&native_ci.pool) {
+        return Err(GitHubConfigError::InvalidNativeCi(
+            tenant.to_string(),
+            "pool must be a lowercase Kubernetes label slug",
+        ));
+    }
+    if native_ci.allowed_images.is_empty() {
+        return Err(GitHubConfigError::InvalidNativeCi(
+            tenant.to_string(),
+            "allowed_images must contain at least one image",
+        ));
+    }
+    for (alias, image) in &native_ci.allowed_images {
+        if !is_valid_ci_slug(alias) {
+            return Err(GitHubConfigError::InvalidNativeCi(
+                tenant.to_string(),
+                "allowed_images alias must be a lowercase slug",
+            ));
+        }
+        if image.is_empty() || image.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(GitHubConfigError::InvalidNativeCi(
+                tenant.to_string(),
+                "allowed_images value must be a non-empty OCI reference without whitespace",
+            ));
+        }
+    }
+    if !native_ci
+        .allowed_images
+        .contains_key(&native_ci.default_image)
+    {
+        return Err(GitHubConfigError::InvalidNativeCi(
+            tenant.to_string(),
+            "default_image must name a key in allowed_images",
+        ));
+    }
+    if native_ci.max_concurrent_runs == 0 {
+        return Err(GitHubConfigError::InvalidNativeCi(
+            tenant.to_string(),
+            "max_concurrent_runs must be greater than zero",
+        ));
+    }
+    if native_ci.max_concurrent_jobs == 0 {
+        return Err(GitHubConfigError::InvalidNativeCi(
+            tenant.to_string(),
+            "max_concurrent_jobs must be greater than zero",
+        ));
+    }
+    if native_ci.max_jobs_per_run == 0 {
+        return Err(GitHubConfigError::InvalidNativeCi(
+            tenant.to_string(),
+            "max_jobs_per_run must be greater than zero",
+        ));
+    }
+    if native_ci.max_job_timeout_secs < 60 {
+        return Err(GitHubConfigError::InvalidNativeCi(
+            tenant.to_string(),
+            "max_job_timeout_secs must be at least 60 seconds",
+        ));
+    }
+    if native_ci.scheduling_timeout_secs < 30 {
+        return Err(GitHubConfigError::InvalidNativeCi(
+            tenant.to_string(),
+            "scheduling_timeout_secs must be at least 30 seconds",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -533,6 +750,7 @@ mod tests {
                 allow_execute: true,
                 allow_remote_downloader: false,
                 allow_warm_runners: false,
+                native_ci: None,
             }],
         }
     }
@@ -845,5 +1063,67 @@ mod tests {
 
         opted_in.repos[0].disabled = true;
         assert!(!opted_in.is_warm_runners_allowed(&tenant));
+    }
+
+    #[test]
+    fn native_ci_validation_requires_public_bes_and_defaults_to_trusted_only() {
+        let raw = r#"{
+            "audience": "https://rbe.example.com",
+            "repos": [{
+                "tenant": "gh-rules-vite",
+                "repository_id": "1398659858",
+                "repository_owner_id": "13787208",
+                "public_bes": true,
+                "allowed_workflow_ref_prefixes": ["acme/rules_vite/.github/workflows/ci.yml@"],
+                "native_ci": {
+                    "enabled": true,
+                    "pool": "oss-github-ci",
+                    "allowed_images": {
+                        "default": "ghcr.io/ferrisbuild/ferris-ci-runner@sha256:abc"
+                    },
+                    "default_image": "default"
+                }
+            }]
+        }"#;
+        let cfg = GitHubOidcConfig::parse_json(raw).unwrap();
+        let tenant = Tenant::parse("gh-rules-vite").unwrap();
+        let (_, native_ci) = cfg.active_native_ci(&tenant).unwrap();
+        assert_eq!(native_ci.fork_policy, ForkPolicy::TrustedOnly);
+        assert!(!native_ci.allow_warm_main);
+        assert_eq!(native_ci.scheduling_timeout_secs, 300);
+        assert_eq!(native_ci.max_job_timeout_secs, 1800);
+        assert!(cfg.has_any_native_ci_enabled());
+
+        let mut without_public_bes = cfg.clone();
+        without_public_bes.repos[0].public_bes = false;
+        assert!(matches!(
+            without_public_bes.validate(),
+            Err(GitHubConfigError::NativeCiRequiresPublicBes(t)) if t == "gh-rules-vite"
+        ));
+
+        let mut disabled_native_without_public_bes = without_public_bes;
+        disabled_native_without_public_bes.repos[0]
+            .native_ci
+            .as_mut()
+            .unwrap()
+            .enabled = false;
+        assert!(disabled_native_without_public_bes.validate().is_ok());
+        assert!(!disabled_native_without_public_bes.has_any_native_ci_enabled());
+
+        let mut bad_default_img = cfg.clone();
+        bad_default_img.repos[0]
+            .native_ci
+            .as_mut()
+            .unwrap()
+            .default_image = "missing".into();
+        assert!(matches!(
+            bad_default_img.validate(),
+            Err(GitHubConfigError::InvalidNativeCi(_, _))
+        ));
+
+        let mut disabled_repo = cfg;
+        disabled_repo.repos[0].disabled = true;
+        assert!(disabled_repo.active_native_ci(&tenant).is_none());
+        assert!(!disabled_repo.has_any_native_ci_enabled());
     }
 }

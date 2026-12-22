@@ -191,7 +191,11 @@ export interface TargetCacheMiss {
 }
 
 export type TargetExecutionStatus =
-  "success" | "failure" | "cached" | "dependency";
+  | "success"
+  | "failure"
+  | "expected_failure"
+  | "cached"
+  | "dependency";
 
 export interface TargetExecution {
   label: string;
@@ -392,4 +396,39 @@ export interface ActionInputs {
   bytes: number;
   /** Heaviest groups: `npm:<package>`, `external/<repo>` or a directory. */
   groups: { name: string; files: number; bytes: number }[];
+}
+
+export type CiJobStatus =
+  | "pending"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "error"
+  | "cancelled"
+  | "skipped";
+
+/** Read-only view of one native FerrisBuild GitHub CI job (`GET /api/ci-jobs`). */
+export interface CiJobView {
+  tenant: string;
+  repository: string;
+  run_id: number;
+  attempt: number;
+  job_slug: string;
+  job_name: string;
+  context: string;
+  context_hash: string;
+  head_sha: string;
+  pr_number?: number | null;
+  status: CiJobStatus;
+  summary: string;
+  exit_code?: number | null;
+  has_log: boolean;
+  log_url?: string | null;
+  created_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface CiJobsResponse {
+  jobs: CiJobView[];
 }

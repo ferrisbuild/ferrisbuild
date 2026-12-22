@@ -1,7 +1,8 @@
 import { useMemo } from "react";
-import { AlertTriangleIcon } from "lucide-react";
+import { AlertTriangleIcon, InfoIcon } from "lucide-react";
 import { BuildOriginCard } from "@/components/BuildMeta";
 import RunnerBreakdown from "@/components/RunnerBreakdown";
+import { isProbeBuild, probeReason } from "@/components/StatusBadge";
 import type { BuildInputs, BuildSummary } from "@/types";
 import { Badge } from "@/shadcn/ui/badge";
 import {
@@ -46,6 +47,14 @@ function groupErrors(errors: string[]) {
   return [...counts.entries()].sort((a, b) => b[1] - a[1]);
 }
 
+/** Non-cache executed action count, accounting for host runners and failed spawns Bazel omits from runner counts. */
+export function executedActionCount(build: BuildSummary): number {
+  const runnerExecuted = Object.entries(build.runners ?? {})
+    .filter(([name]) => name !== "internal" && !name.endsWith(" cache hit"))
+    .reduce((sum, [, count]) => sum + count, 0);
+  return Math.max(build.local_actions, runnerExecuted, build.failed_actions);
+}
+
 export default function OverviewTab({
   build,
   inputs,
@@ -55,38 +64,78 @@ export default function OverviewTab({
 }) {
   const errors = useMemo(() => groupErrors(build.errors), [build.errors]);
   const status = Object.entries(inputs?.workspace_status ?? {});
+  const probe = isProbeBuild(build);
+  const reason = probeReason(build);
+  const executed = executedActionCount(build);
   return (
     <div className="space-y-4">
-      {errors.length > 0 && (
-        <Card className="gap-4 border-destructive/40 bg-destructive/5">
+      {(errors.length > 0 || probe) && (
+        <Card
+          className={
+            probe
+              ? "gap-4 border-border bg-muted/30"
+              : "gap-4 border-destructive/40 bg-destructive/5"
+          }
+        >
           <CardHeader>
-            <CardTitle className="flex items-center gap-2 text-destructive">
-              <AlertTriangleIcon className="size-4" />
-              Errors
+            <CardTitle
+              className={
+                probe
+                  ? "flex flex-wrap items-center gap-2 text-foreground"
+                  : "flex items-center gap-2 text-destructive"
+              }
+            >
+              {probe ? (
+                <InfoIcon className="size-4 text-muted-foreground" />
+              ) : (
+                <AlertTriangleIcon className="size-4" />
+              )}
+              {probe ? "Expected probe failure" : "Errors"}
+              {probe && (
+                <>
+                  <Badge variant="outline">failed · expected</Badge>
+                  <Badge variant="secondary" className="font-mono text-xs">
+                    FERRIS_PROBE={reason || "true"}
+                  </Badge>
+                </>
+              )}
             </CardTitle>
             <CardDescription>
-              {build.errors.length} reported, {errors.length} distinct.
+              {probe
+                ? `This probe failed by design (FERRIS_PROBE=${reason || "true"}). It may execute validations designed to fail.${errors.length > 0 ? ` ${build.errors.length} reported, ${errors.length} distinct.` : ""}`
+                : `${build.errors.length} reported, ${errors.length} distinct.`}
             </CardDescription>
           </CardHeader>
-          <CardContent>
-            <ul className="divide-y divide-destructive/15 rounded-lg border border-destructive/20 bg-card">
-              {errors.map(([message, count]) => (
-                <li
-                  key={message}
-                  className="flex items-start justify-between gap-4 px-4 py-2.5"
-                >
-                  <span className="font-mono text-xs leading-5 break-all">
-                    {message}
-                  </span>
-                  {count > 1 && (
-                    <Badge variant="destructive" className="shrink-0">
-                      ×{count}
-                    </Badge>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </CardContent>
+          {errors.length > 0 && (
+            <CardContent>
+              <ul
+                className={
+                  probe
+                    ? "divide-y divide-border rounded-lg border border-border bg-card"
+                    : "divide-y divide-destructive/15 rounded-lg border border-destructive/20 bg-card"
+                }
+              >
+                {errors.map(([message, count]) => (
+                  <li
+                    key={message}
+                    className="flex items-start justify-between gap-4 px-4 py-2.5"
+                  >
+                    <span className="font-mono text-xs leading-5 break-all">
+                      {message}
+                    </span>
+                    {count > 1 && (
+                      <Badge
+                        variant={probe ? "secondary" : "destructive"}
+                        className="shrink-0"
+                      >
+                        ×{count}
+                      </Badge>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </CardContent>
+          )}
         </Card>
       )}
 
@@ -122,9 +171,11 @@ export default function OverviewTab({
               </Field>
               <Field label="Actions">
                 {build.remote_cache_hits.toLocaleString()} remote cache hits ·{" "}
-                {build.local_actions.toLocaleString()} executed ·{" "}
-                {build.action_cache_hits.toLocaleString()} skipped by the action
-                cache
+                {executed.toLocaleString()} executed
+                {build.failed_actions > 0 &&
+                  ` (${build.failed_actions.toLocaleString()} failed${probe ? " · expected" : ""})`}{" "}
+                · {build.action_cache_hits.toLocaleString()} skipped by the
+                action cache
               </Field>
             </dl>
           </CardContent>

@@ -31,7 +31,7 @@
 //! when the request names where to fetch the ref from (`git_url`): `repo`
 //! still names the repository as CI does, the identity of its warm profiles.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -40,7 +40,7 @@ use std::time::Duration;
 use anyhow::Context;
 use bytes::Bytes;
 use chrono::{DateTime, SecondsFormat, Utc};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -53,7 +53,8 @@ use rbe_metrics::Metrics;
 const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
 const COMPONENT: &str = "agent-sandbox";
 const RUN_LABEL: &str = "ferrisrbe.dev/run";
-const POOL_LABEL: &str = "ferrisrbe.dev/pool";
+/// Kubernetes pod label naming the sandbox run pool.
+pub const POOL_LABEL: &str = "ferrisrbe.dev/pool";
 const SANDBOX_LABEL: &str = "ferrisrbe.dev/sandbox";
 /// Default pool name used when a run omits `pool`.
 pub const DEFAULT_POOL: &str = "default";
@@ -61,6 +62,14 @@ const MAX_USER_ENV_ENTRIES: usize = 64;
 const MAX_USER_SECRET_ENTRIES: usize = 64;
 const MAX_USER_ENV_VALUE_BYTES: usize = 32 * 1024;
 const MAX_USER_ENV_TOTAL_BYTES: usize = 256 * 1024;
+const MAX_MOUNTED_FILE_ENTRIES: usize = 16;
+const MAX_MOUNTED_FILE_BYTES: usize = MAX_USER_ENV_VALUE_BYTES;
+const MAX_MOUNTED_FILES_TOTAL_BYTES: usize = 64 * 1024;
+const MOUNTED_FILES_VOLUME_NAME: &str = "ferris-ci-files";
+const MOUNTED_FILES_KEY_PREFIX: &str = "file--";
+const MOUNTED_FILES_MODE: u32 = 0o444;
+/// Default mount path for server-internal read-only files (such as `steps.json`).
+pub const DEFAULT_MOUNTED_FILES_DIR: &str = "/run/ferris-ci";
 const RESERVED_ENV_EXACT: &[&str] = &[
     "JOB_NAME",
     "REPO_URL",
@@ -98,6 +107,9 @@ const CANCELLED_ANNOTATION: &str = "ferrisrbe.dev/cancelled";
 const RUN_MODE: &str = "run";
 /// The most of a run's output `GET /api/sandboxes/{id}/log` answers.
 const LOG_LIMIT_BYTES: u64 = 10 << 20;
+const LOG_TAIL_MIN_LINES: usize = 64;
+const LOG_TAIL_MAX_LINES: usize = 8_192;
+const LOG_TAIL_MAX_STREAM_BYTES: usize = 16 << 20;
 const MIN_TTL: Duration = Duration::from_secs(60);
 
 /// Sandbox settings, from the environment.
@@ -253,6 +265,50 @@ impl SandboxQuotas {
         }
         None
     }
+
+    /// Evaluates quotas while respecting isolated pools (`SandboxPool::isolated_quota`).
+    ///
+    /// Isolated pools are bounded strictly by their own `isolated_quota` and
+    /// neither consume nor are blocked by `global_max` or non-isolated quotas.
+    pub fn check_with_pools(
+        &self,
+        global_max: usize,
+        pools: &BTreeMap<String, SandboxPool>,
+        sandboxes: &[Sandbox],
+        owner: &str,
+        is_run: bool,
+        pool: Option<&str>,
+    ) -> Option<QuotaExceeded> {
+        if let Some(pool_name) = pool {
+            if let Some(limit) = pools.get(pool_name).and_then(|cfg| cfg.isolated_quota) {
+                let count = sandboxes
+                    .iter()
+                    .filter(|s| s.running() && s.pool.as_deref() == Some(pool_name))
+                    .count();
+                if count >= limit {
+                    return Some(QuotaExceeded {
+                        scope: QuotaScope::Pool,
+                        limit,
+                        message: format!(
+                            "isolated pool quota reached: {count}/{limit} sandboxes running in pool {pool_name}"
+                        ),
+                    });
+                }
+                return None;
+            }
+        }
+        let shared: Vec<Sandbox> = sandboxes
+            .iter()
+            .filter(|s| {
+                s.pool
+                    .as_deref()
+                    .and_then(|name| pools.get(name))
+                    .is_none_or(|cfg| cfg.isolated_quota.is_none())
+            })
+            .cloned()
+            .collect();
+        self.check(global_max, &shared, owner, is_run, pool)
+    }
 }
 
 /// Placement, resource bounds, and access control for a named run pool.
@@ -289,6 +345,22 @@ pub struct SandboxPool {
     /// are always allowed.
     #[serde(default)]
     pub allowed_owners: Vec<String>,
+    /// Optional target Kubernetes namespace for pods placed in this pool;
+    /// defaults to [`SandboxConfig::namespace`] when unset.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Optional pod template JSON path overriding [`SandboxConfig::template`]
+    /// for runs in this pool.
+    #[serde(default)]
+    pub template: Option<PathBuf>,
+    /// Immutable OCI image references allowed as container-0 overrides for
+    /// server-internal runs in this pool.
+    #[serde(default)]
+    pub allowed_images: Vec<String>,
+    /// Optional independent concurrency ceiling for this pool, decoupled from
+    /// `FERRIS_SANDBOX_MAX` so isolated OSS pools never starve internal pools.
+    #[serde(default)]
+    pub isolated_quota: Option<usize>,
 }
 
 impl SandboxPool {
@@ -331,6 +403,10 @@ impl SandboxPool {
             memory_request,
             memory_limit: None,
             allowed_owners: Vec::new(),
+            namespace: None,
+            template: None,
+            allowed_images: Vec::new(),
+            isolated_quota: None,
         })
     }
 
@@ -385,7 +461,33 @@ impl SandboxPool {
                 anyhow::bail!("sandbox pool {name:?}: memory_request exceeds memory_limit");
             }
         }
+        if let Some(ns) = self.namespace.as_deref() {
+            if !is_k8s_dns_label(ns) {
+                anyhow::bail!(
+                    "sandbox pool {name:?}: namespace {ns:?} must be a valid DNS-1123 label"
+                );
+            }
+        }
+        if let Some(path) = self.template.as_deref() {
+            if path.as_os_str().is_empty() {
+                anyhow::bail!("sandbox pool {name:?}: template path must not be empty");
+            }
+        }
+        for image in &self.allowed_images {
+            if image.is_empty() || image.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                anyhow::bail!("sandbox pool {name:?}: invalid allowed_images entry {image:?}");
+            }
+        }
+        if self.isolated_quota == Some(0) {
+            anyhow::bail!("sandbox pool {name:?}: isolated_quota must be greater than zero");
+        }
         Ok(())
+    }
+
+    /// Whether `image` is listed in this pool's `allowed_images`.
+    pub fn allows_image(&self, image: &str) -> bool {
+        !self.allowed_images.is_empty()
+            && self.allowed_images.iter().any(|allowed| allowed == image)
     }
 
     /// Whether `owner` (with operator privilege `is_operator`) may use this pool.
@@ -532,6 +634,18 @@ fn is_k8s_label_value(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
 }
 
+/// Whether `value` is a valid Kubernetes DNS-1123 label (e.g. a namespace name).
+fn is_k8s_dns_label(value: &str) -> bool {
+    let edges_alnum = value.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && value.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit());
+    !value.is_empty()
+        && value.len() <= 63
+        && edges_alnum
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
 /// Parses a positive Kubernetes CPU quantity into millicores (e.g. `"500m"`,
 /// `"2"`, `"1.25"`).
 pub fn parse_cpu_millis(raw: &str) -> Option<u64> {
@@ -644,6 +758,17 @@ impl SandboxConfig {
         let max_ttl = Duration::from_secs(number("FERRIS_SANDBOX_MAX_TTL_SECS", 4 * 3600)?);
         let default_ttl =
             Duration::from_secs(number("FERRIS_SANDBOX_DEFAULT_TTL_SECS", 3600)?).min(max_ttl);
+        let pools = load_pools_from_env(var)?;
+        for (name, pool) in &pools {
+            if let Some(pool_template) = pool.template.as_deref() {
+                rbe_kube::read_pod_template(pool_template).with_context(|| {
+                    format!(
+                        "reading pod template for sandbox pool {name:?} from {}",
+                        pool_template.display()
+                    )
+                })?;
+            }
+        }
         Ok(Some(Self {
             namespace,
             template,
@@ -653,12 +778,32 @@ impl SandboxConfig {
             port: number("FERRIS_SANDBOX_PORT", 4096)? as u16,
             run_retention: Duration::from_secs(number("FERRIS_SANDBOX_RUN_RETENTION_SECS", 600)?),
             open: !matches!(var("FERRIS_AUTH_ENABLED").as_deref(), Some("true" | "1")),
-            pools: load_pools_from_env(var)?,
+            pools,
             quotas: match var("FERRIS_SANDBOX_QUOTAS") {
                 Some(spec) => SandboxQuotas::parse(&spec)?,
                 None => SandboxQuotas::default(),
             },
         }))
+    }
+
+    /// Target Kubernetes namespace for `pool`, falling back to [`Self::namespace`].
+    pub fn pool_namespace<'a>(&'a self, pool: Option<&'a SandboxPool>) -> &'a str {
+        pool.and_then(|p| p.namespace.as_deref())
+            .unwrap_or(&self.namespace)
+    }
+
+    /// Deduplicated Kubernetes namespaces managed by this config (default
+    /// namespace first, followed by any pool-specific namespaces).
+    pub fn namespaces(&self) -> Vec<&str> {
+        let mut out = vec![self.namespace.as_str()];
+        for pool in self.pools.values() {
+            if let Some(ns) = pool.namespace.as_deref() {
+                if !out.contains(&ns) {
+                    out.push(ns);
+                }
+            }
+        }
+        out
     }
 
     /// Resolves and authorizes the pool and resource overrides for `request`.
@@ -737,8 +882,9 @@ impl SandboxConfig {
         if let Some(meta) = pod["metadata"].as_object_mut() {
             meta.remove("generateName");
         }
+        let target_namespace = self.pool_namespace(options.pool.map(|(_, p)| p));
         pod["metadata"]["name"] = json!(pod_name);
-        pod["metadata"]["namespace"] = json!(self.namespace);
+        pod["metadata"]["namespace"] = json!(target_namespace);
         if !pod["metadata"]["labels"].is_object() {
             pod["metadata"]["labels"] = json!({});
         }
@@ -773,6 +919,9 @@ impl SandboxConfig {
             apply_warm_node_affinity(&mut pod["spec"], label);
         }
         let container = &mut pod["spec"]["containers"][0];
+        if let Some(image) = options.image {
+            container["image"] = json!(image);
+        }
         if let Some(command) = &request.command {
             container["args"] = json!(command);
             if let Some(fields) = container.as_object_mut() {
@@ -793,13 +942,17 @@ impl SandboxConfig {
         if let Some(url) = &request.git_url {
             set.push(("FERRIS_SANDBOX_GIT_URL", url.as_str()));
         }
+        let secret_name = secret_name_for(&pod_name);
         if let Some(env) = container["env"].as_array_mut() {
-            let secret_name = secret_name_for(&pod_name);
             env.retain(|e| {
                 let name = e["name"].as_str().unwrap_or_default();
                 !set.iter().any(|(reserved, _)| *reserved == name)
                     && !request.env.contains_key(name)
                     && !request.secrets.contains_key(name)
+                    && !options.system_env.is_some_and(|sys| sys.contains_key(name))
+                    && !options
+                        .system_secrets
+                        .is_some_and(|sys| sys.contains_key(name))
             });
             env.extend(
                 request
@@ -818,10 +971,67 @@ impl SandboxConfig {
                     }
                 })
             }));
+            if let Some(system_env) = options.system_env {
+                env.extend(
+                    system_env
+                        .iter()
+                        .map(|(name, value)| json!({"name": name, "value": value})),
+                );
+            }
+            if let Some(system_secrets) = options.system_secrets {
+                env.extend(system_secrets.keys().map(|name| {
+                    json!({
+                        "name": name,
+                        "valueFrom": {
+                            "secretKeyRef": {
+                                "name": secret_name,
+                                "key": name,
+                            }
+                        }
+                    })
+                }));
+            }
             env.extend(
                 set.iter()
                     .map(|(name, value)| json!({"name": name, "value": value})),
             );
+        }
+        if let Some(mounted_files) = options.mounted_files.filter(|files| !files.is_empty()) {
+            let mount_dir = options.mount_dir.unwrap_or(DEFAULT_MOUNTED_FILES_DIR);
+            if !container["volumeMounts"].is_array() {
+                container["volumeMounts"] = json!([]);
+            }
+            if let Some(mounts) = container["volumeMounts"].as_array_mut() {
+                mounts.retain(|m| m["name"] != MOUNTED_FILES_VOLUME_NAME);
+                mounts.push(json!({
+                    "name": MOUNTED_FILES_VOLUME_NAME,
+                    "mountPath": mount_dir,
+                    "readOnly": true,
+                }));
+            }
+            let items: Vec<Value> = mounted_files
+                .keys()
+                .map(|file_name| {
+                    json!({
+                        "key": mounted_file_secret_key(file_name),
+                        "path": file_name,
+                    })
+                })
+                .collect();
+            if !pod["spec"]["volumes"].is_array() {
+                pod["spec"]["volumes"] = json!([]);
+            }
+            if let Some(volumes) = pod["spec"]["volumes"].as_array_mut() {
+                volumes.retain(|v| v["name"] != MOUNTED_FILES_VOLUME_NAME);
+                volumes.push(json!({
+                    "name": MOUNTED_FILES_VOLUME_NAME,
+                    "secret": {
+                        "secretName": secret_name,
+                        "defaultMode": MOUNTED_FILES_MODE,
+                        "items": items,
+                    }
+                }));
+            }
         }
         pod
     }
@@ -833,6 +1043,181 @@ pub struct PodOptions<'a> {
     pub pod_name: Option<&'a str>,
     pub pool: Option<(&'a str, &'a SandboxPool)>,
     pub warm_image_label: Option<&'a str>,
+    pub image: Option<&'a str>,
+    pub system_env: Option<&'a BTreeMap<String, String>>,
+    pub system_secrets: Option<&'a BTreeMap<String, String>>,
+    pub mounted_files: Option<&'a BTreeMap<String, String>>,
+    pub mount_dir: Option<&'a str>,
+}
+
+/// Server-internal options accepted by [`Sandboxes::create_internal`].
+#[derive(Clone, Default)]
+pub struct InternalCreateOptions {
+    /// Optional container-0 image override, validated against
+    /// [`SandboxPool::allowed_images`].
+    pub image: Option<String>,
+    /// Server-controlled environment variables (may use reserved prefixes such
+    /// as `FERRIS_*`).
+    pub system_env: BTreeMap<String, String>,
+    /// Server-controlled secret environment variables (such as
+    /// `FERRIS_CI_TOKEN`), stored in `<pod>-env` and projected via
+    /// `secretKeyRef`.
+    pub system_secrets: BTreeMap<String, String>,
+    /// Read-only files stored in `<pod>-env` under `file--<name>`, excluded
+    /// from `container["env"]`, and mounted under `mount_dir` (`0444`).
+    pub mounted_files: BTreeMap<String, String>,
+    /// Mount directory for `mounted_files`; defaults to
+    /// [`DEFAULT_MOUNTED_FILES_DIR`] (`/run/ferris-ci`).
+    pub mount_dir: Option<String>,
+}
+
+impl std::fmt::Debug for InternalCreateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_secrets: BTreeMap<&str, &str> = self
+            .system_secrets
+            .keys()
+            .map(|k| (k.as_str(), "[REDACTED]"))
+            .collect();
+        f.debug_struct("InternalCreateOptions")
+            .field("image", &self.image)
+            .field("system_env", &self.system_env)
+            .field("system_secrets", &redacted_secrets)
+            .field(
+                "mounted_files",
+                &self.mounted_files.keys().collect::<Vec<_>>(),
+            )
+            .field("mount_dir", &self.mount_dir)
+            .finish()
+    }
+}
+
+/// Secret data key used for a mounted file so it can never collide with a POSIX
+/// environment variable name.
+pub fn mounted_file_secret_key(file_name: &str) -> String {
+    format!("{MOUNTED_FILES_KEY_PREFIX}{file_name}")
+}
+
+fn is_valid_mounted_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+const POD_MANAGED_ENV: &[&str] = &[
+    "JOB_NAME",
+    "REPO_URL",
+    "CI_JOB_NAME",
+    "CI_PROJECT_URL",
+    "FERRIS_SANDBOX_REF",
+    "FERRIS_SANDBOX_RUN",
+    "FERRIS_SANDBOX_GIT_URL",
+];
+
+fn validate_internal_options(
+    options: &InternalCreateOptions,
+    request: &SandboxRequest,
+    pool: Option<&SandboxPool>,
+) -> Result<(), SandboxError> {
+    if let Some(image) = options.image.as_deref() {
+        if image.is_empty() || image.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(SandboxError::Invalid("image must be a valid OCI reference"));
+        }
+        if !pool.is_some_and(|p| p.allows_image(image)) {
+            return Err(SandboxError::Forbidden(
+                "image is not allowed for this sandbox pool",
+            ));
+        }
+    }
+    if options.system_env.len() > MAX_USER_ENV_ENTRIES {
+        return Err(SandboxError::Invalid(
+            "system_env must contain at most 64 variables",
+        ));
+    }
+    if options.system_secrets.len() > MAX_USER_SECRET_ENTRIES {
+        return Err(SandboxError::Invalid(
+            "system_secrets must contain at most 64 variables",
+        ));
+    }
+    for (name, value) in options
+        .system_env
+        .iter()
+        .chain(options.system_secrets.iter())
+    {
+        if !is_posix_env_name(name) {
+            return Err(SandboxError::Invalid(
+                "system_env and system_secrets keys must be valid POSIX identifiers",
+            ));
+        }
+        if POD_MANAGED_ENV.contains(&name.as_str()) {
+            return Err(SandboxError::Invalid(
+                "system_env and system_secrets must not override pod-managed sandbox variables",
+            ));
+        }
+        if value.len() > MAX_USER_ENV_VALUE_BYTES || value.contains('\0') {
+            return Err(SandboxError::Invalid(
+                "system_env and system_secrets values must be at most 32 KiB without NUL bytes",
+            ));
+        }
+    }
+    if options
+        .system_env
+        .keys()
+        .any(|k| options.system_secrets.contains_key(k))
+    {
+        return Err(SandboxError::Invalid(
+            "system_env and system_secrets must not share variable names",
+        ));
+    }
+    if options
+        .system_env
+        .keys()
+        .chain(options.system_secrets.keys())
+        .any(|k| request.env.contains_key(k) || request.secrets.contains_key(k))
+    {
+        return Err(SandboxError::Invalid(
+            "user env or secrets must not collide with system variables",
+        ));
+    }
+    if options.mounted_files.len() > MAX_MOUNTED_FILE_ENTRIES {
+        return Err(SandboxError::Invalid(
+            "mounted_files must contain at most 16 files",
+        ));
+    }
+    let mut total_mounted_bytes: usize = 0;
+    for (name, content) in &options.mounted_files {
+        if !is_valid_mounted_file_name(name) {
+            return Err(SandboxError::Invalid(
+                "mounted_files names must be safe single-segment filenames",
+            ));
+        }
+        if content.len() > MAX_MOUNTED_FILE_BYTES || content.contains('\0') {
+            return Err(SandboxError::Invalid(
+                "mounted_files entries must be at most 32 KiB without NUL bytes",
+            ));
+        }
+        total_mounted_bytes = total_mounted_bytes.saturating_add(content.len());
+        if total_mounted_bytes > MAX_MOUNTED_FILES_TOTAL_BYTES {
+            return Err(SandboxError::Invalid(
+                "mounted_files combined exceed the 64 KiB size limit",
+            ));
+        }
+    }
+    if let Some(dir) = options.mount_dir.as_deref() {
+        if !dir.starts_with('/')
+            || dir.len() > 128
+            || dir.contains("..")
+            || dir.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(SandboxError::Invalid(
+                "mount_dir must be a clean absolute path",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Generates a server-chosen deterministic sandbox pod name (`ferris-sandbox-<16-hex>`).
@@ -848,6 +1233,29 @@ pub fn secret_name_for(pod_name: &str) -> String {
 
 /// Builds the Kubernetes `Opaque` `Secret` manifest for a sandbox's ephemeral secrets.
 pub fn secret_for(namespace: &str, pod_name: &str, secrets: &BTreeMap<String, String>) -> Value {
+    secret_for_entries(namespace, pod_name, secrets, None, None)
+}
+
+/// Builds the Kubernetes `Opaque` `Secret` manifest combining user secrets,
+/// server-internal secrets, and mounted read-only files (`file--<name>`).
+pub fn secret_for_entries(
+    namespace: &str,
+    pod_name: &str,
+    secrets: &BTreeMap<String, String>,
+    system_secrets: Option<&BTreeMap<String, String>>,
+    mounted_files: Option<&BTreeMap<String, String>>,
+) -> Value {
+    let mut string_data: BTreeMap<String, String> = secrets.clone();
+    if let Some(sys) = system_secrets {
+        for (k, v) in sys {
+            string_data.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(files) = mounted_files {
+        for (name, content) in files {
+            string_data.insert(mounted_file_secret_key(name), content.clone());
+        }
+    }
     json!({
         "apiVersion": "v1",
         "kind": "Secret",
@@ -860,7 +1268,7 @@ pub fn secret_for(namespace: &str, pod_name: &str, secrets: &BTreeMap<String, St
                 SANDBOX_LABEL: pod_name,
             },
         },
-        "stringData": secrets,
+        "stringData": string_data,
     })
 }
 
@@ -1362,6 +1770,9 @@ pub struct Sandbox {
     /// Named pool that placed this run, if any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pool: Option<String>,
+    /// Kubernetes namespace hosting this pod, when reported by the API.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
     /// Whether its pod is already being deleted.
     #[serde(skip)]
     deleting: bool,
@@ -1450,6 +1861,7 @@ impl Sandbox {
                 .or_else(|| text(&container["state"]["terminated"]["startedAt"])),
             finished_at: text(&container["state"]["terminated"]["finishedAt"]),
             pool: text(&metadata["labels"][POOL_LABEL]),
+            namespace: text(&metadata["namespace"]),
             deleting,
         }
     }
@@ -1613,12 +2025,12 @@ impl Sandboxes {
         self.config.open
     }
 
-    fn pods_path(&self) -> String {
-        format!("/api/v1/namespaces/{}/pods", self.config.namespace)
+    fn pods_path_in(&self, namespace: &str) -> String {
+        format!("/api/v1/namespaces/{namespace}/pods")
     }
 
-    fn secrets_path(&self) -> String {
-        format!("/api/v1/namespaces/{}/secrets", self.config.namespace)
+    fn secrets_path_in(&self, namespace: &str) -> String {
+        format!("/api/v1/namespaces/{namespace}/secrets")
     }
 
     /// The sandboxes `reach` covers, optionally filtered by `run_id` and `pool`.
@@ -1638,7 +2050,8 @@ impl Sandboxes {
             .collect())
     }
 
-    /// Every sandbox pod, optionally filtered by `run_id` and `pool`.
+    /// Every sandbox pod across the relevant configured namespaces, optionally
+    /// filtered by `run_id` and `pool`.
     async fn all(
         &self,
         run_id: Option<&str>,
@@ -1648,33 +2061,42 @@ impl Sandboxes {
         if let Some(run) = run_id {
             selector.push_str(&format!(",{RUN_LABEL}={run}"));
         }
-        if let Some(pool) = pool {
-            selector.push_str(&format!(",{POOL_LABEL}={pool}"));
+        if let Some(pool_name) = pool {
+            selector.push_str(&format!(",{POOL_LABEL}={pool_name}"));
         }
-        let path = format!(
-            "{}?labelSelector={}",
-            self.pods_path(),
-            selector
-                .replace('/', "%2F")
-                .replace(',', "%2C")
-                .replace('=', "%3D")
-        );
-        let (status, body) = self
-            .kube
-            .call(Method::GET, &path, None)
-            .await
-            .map_err(SandboxError::Kubernetes)?;
-        if status != StatusCode::OK {
-            return Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                "GET pods: {status} {body}"
-            )));
+        let encoded_selector = selector
+            .replace('/', "%2F")
+            .replace(',', "%2C")
+            .replace('=', "%3D");
+        let namespaces: Vec<&str> = match pool.and_then(|name| self.config.pools.get(name)) {
+            Some(pool_cfg) => vec![self.config.pool_namespace(Some(pool_cfg))],
+            None => self.config.namespaces(),
+        };
+        let mut out = Vec::new();
+        for namespace in namespaces {
+            let path = format!(
+                "{}?labelSelector={encoded_selector}",
+                self.pods_path_in(namespace),
+            );
+            let (status, body) = self
+                .kube
+                .call(Method::GET, &path, None)
+                .await
+                .map_err(SandboxError::Kubernetes)?;
+            if status != StatusCode::OK {
+                return Err(SandboxError::Kubernetes(anyhow::anyhow!(
+                    "GET pods in {namespace}: {status} {body}"
+                )));
+            }
+            out.extend(
+                body["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|pod| Sandbox::of_pod(pod, self.config.port)),
+            );
         }
-        Ok(body["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|pod| Sandbox::of_pod(pod, self.config.port))
-            .collect())
+        Ok(out)
     }
 
     /// Starts a sandbox for `request` on behalf of `owner`.
@@ -1684,6 +2106,33 @@ impl Sandboxes {
         owner: &str,
         is_operator: bool,
         warm_image_label: Option<&str>,
+    ) -> Result<Sandbox, SandboxError> {
+        self.create_with_options(request, owner, is_operator, warm_image_label, None)
+            .await
+    }
+
+    /// Starts a server-internal sandbox (for example a GitHub native CI job)
+    /// with validated image override, server-managed secrets, and read-only
+    /// mounted files excluded from `container["env"]`.
+    pub async fn create_internal(
+        &self,
+        request: &SandboxRequest,
+        owner: &str,
+        is_operator: bool,
+        warm_image_label: Option<&str>,
+        options: &InternalCreateOptions,
+    ) -> Result<Sandbox, SandboxError> {
+        self.create_with_options(request, owner, is_operator, warm_image_label, Some(options))
+            .await
+    }
+
+    async fn create_with_options(
+        &self,
+        request: &SandboxRequest,
+        owner: &str,
+        is_operator: bool,
+        warm_image_label: Option<&str>,
+        internal: Option<&InternalCreateOptions>,
     ) -> Result<Sandbox, SandboxError> {
         if let Some(why) = request.invalid() {
             let err = SandboxError::Invalid(why);
@@ -1697,8 +2146,18 @@ impl Sandboxes {
                 return Err(err);
             }
         };
+        if let Some(options) = internal {
+            if let Err(err) = validate_internal_options(options, request, pool.map(|(_, p)| p)) {
+                self.record_rejection(&err);
+                return Err(err);
+            }
+        }
+        let template_path = pool
+            .and_then(|(_, p)| p.template.as_deref())
+            .unwrap_or(&self.config.template);
+        let target_namespace = self.config.pool_namespace(pool.map(|(_, p)| p));
         let template =
-            rbe_kube::read_pod_template(&self.config.template).map_err(SandboxError::Kubernetes)?;
+            rbe_kube::read_pod_template(template_path).map_err(SandboxError::Kubernetes)?;
         if let Err(err) = request.validate_against_template(&template) {
             self.record_rejection(&err);
             return Err(err);
@@ -1706,8 +2165,9 @@ impl Sandboxes {
         let _one_at_a_time = self.creating.lock().await;
         let mut existing = self.all(None, None).await?;
         self.report_active(&existing);
-        if let Some(exceeded) = self.config.quotas.check(
+        if let Some(exceeded) = self.config.quotas.check_with_pools(
             self.config.max,
+            &self.config.pools,
             &existing,
             owner,
             request.command.is_some(),
@@ -1719,21 +2179,31 @@ impl Sandboxes {
         }
         let pod_name = generate_pod_name();
         let secret_name = secret_name_for(&pod_name);
-        let has_secrets = !request.secrets.is_empty();
-        if has_secrets {
-            let secret = secret_for(&self.config.namespace, &pod_name, &request.secrets);
+        let system_secrets = internal.map(|o| &o.system_secrets);
+        let mounted_files = internal.map(|o| &o.mounted_files);
+        let has_secret_object = !request.secrets.is_empty()
+            || system_secrets.is_some_and(|s| !s.is_empty())
+            || mounted_files.is_some_and(|f| !f.is_empty());
+        if has_secret_object {
+            let secret = secret_for_entries(
+                target_namespace,
+                &pod_name,
+                &request.secrets,
+                system_secrets,
+                mounted_files,
+            );
             let (status, _) = self
                 .kube
                 .call(
                     Method::POST,
-                    &self.secrets_path(),
+                    &self.secrets_path_in(target_namespace),
                     Some(("application/json", secret)),
                 )
                 .await
                 .map_err(SandboxError::Kubernetes)?;
             if status != StatusCode::CREATED {
                 return Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                    "POST secret {secret_name}: {status}"
+                    "POST secret {target_namespace}/{secret_name}: {status}"
                 )));
             }
         }
@@ -1745,6 +2215,11 @@ impl Sandboxes {
                 pod_name: Some(&pod_name),
                 pool,
                 warm_image_label,
+                image: internal.and_then(|o| o.image.as_deref()),
+                system_env: internal.map(|o| &o.system_env),
+                system_secrets,
+                mounted_files,
+                mount_dir: internal.and_then(|o| o.mount_dir.as_deref()),
             },
             Utc::now(),
         );
@@ -1752,36 +2227,40 @@ impl Sandboxes {
             .kube
             .call(
                 Method::POST,
-                &self.pods_path(),
+                &self.pods_path_in(target_namespace),
                 Some(("application/json", pod)),
             )
             .await;
         let body = match post_pod {
             Ok((StatusCode::CREATED, body)) => body,
             Ok((status, body)) => {
-                if has_secrets {
-                    self.delete_secret_best_effort(&secret_name).await;
+                if has_secret_object {
+                    self.delete_secret_best_effort(target_namespace, &secret_name)
+                        .await;
                 }
                 return Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                    "POST pod {pod_name}: {status} {body}"
+                    "POST pod {target_namespace}/{pod_name}: {status} {body}"
                 )));
             }
             Err(e) => {
-                if has_secrets {
-                    self.delete_secret_best_effort(&secret_name).await;
+                if has_secret_object {
+                    self.delete_secret_best_effort(target_namespace, &secret_name)
+                        .await;
                 }
                 return Err(SandboxError::Kubernetes(e));
             }
         };
-        if has_secrets {
+        if has_secret_object {
             let Some(pod_uid) = body["metadata"]["uid"]
                 .as_str()
                 .filter(|uid| !uid.is_empty())
             else {
-                self.delete_pod_best_effort(&pod_name).await;
-                self.delete_secret_best_effort(&secret_name).await;
+                self.delete_pod_best_effort(target_namespace, &pod_name)
+                    .await;
+                self.delete_secret_best_effort(target_namespace, &secret_name)
+                    .await;
                 return Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                    "POST pod {pod_name}: response missing metadata.uid"
+                    "POST pod {target_namespace}/{pod_name}: response missing metadata.uid"
                 )));
             };
             let owner_patch = json!({
@@ -1800,22 +2279,26 @@ impl Sandboxes {
                 .kube
                 .call(
                     Method::PATCH,
-                    &format!("{}/{secret_name}", self.secrets_path()),
+                    &format!("{}/{secret_name}", self.secrets_path_in(target_namespace)),
                     Some(("application/merge-patch+json", owner_patch)),
                 )
                 .await;
             match patch_result {
                 Ok((status, _)) if status.is_success() => {}
                 Ok((status, _)) => {
-                    self.delete_pod_best_effort(&pod_name).await;
-                    self.delete_secret_best_effort(&secret_name).await;
+                    self.delete_pod_best_effort(target_namespace, &pod_name)
+                        .await;
+                    self.delete_secret_best_effort(target_namespace, &secret_name)
+                        .await;
                     return Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                        "PATCH secret {secret_name} ownerReferences: {status}"
+                        "PATCH secret {target_namespace}/{secret_name} ownerReferences: {status}"
                     )));
                 }
                 Err(e) => {
-                    self.delete_pod_best_effort(&pod_name).await;
-                    self.delete_secret_best_effort(&secret_name).await;
+                    self.delete_pod_best_effort(target_namespace, &pod_name)
+                        .await;
+                    self.delete_secret_best_effort(target_namespace, &secret_name)
+                        .await;
                     return Err(SandboxError::Kubernetes(e));
                 }
             }
@@ -1829,41 +2312,45 @@ impl Sandboxes {
         existing.push(sandbox.clone());
         self.report_active(&existing);
         info!(
-            "sandbox {} for {owner}: {} at {} (run {})",
+            "sandbox {target_namespace}/{} for {owner}: {} at {} (run {})",
             sandbox.id, request.job, request.git_ref, request.run_id
         );
         Ok(sandbox)
     }
 
-    async fn delete_pod_best_effort(&self, pod_name: &str) {
+    async fn delete_pod_best_effort(&self, namespace: &str, pod_name: &str) {
         match self
             .kube
             .call(
                 Method::DELETE,
-                &format!("{}/{pod_name}", self.pods_path()),
+                &format!("{}/{pod_name}", self.pods_path_in(namespace)),
                 None,
             )
             .await
         {
             Ok((status, _)) if status.is_success() || status == StatusCode::NOT_FOUND => {}
-            Ok((status, _)) => warn!("sandbox {pod_name}: rollback DELETE pod: {status}"),
-            Err(e) => warn!("sandbox {pod_name}: rollback DELETE pod: {e:#}"),
+            Ok((status, _)) => {
+                warn!("sandbox {namespace}/{pod_name}: rollback DELETE pod: {status}")
+            }
+            Err(e) => warn!("sandbox {namespace}/{pod_name}: rollback DELETE pod: {e:#}"),
         }
     }
 
-    async fn delete_secret_best_effort(&self, secret_name: &str) {
+    async fn delete_secret_best_effort(&self, namespace: &str, secret_name: &str) {
         match self
             .kube
             .call(
                 Method::DELETE,
-                &format!("{}/{secret_name}", self.secrets_path()),
+                &format!("{}/{secret_name}", self.secrets_path_in(namespace)),
                 None,
             )
             .await
         {
             Ok((status, _)) if status.is_success() || status == StatusCode::NOT_FOUND => {}
-            Ok((status, _)) => warn!("sandbox secret {secret_name}: DELETE: {status}"),
-            Err(e) => warn!("sandbox secret {secret_name}: DELETE: {e:#}"),
+            Ok((status, _)) => {
+                warn!("sandbox secret {namespace}/{secret_name}: DELETE: {status}")
+            }
+            Err(e) => warn!("sandbox secret {namespace}/{secret_name}: DELETE: {e:#}"),
         }
     }
 
@@ -1871,34 +2358,45 @@ impl Sandboxes {
     /// [`SandboxError::NotFound`], so another owner's cannot be told from a
     /// missing one.
     pub async fn get(&self, id: &str, reach: Reach<'_>) -> Result<Sandbox, SandboxError> {
-        let pod = self.pod(id, reach).await?;
+        let (_, pod) = self.pod(id, reach).await?;
         Ok(Sandbox::of_pod(&pod, self.config.port))
     }
 
-    async fn pod(&self, id: &str, reach: Reach<'_>) -> Result<Value, SandboxError> {
-        let pod = self.any_pod(id).await?;
+    async fn pod(&self, id: &str, reach: Reach<'_>) -> Result<(String, Value), SandboxError> {
+        let (namespace, pod) = self.any_pod(id).await?;
         if !reach.reaches(&Sandbox::of_pod(&pod, self.config.port)) {
             return Err(SandboxError::NotFound);
         }
-        Ok(pod)
+        Ok((namespace, pod))
     }
 
-    async fn any_pod(&self, id: &str) -> Result<Value, SandboxError> {
+    async fn any_pod(&self, id: &str) -> Result<(String, Value), SandboxError> {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             return Err(SandboxError::NotFound);
         }
-        let (status, pod) = self
-            .kube
-            .call(Method::GET, &format!("{}/{id}", self.pods_path()), None)
-            .await
-            .map_err(SandboxError::Kubernetes)?;
-        match status {
-            StatusCode::OK if pod["metadata"]["labels"][COMPONENT_LABEL] == COMPONENT => Ok(pod),
-            StatusCode::OK | StatusCode::NOT_FOUND => Err(SandboxError::NotFound),
-            _ => Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                "GET pod {id}: {status} {pod}"
-            ))),
+        for namespace in self.config.namespaces() {
+            let (status, pod) = self
+                .kube
+                .call(
+                    Method::GET,
+                    &format!("{}/{id}", self.pods_path_in(namespace)),
+                    None,
+                )
+                .await
+                .map_err(SandboxError::Kubernetes)?;
+            match status {
+                StatusCode::OK if pod["metadata"]["labels"][COMPONENT_LABEL] == COMPONENT => {
+                    return Ok((namespace.to_string(), pod));
+                }
+                StatusCode::OK | StatusCode::NOT_FOUND => continue,
+                _ => {
+                    return Err(SandboxError::Kubernetes(anyhow::anyhow!(
+                        "GET pod {namespace}/{id}: {status} {pod}"
+                    )));
+                }
+            }
         }
+        Err(SandboxError::NotFound)
     }
 
     /// The output of the sandbox `id`'s container, its first
@@ -1906,6 +2404,92 @@ impl Sandboxes {
     pub async fn log(&self, id: &str, reach: Reach<'_>) -> Result<String, SandboxError> {
         let chunk = self.log_chunk(id, 0, false, reach).await?;
         Ok(String::from_utf8_lossy(&chunk.content).into_owned())
+    }
+
+    /// Captures up to the last `max_bytes` of the sandbox `id`'s container log
+    /// using Kubernetes `tailLines` and a bounded streaming ring buffer so
+    /// arbitrarily large container logs are never buffered wholesale in memory.
+    /// Returns empty bytes when `max_bytes == 0` or the container has not
+    /// started yet.
+    pub async fn log_tail(
+        &self,
+        id: &str,
+        max_bytes: usize,
+        reach: Reach<'_>,
+    ) -> Result<Bytes, SandboxError> {
+        if max_bytes == 0 {
+            return Ok(Bytes::new());
+        }
+        let (namespace, pod) = self.pod(id, reach).await?;
+        let sandbox = Sandbox::of_pod(&pod, self.config.port);
+        if is_pending_unstarted(&pod, &sandbox) {
+            return Ok(Bytes::new());
+        }
+        let container = pod["spec"]["containers"][0]["name"]
+            .as_str()
+            .unwrap_or_default();
+        let tail_lines = (max_bytes / 16).clamp(LOG_TAIL_MIN_LINES, LOG_TAIL_MAX_LINES);
+        let path = format!(
+            "{}/{id}/log?container={container}&tailLines={tail_lines}",
+            self.pods_path_in(&namespace)
+        );
+        let response = self
+            .kube
+            .stream_text(&path)
+            .await
+            .map_err(SandboxError::Kubernetes)?;
+        let status = response.status();
+        match status {
+            StatusCode::OK => {
+                let mut stream = response.bytes_stream();
+                let mut ring = VecDeque::with_capacity(max_bytes.min(256 * 1024));
+                let mut total_read = 0usize;
+                let stream_cap = max_bytes.max(LOG_TAIL_MAX_STREAM_BYTES);
+                while let Some(chunk) = stream.next().await {
+                    let chunk =
+                        chunk.map_err(|err| SandboxError::Kubernetes(anyhow::Error::from(err)))?;
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    let remaining = stream_cap.saturating_sub(total_read);
+                    if remaining == 0 {
+                        break;
+                    }
+                    let slice = if chunk.len() > remaining {
+                        &chunk[..remaining]
+                    } else {
+                        &chunk[..]
+                    };
+                    push_tail_bytes(&mut ring, slice, max_bytes);
+                    total_read = total_read.saturating_add(slice.len());
+                    if total_read >= stream_cap {
+                        break;
+                    }
+                }
+                let (head, tail) = ring.as_slices();
+                let mut out = Vec::with_capacity(ring.len());
+                out.extend_from_slice(head);
+                out.extend_from_slice(tail);
+                Ok(Bytes::from(out))
+            }
+            StatusCode::BAD_REQUEST => {
+                let text = response.text().await.unwrap_or_default();
+                if sandbox.state == SandboxState::Pending || is_waiting_to_start(&text) {
+                    Ok(Bytes::new())
+                } else {
+                    Err(SandboxError::Kubernetes(anyhow::anyhow!(
+                        "GET pod {namespace}/{id} log tail: {status} {text}"
+                    )))
+                }
+            }
+            StatusCode::NOT_FOUND => Err(SandboxError::NotFound),
+            _ => {
+                let text = response.text().await.unwrap_or_default();
+                Err(SandboxError::Kubernetes(anyhow::anyhow!(
+                    "GET pod {namespace}/{id} log tail: {status} {text}"
+                )))
+            }
+        }
     }
 
     /// Snapshot or incremental slice of the sandbox `id`'s container log
@@ -1917,7 +2501,7 @@ impl Sandboxes {
         timestamps: bool,
         reach: Reach<'_>,
     ) -> Result<LogChunk, SandboxError> {
-        let pod = self.pod(id, reach).await?;
+        let (namespace, pod) = self.pod(id, reach).await?;
         let sandbox = Sandbox::of_pod(&pod, self.config.port);
         if is_pending_unstarted(&pod, &sandbox) {
             return Ok(LogChunk {
@@ -1932,7 +2516,7 @@ impl Sandboxes {
             .unwrap_or_default();
         let mut path = format!(
             "{}/{id}/log?container={container}&limitBytes={LOG_LIMIT_BYTES}",
-            self.pods_path()
+            self.pods_path_in(&namespace)
         );
         if timestamps {
             path.push_str("&timestamps=true");
@@ -1955,13 +2539,13 @@ impl Sandboxes {
                     })
                 } else {
                     Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                        "GET pod {id} log: {status} {text}"
+                        "GET pod {namespace}/{id} log: {status} {text}"
                     )))
                 }
             }
             StatusCode::NOT_FOUND => Err(SandboxError::NotFound),
             _ => Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                "GET pod {id} log: {status} {}",
+                "GET pod {namespace}/{id} log: {status} {}",
                 String::from_utf8_lossy(&body)
             ))),
         }
@@ -1987,7 +2571,7 @@ impl Sandboxes {
             ),
             None => None,
         };
-        let pod = self.pod(id, reach).await?;
+        let (namespace, pod) = self.pod(id, reach).await?;
         let sandbox = Sandbox::of_pod(&pod, self.config.port);
         if is_pending_unstarted(&pod, &sandbox) {
             return Err(SandboxError::NotStarted(sandbox.state));
@@ -1997,7 +2581,7 @@ impl Sandboxes {
             .unwrap_or_default();
         let mut path = format!(
             "{}/{id}/log?container={container}&follow=true",
-            self.pods_path()
+            self.pods_path_in(&namespace)
         );
         if options.timestamps {
             path.push_str("&timestamps=true");
@@ -2020,7 +2604,7 @@ impl Sandboxes {
                     Err(SandboxError::NotStarted(sandbox.state))
                 } else {
                     Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                        "GET pod {id} log stream: {status} {text}"
+                        "GET pod {namespace}/{id} log stream: {status} {text}"
                     )))
                 }
             }
@@ -2028,7 +2612,7 @@ impl Sandboxes {
             _ => {
                 let text = response.text().await.unwrap_or_default();
                 Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                    "GET pod {id} log stream: {status} {text}"
+                    "GET pod {namespace}/{id} log stream: {status} {text}"
                 )))
             }
         }
@@ -2038,42 +2622,53 @@ impl Sandboxes {
     /// stays a while and its caller must tell this from an eviction. A pod
     /// that cannot be marked is deleted all the same.
     pub async fn delete(&self, id: &str, reach: Reach<'_>) -> Result<(), SandboxError> {
-        self.pod(id, reach).await?;
+        let (namespace, _) = self.pod(id, reach).await?;
         let patch =
             json!({"metadata": {"annotations": {CANCELLED_ANNOTATION: Utc::now().to_rfc3339()}}});
         match self
             .kube
             .call(
                 Method::PATCH,
-                &format!("{}/{id}", self.pods_path()),
+                &format!("{}/{id}", self.pods_path_in(&namespace)),
                 Some(("application/merge-patch+json", patch)),
             )
             .await
         {
             Ok((status, _)) if status.is_success() || status == StatusCode::NOT_FOUND => {}
-            Ok((status, body)) => warn!("sandbox {id}: marking it cancelled: {status} {body}"),
-            Err(e) => warn!("sandbox {id}: marking it cancelled: {e:#}"),
+            Ok((status, body)) => {
+                warn!("sandbox {namespace}/{id}: marking it cancelled: {status} {body}")
+            }
+            Err(e) => warn!("sandbox {namespace}/{id}: marking it cancelled: {e:#}"),
         }
-        self.remove(id).await
+        self.remove_in(&namespace, id).await
     }
 
     /// Deletes the pod `id`, only if it is a sandbox, and cleans up its
     /// deterministic ephemeral secret if one existed.
     async fn remove(&self, id: &str) -> Result<(), SandboxError> {
-        self.any_pod(id).await?;
+        let (namespace, _) = self.any_pod(id).await?;
+        self.remove_in(&namespace, id).await
+    }
+
+    async fn remove_in(&self, namespace: &str, id: &str) -> Result<(), SandboxError> {
         let (status, body) = self
             .kube
-            .call(Method::DELETE, &format!("{}/{id}", self.pods_path()), None)
+            .call(
+                Method::DELETE,
+                &format!("{}/{id}", self.pods_path_in(namespace)),
+                None,
+            )
             .await
             .map_err(SandboxError::Kubernetes)?;
         match status {
             StatusCode::OK | StatusCode::ACCEPTED => {
-                self.delete_secret_best_effort(&secret_name_for(id)).await;
+                self.delete_secret_best_effort(namespace, &secret_name_for(id))
+                    .await;
                 Ok(())
             }
             StatusCode::NOT_FOUND => Err(SandboxError::NotFound),
             _ => Err(SandboxError::Kubernetes(anyhow::anyhow!(
-                "DELETE pod {id}: {status} {body}"
+                "DELETE pod {namespace}/{id}: {status} {body}"
             ))),
         }
     }
@@ -2090,6 +2685,25 @@ fn is_waiting_to_start(body: &str) -> bool {
     lower.contains("waiting to start")
         || lower.contains("containercreating")
         || lower.contains("podinitializing")
+}
+
+fn push_tail_bytes(buf: &mut VecDeque<u8>, chunk: &[u8], max_bytes: usize) {
+    if max_bytes == 0 || chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        buf.clear();
+        buf.extend(&chunk[chunk.len() - max_bytes..]);
+        return;
+    }
+    let overflow = buf
+        .len()
+        .saturating_add(chunk.len())
+        .saturating_sub(max_bytes);
+    if overflow > 0 {
+        buf.drain(..overflow);
+    }
+    buf.extend(chunk);
 }
 
 fn slice_log(body: Bytes, offset: u64, limit_bytes: u64, state: SandboxState) -> LogChunk {
@@ -3679,6 +4293,97 @@ mod tests {
         assert!(!last.contains_key("limitBytes"));
     }
 
+    #[tokio::test]
+    async fn log_tail_uses_tail_lines_and_streams_bounded_tail() {
+        use axum::body::Body;
+        use axum::extract::{Path as UrlPath, Query};
+        use axum::routing::get;
+        use axum::Router;
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let pod_state = Arc::new(Mutex::new(json!({
+            "metadata": {
+                "name": "ferris-sandbox-tail",
+                "labels": {"app.kubernetes.io/component": "agent-sandbox", "ferrisrbe.dev/run": "run-tail"},
+                "annotations": {"ferrisrbe.dev/owner": "github-ci:acme", "ferrisrbe.dev/job": "test", "ferrisrbe.dev/ref": "main"}
+            },
+            "spec": {"containers": [{"name": "runner"}]},
+            "status": {
+                "phase": "Failed",
+                "containerStatuses": [{"name": "runner", "state": {"terminated": {"exitCode": 1}}}]
+            }
+        })));
+        let seen_queries = Arc::new(Mutex::new(Vec::<HashMap<String, String>>::new()));
+
+        let pod_for_get = pod_state.clone();
+        let queries_for_log = seen_queries.clone();
+        let app = Router::new()
+            .route(
+                "/api/v1/namespaces/gitlab/pods/{name}",
+                get(move |UrlPath(_name): UrlPath<String>| {
+                    let pod = pod_for_get.clone();
+                    async move { axum::Json(pod.lock().unwrap().clone()) }
+                }),
+            )
+            .route(
+                "/api/v1/namespaces/gitlab/pods/{name}/log",
+                get(move |Query(params): Query<HashMap<String, String>>| {
+                    let queries = queries_for_log.clone();
+                    async move {
+                        queries.lock().unwrap().push(params);
+                        let stream = futures::stream::iter([
+                            Ok::<Bytes, std::io::Error>(Bytes::from("0123456789".repeat(3))),
+                            Ok(Bytes::from("abcdefghij")),
+                            Ok(Bytes::from("KLMNOPQRST")),
+                        ]);
+                        (axum::http::StatusCode::OK, Body::from_stream(stream))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "token").unwrap();
+        let sandboxes = Sandboxes::new(
+            SandboxConfig {
+                namespace: "gitlab".into(),
+                template: PathBuf::new(),
+                max: 4,
+                default_ttl: Duration::from_secs(3600),
+                max_ttl: Duration::from_secs(4 * 3600),
+                port: 4096,
+                run_retention: Duration::from_secs(600),
+                open: false,
+                pools: BTreeMap::new(),
+                quotas: SandboxQuotas::default(),
+            },
+            Kube::at(base, token),
+        );
+
+        let tail = sandboxes
+            .log_tail("ferris-sandbox-tail", 15, Reach::Everyone)
+            .await
+            .unwrap();
+        assert_eq!(tail, Bytes::from_static(b"fghijKLMNOPQRST"));
+
+        let empty = sandboxes
+            .log_tail("ferris-sandbox-tail", 0, Reach::Everyone)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        let queries = seen_queries.lock().unwrap();
+        assert_eq!(queries.len(), 1);
+        let params = &queries[0];
+        assert_eq!(params.get("container").map(String::as_str), Some("runner"));
+        assert_eq!(params.get("tailLines").map(String::as_str), Some("64"));
+        assert!(!params.contains_key("tailBytes"));
+    }
+
     #[test]
     fn user_env_and_secrets_validate_names_collisions_limits_and_blocklist() {
         let mut req = request();
@@ -3978,5 +4683,273 @@ mod tests {
         assert!(
             text.contains(r#"rbe_sandboxes_active{mode="agent",pool="none",state="pending"} 1"#)
         );
+    }
+
+    #[test]
+    fn pool_validation_rejects_bad_namespace_zero_isolated_quota_and_blank_images() {
+        let bad_ns = SandboxPool {
+            namespace: Some("Upper_Case".into()),
+            ..Default::default()
+        };
+        assert!(bad_ns.validate("oss-ci").is_err());
+
+        let bad_quota = SandboxPool {
+            isolated_quota: Some(0),
+            ..Default::default()
+        };
+        assert!(bad_quota.validate("oss-ci").is_err());
+
+        let bad_img = SandboxPool {
+            allowed_images: vec!["ghcr.io/ferrisbuild/runner bad".into()],
+            ..Default::default()
+        };
+        assert!(bad_img.validate("oss-ci").is_err());
+
+        let bad_tpl = SandboxPool {
+            template: Some(PathBuf::new()),
+            ..Default::default()
+        };
+        assert!(bad_tpl.validate("oss-ci").is_err());
+
+        let good = SandboxPool {
+            namespace: Some("ferris-oss-ci".into()),
+            template: Some(PathBuf::from("/etc/ferris/oss-ci-pod.json")),
+            allowed_images: vec!["ghcr.io/ferrisbuild/ferris-ci-runner@sha256:abc".into()],
+            isolated_quota: Some(12),
+            ..Default::default()
+        };
+        good.validate("oss-github-ci").unwrap();
+    }
+
+    #[tokio::test]
+    async fn create_internal_isolates_namespace_quota_and_mounts_files_outside_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let oss_template = dir.path().join("oss-ci-pod.json");
+        std::fs::write(
+            &oss_template,
+            serde_json::to_vec(&json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"labels": {"app": "ferris-oss-ci"}},
+                "spec": {
+                    "containers": [{
+                        "name": "ci",
+                        "image": "ghcr.io/ferrisbuild/default@sha256:000",
+                        "args": ["/usr/local/bin/entrypoint"]
+                    }]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let allowed_img = "ghcr.io/ferrisbuild/ferris-ci-runner@sha256:deadbeef";
+        let pools = BTreeMap::from([
+            ("default".into(), SandboxPool::default()),
+            (
+                "oss-github-ci".into(),
+                SandboxPool {
+                    namespace: Some("ferris-oss-ci".into()),
+                    template: Some(oss_template),
+                    allowed_images: vec![allowed_img.into()],
+                    isolated_quota: Some(2),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let (sandboxes, pods) = fake::sandboxes_with_pools(dir.path(), 1, false, pools).await;
+
+        let internal_run = |run_id: &str| {
+            let mut req = fake::request(run_id);
+            req.command = Some(vec!["/usr/local/bin/ferris-ci-entrypoint".into()]);
+            req.pool = Some("oss-github-ci".into());
+            req.env.insert("BAZEL_VERSION".into(), "8.2.1".into());
+            req
+        };
+
+        let bad_img_opts = InternalCreateOptions {
+            image: Some("docker.io/evil/image:latest".into()),
+            ..Default::default()
+        };
+        assert!(matches!(
+            sandboxes
+                .create_internal(
+                    &internal_run("oss-bad-img"),
+                    "github-ci",
+                    true,
+                    None,
+                    &bad_img_opts
+                )
+                .await,
+            Err(SandboxError::Forbidden(_))
+        ));
+
+        let pod_managed_opts = InternalCreateOptions {
+            system_env: BTreeMap::from([("JOB_NAME".into(), "dup".into())]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            sandboxes
+                .create_internal(
+                    &internal_run("oss-dup-env"),
+                    "github-ci",
+                    true,
+                    None,
+                    &pod_managed_opts
+                )
+                .await,
+            Err(SandboxError::Invalid(_))
+        ));
+
+        let mut bad_file_opts = InternalCreateOptions::default();
+        bad_file_opts
+            .mounted_files
+            .insert("../escape".into(), "{}".into());
+        assert!(matches!(
+            sandboxes
+                .create_internal(
+                    &internal_run("oss-bad-file"),
+                    "github-ci",
+                    true,
+                    None,
+                    &bad_file_opts
+                )
+                .await,
+            Err(SandboxError::Invalid(_))
+        ));
+
+        let mut oversized_file_opts = InternalCreateOptions::default();
+        oversized_file_opts
+            .mounted_files
+            .insert("steps.json".into(), "x".repeat(MAX_MOUNTED_FILE_BYTES + 1));
+        assert!(matches!(
+            sandboxes
+                .create_internal(
+                    &internal_run("oss-big-file"),
+                    "github-ci",
+                    true,
+                    None,
+                    &oversized_file_opts
+                )
+                .await,
+            Err(SandboxError::Invalid(_))
+        ));
+
+        let opts = InternalCreateOptions {
+            image: Some(allowed_img.into()),
+            system_env: BTreeMap::from([("FERRIS_COMMIT_SHA".into(), "abc123".into())]),
+            system_secrets: BTreeMap::from([("FERRIS_CI_TOKEN".into(), "ferris_ci_v1.tok".into())]),
+            mounted_files: BTreeMap::from([(
+                "steps.json".into(),
+                r#"[{"run":"bazel test //..."}]"#.into(),
+            )]),
+            mount_dir: None,
+        };
+
+        let oss1 = sandboxes
+            .create_internal(&internal_run("oss-1"), "github-ci", true, None, &opts)
+            .await
+            .unwrap();
+        let oss2 = sandboxes
+            .create_internal(&internal_run("oss-2"), "github-ci", true, None, &opts)
+            .await
+            .unwrap();
+        assert_eq!(oss1.namespace.as_deref(), Some("ferris-oss-ci"));
+        assert_eq!(oss2.namespace.as_deref(), Some("ferris-oss-ci"));
+
+        assert!(matches!(
+            sandboxes
+                .create_internal(&internal_run("oss-3"), "github-ci", true, None, &opts)
+                .await,
+            Err(SandboxError::Full(QuotaExceeded {
+                scope: QuotaScope::Pool,
+                limit: 2,
+                ..
+            }))
+        ));
+
+        let internal_agent = sandboxes
+            .create(&fake::request("internal-1"), "keycloak:coder", false, None)
+            .await
+            .unwrap();
+        assert_eq!(internal_agent.namespace.as_deref(), Some("gitlab"));
+
+        assert!(matches!(
+            sandboxes
+                .create(&fake::request("internal-2"), "keycloak:coder", false, None)
+                .await,
+            Err(SandboxError::Full(QuotaExceeded {
+                scope: QuotaScope::Global,
+                limit: 1,
+                ..
+            }))
+        ));
+
+        let stored_pods = pods.0.lock().unwrap().clone();
+        let oss_pod = stored_pods
+            .iter()
+            .find(|p| p["metadata"]["name"] == oss1.id.as_str())
+            .unwrap();
+        assert_eq!(oss_pod["metadata"]["namespace"], "ferris-oss-ci");
+        assert_eq!(oss_pod["spec"]["containers"][0]["image"], allowed_img);
+        let env_names: Vec<&str> = oss_pod["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(env_names.contains(&"FERRIS_CI_TOKEN"));
+        assert!(env_names.contains(&"FERRIS_COMMIT_SHA"));
+        assert!(env_names.contains(&"BAZEL_VERSION"));
+        assert!(!env_names.iter().any(|name| name.contains("steps.json")));
+
+        let mounts = oss_pod["spec"]["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap();
+        assert!(mounts.iter().any(|m| {
+            m["name"] == MOUNTED_FILES_VOLUME_NAME
+                && m["mountPath"] == DEFAULT_MOUNTED_FILES_DIR
+                && m["readOnly"] == true
+        }));
+        let volumes = oss_pod["spec"]["volumes"].as_array().unwrap();
+        assert!(volumes.iter().any(|v| {
+            v["name"] == MOUNTED_FILES_VOLUME_NAME
+                && v["secret"]["secretName"] == secret_name_for(&oss1.id)
+                && v["secret"]["defaultMode"] == MOUNTED_FILES_MODE
+                && v["secret"]["items"]
+                    == json!([{"key": "file--steps.json", "path": "steps.json"}])
+        }));
+
+        let stored_secrets = pods.2.lock().unwrap().clone();
+        let oss_secret = stored_secrets
+            .iter()
+            .find(|s| s["metadata"]["name"] == secret_name_for(&oss1.id))
+            .unwrap();
+        assert_eq!(oss_secret["metadata"]["namespace"], "ferris-oss-ci");
+        assert_eq!(
+            oss_secret["stringData"]["FERRIS_CI_TOKEN"],
+            "ferris_ci_v1.tok"
+        );
+        assert_eq!(
+            oss_secret["stringData"]["file--steps.json"],
+            r#"[{"run":"bazel test //..."}]"#
+        );
+        assert!(oss_secret["metadata"]["ownerReferences"].is_array());
+
+        let fetched = sandboxes.get(&oss1.id, Reach::Everyone).await.unwrap();
+        assert_eq!(fetched.namespace.as_deref(), Some("ferris-oss-ci"));
+        let all_listed = sandboxes.list(None, None, Reach::Everyone).await.unwrap();
+        assert_eq!(all_listed.len(), 3);
+        let oss_only = sandboxes
+            .list(None, Some("oss-github-ci"), Reach::Everyone)
+            .await
+            .unwrap();
+        assert_eq!(oss_only.len(), 2);
+
+        sandboxes.delete(&oss1.id, Reach::Everyone).await.unwrap();
+        assert!(matches!(
+            sandboxes.get(&oss1.id, Reach::Everyone).await,
+            Err(SandboxError::NotFound)
+        ));
     }
 }

@@ -1,5 +1,7 @@
 load("@aspect_bazel_lib//lib:tar.bzl", "tar")
 load("@aspect_bazel_lib//lib:transitions.bzl", "platform_transition_filegroup")
+load("@aspect_rules_py//py:defs.bzl", "py_binary", "py_test")
+load("@rules_distroless//distroless:defs.bzl", "cacerts", "group", "home", "passwd")
 load("@rules_oci//oci:defs.bzl", "oci_image", "oci_image_index", "oci_load", "oci_push")
 load(":release.bzl", "release_filegroup")
 
@@ -407,4 +409,182 @@ oci_push(
     image = ":runner-client.image.multiplatform.release",
     repository = "ghcr.io/ferrisbuild/ferris-runner-client",
     tags = ["manual"],
+)
+
+platform_transition_filegroup(
+    name = "ferris-cli.arm64",
+    srcs = ["//:ferris-cli"],
+    target_platform = "//platforms:linux_arm64",
+)
+
+platform_transition_filegroup(
+    name = "ci-runner.arm64.apt.raw",
+    srcs = ["@rbe_ci_runner_apt//:flat"],
+    target_platform = "//platforms:linux_arm64",
+)
+
+py_binary(
+    name = "usrmerge_tar",
+    srcs = ["usrmerge_tar.py"],
+    main = "usrmerge_tar.py",
+)
+
+genrule(
+    name = "ci-runner.arm64.apt.layer",
+    srcs = [":ci-runner.arm64.apt.raw"],
+    outs = ["ci-runner.arm64.apt.tar"],
+    cmd = "$(location :usrmerge_tar) $< $@",
+    tools = [":usrmerge_tar"],
+)
+
+platform_transition_filegroup(
+    name = "ci-runner.arm64.ca_deb",
+    srcs = ["@rbe_ci_runner_apt//ca-certificates/arm64:data"],
+    target_platform = "//platforms:linux_arm64",
+)
+
+cacerts(
+    name = "ci-runner.arm64.cacerts",
+    package = ":ci-runner.arm64.ca_deb",
+)
+
+passwd(
+    name = "ci-runner.passwd",
+    entries = [
+        dict(
+            gid = 0,
+            home = "/root",
+            shell = "/bin/bash",
+            uid = 0,
+            username = "root",
+        ),
+        dict(
+            gid = 65534,
+            home = "/nonexistent",
+            shell = "/usr/sbin/nologin",
+            uid = 65534,
+            username = "nobody",
+        ),
+        dict(
+            gid = 1001,
+            home = "/home/runner",
+            shell = "/bin/bash",
+            uid = 1001,
+            username = "runner",
+        ),
+    ],
+)
+
+group(
+    name = "ci-runner.group",
+    entries = [
+        dict(
+            gid = 0,
+            name = "root",
+        ),
+        dict(
+            gid = 65534,
+            name = "nogroup",
+        ),
+        dict(
+            gid = 1001,
+            name = "runner",
+        ),
+    ],
+)
+
+home(
+    name = "ci-runner.home",
+    dirs = [
+        dict(
+            gid = 1001,
+            home = "/home/runner",
+            mode = "0755",
+            uid = 1001,
+        ),
+        dict(
+            gid = 1001,
+            home = "/workspace",
+            mode = "0755",
+            uid = 1001,
+        ),
+    ],
+)
+
+tar(
+    name = "ci-runner.arm64.layer",
+    srcs = [
+        ":ci-runner-entrypoint.sh",
+        ":ferris-cli.arm64",
+        "@rbe_bazelisk_linux_arm64//file",
+    ],
+    mtree = [
+        "./usr/local/bin/ferris-cli type=file mode=0755 content=$(execpath :ferris-cli.arm64)",
+        "./usr/local/bin/bazelisk type=file mode=0755 content=$(execpath @rbe_bazelisk_linux_arm64//file)",
+        "./usr/local/bin/bazel type=link mode=0777 link=bazelisk",
+        "./usr/local/bin/ferris-ci-entrypoint type=file mode=0755 content=$(execpath :ci-runner-entrypoint.sh)",
+    ],
+)
+
+oci_image(
+    name = "ci-runner.arm64.image",
+    base = "@rbe_debian_bookworm_slim_linux_arm64_v8",
+    created = ":timestamp_file",
+    entrypoint = ["/usr/local/bin/ferris-ci-entrypoint"],
+    env = {
+        "CURL_CA_BUNDLE": "/etc/ssl/certs/ca-certificates.crt",
+        "GIT_SSL_CAINFO": "/etc/ssl/certs/ca-certificates.crt",
+        "HOME": "/home/runner",
+        "LANG": "C.UTF-8",
+        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "REQUESTS_CA_BUNDLE": "/etc/ssl/certs/ca-certificates.crt",
+        "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
+    },
+    tars = [
+        ":ci-runner.arm64.apt.layer",
+        ":ci-runner.arm64.cacerts",
+        ":ci-runner.passwd",
+        ":ci-runner.group",
+        ":ci-runner.home",
+        ":ci-runner.arm64.layer",
+    ],
+    user = "1001:1001",
+    visibility = ["//visibility:public"],
+    workdir = "/workspace",
+)
+
+alias(
+    name = "ci-runner",
+    actual = ":ci-runner.arm64.image",
+    visibility = ["//visibility:public"],
+)
+
+oci_load(
+    name = "ci-runner.arm64.image.load",
+    image = ":ci-runner.arm64.image",
+    repo_tags = ["ghcr.io/ferrisbuild/ferris-ci-runner:latest"],
+    visibility = ["//visibility:public"],
+)
+
+release_filegroup(
+    name = "ci-runner.arm64.image.release",
+    srcs = [":ci-runner.arm64.image"],
+    tags = ["manual"],
+    target_platform = "//platforms:linux_arm64",
+    visibility = ["//visibility:public"],
+)
+
+oci_push(
+    name = "ci-runner.image.push",
+    image = ":ci-runner.arm64.image.release",
+    repository = "ghcr.io/ferrisbuild/ferris-ci-runner",
+    tags = ["manual"],
+)
+
+py_test(
+    name = "ci_runner_entrypoint_test",
+    srcs = ["ci_runner_entrypoint_test.py"],
+    args = ["$(location :ci-runner-entrypoint.sh)"],
+    data = [":ci-runner-entrypoint.sh"],
+    main = "ci_runner_entrypoint_test.py",
 )

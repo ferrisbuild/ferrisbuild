@@ -1,10 +1,30 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { ArrowLeftIcon, LogInIcon, SearchXIcon } from "lucide-react";
+import {
+  ArrowLeftIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  ChevronsUpDownIcon,
+  LogInIcon,
+  SearchIcon,
+  SearchXIcon,
+} from "lucide-react";
 import { isAnonymousPublic, login, signsIn } from "@/auth/oidc";
 import { useLiveBuild, useLiveBuilds } from "@/hooks/useLive";
-import StatusBadge, { buildStatus } from "@/components/StatusBadge";
-import { BuildOrigin, invocationTitle } from "@/components/BuildMeta";
+import StatusBadge, {
+  buildStatus,
+  isProbeBuild,
+} from "@/components/StatusBadge";
+import {
+  CiJobBanner,
+  isCiJobFailure,
+  useCiJobs,
+} from "@/components/CiJobBanner";
+import {
+  BuildOrigin,
+  invocationTitle,
+  isNativeCiRunId,
+} from "@/components/BuildMeta";
 import {
   cacheHitRatio,
   formatDuration,
@@ -14,6 +34,7 @@ import {
 import type { BuildSummary } from "@/types";
 import { Button } from "@/shadcn/ui/button";
 import { Card, CardContent } from "@/shadcn/ui/card";
+import { Input } from "@/shadcn/ui/input";
 import { Skeleton } from "@/shadcn/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/shadcn/ui/tabs";
 import InputsTab, { useBuildInputs } from "./build/InputsTab";
@@ -78,6 +99,8 @@ function Header({
   backSearch: string;
 }) {
   const live = build.status === "in_progress";
+  const probe = isProbeBuild(build);
+  const title = invocationTitle(build);
   const now = useNow(live);
   return (
     <div className="space-y-4">
@@ -94,8 +117,8 @@ function Header({
               </Link>
             </Button>
             <StatusBadge status={buildStatus(build)} />
-            <h2 className="truncate text-xl font-semibold">
-              {invocationTitle(build)}
+            <h2 className="truncate text-xl font-semibold" title={title}>
+              {title}
             </h2>
             {build.metadata?.GRAPH_WORKSPACE && (
               <span className="rounded-md border px-2 py-1 font-mono text-xs text-muted-foreground">
@@ -135,7 +158,7 @@ function Header({
           <Metric
             label="Failed actions"
             value={build.failed_actions.toLocaleString()}
-            tone={build.failed_actions > 0 ? "destructive" : undefined}
+            tone={!probe && build.failed_actions > 0 ? "destructive" : undefined}
           />
           <Metric label="Targets" value={targetCount.toLocaleString()} />
         </CardContent>
@@ -170,7 +193,11 @@ function SiblingInvocationResults({
   build: BuildSummary;
   search: string;
 }) {
-  const { builds: siblings } = useLiveBuilds(50, undefined, {
+  const {
+    builds: siblings,
+    total,
+    loading,
+  } = useLiveBuilds(100, undefined, {
     tenant: build.tenant,
     commit: build.metadata?.COMMIT_SHA,
     job: build.metadata?.JOB_NAME,
@@ -178,43 +205,255 @@ function SiblingInvocationResults({
     attempt: build.metadata?.GITHUB_RUN_ATTEMPT,
     follow: true,
   });
-  if (siblings.length < 2) return null;
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setOpen(false);
+    setQuery("");
+  }, [build.invocation_id]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        containerRef.current &&
+        !containerRef.current.contains(event.target as Node)
+      ) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", handlePointerDown);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handlePointerDown);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  const siblingTotal = Math.max(total, siblings.length);
+  const currentIndex = siblings.findIndex(
+    (sibling) => sibling.invocation_id === build.invocation_id,
+  );
+  const prev = currentIndex > 0 ? siblings[currentIndex - 1] : undefined;
+  const next =
+    currentIndex >= 0 && currentIndex + 1 < siblings.length
+      ? siblings[currentIndex + 1]
+      : undefined;
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return siblings;
+    return siblings.filter((sibling) => {
+      const title = invocationTitle(sibling).toLowerCase();
+      const workspace = (sibling.metadata?.GRAPH_WORKSPACE ?? "").toLowerCase();
+      const status = buildStatus(sibling).toLowerCase();
+      return (
+        title.includes(q) ||
+        workspace.includes(q) ||
+        status.includes(q) ||
+        sibling.invocation_id.toLowerCase().includes(q)
+      );
+    });
+  }, [siblings, query]);
+
+  const linkTo = (invocationId: string) => ({
+    pathname: `/builds/${encodeURIComponent(invocationId)}`,
+    search,
+  });
+
   return (
-    <Card className="py-0">
-      <CardContent className="space-y-3 px-5 py-4">
-        <p className="text-sm font-medium">
-          {siblings.length} invocations for this job. Choose another without
-          losing the run or attempt filters.
-        </p>
-        <div className="flex flex-wrap gap-2">
-          {siblings.map((sibling) => (
-            <Link
-              key={sibling.invocation_id}
-              to={{
-                pathname: `/builds/${encodeURIComponent(sibling.invocation_id)}`,
-                search,
-              }}
-              className={`rounded-md border px-3 py-2 text-sm hover:bg-accent ${
-                sibling.invocation_id === build.invocation_id ? "bg-accent" : ""
-              }`}
-            >
-              <span className="mr-2 inline-flex items-center gap-2">
-                <StatusBadge status={buildStatus(sibling)} />
-                <span>{invocationTitle(sibling)}</span>
+    <div
+      ref={containerRef}
+      data-testid="sibling-invocations-bar"
+      className="relative flex min-h-11 items-center justify-between gap-3 rounded-xl border bg-card px-4 py-2 text-sm"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        {loading && siblings.length === 0 ? (
+          <Skeleton className="h-4 w-48" />
+        ) : siblingTotal <= 1 ? (
+          <span className="truncate text-xs text-muted-foreground">
+            1 invocation in{" "}
+            <span className="font-medium text-foreground">
+              {build.metadata?.JOB_NAME}
+            </span>
+          </span>
+        ) : (
+          <>
+            {currentIndex >= 0 ? (
+              <span className="shrink-0 font-medium tabular-nums">
+                {currentIndex + 1} / {siblingTotal}
               </span>
-              {sibling.metadata?.GRAPH_WORKSPACE && (
-                <code className="mr-2 text-xs">
-                  {sibling.metadata.GRAPH_WORKSPACE}
-                </code>
-              )}
-              <code className="text-xs text-muted-foreground">
-                {sibling.invocation_id.slice(0, 8)}
-              </code>
-            </Link>
-          ))}
+            ) : (
+              <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+                Not in latest {siblings.length} of {siblingTotal}
+              </span>
+            )}
+            <span
+              className="hidden truncate text-xs text-muted-foreground sm:inline"
+              title={build.metadata?.JOB_NAME}
+            >
+              {build.metadata?.JOB_NAME}
+            </span>
+          </>
+        )}
+      </div>
+
+      {siblings.length >= 2 && (
+        <div className="flex shrink-0 items-center gap-1.5">
+          {prev ? (
+            <Button variant="outline" size="icon-sm" asChild>
+              <Link
+                to={linkTo(prev.invocation_id)}
+                aria-label="Previous invocation"
+                title={`Previous: ${invocationTitle(prev)} (${prev.invocation_id.slice(0, 8)})`}
+              >
+                <ChevronLeftIcon className="size-4" />
+                <span className="sr-only">{prev.invocation_id.slice(0, 8)}</span>
+              </Link>
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              size="icon-sm"
+              disabled
+              aria-label="Previous invocation"
+            >
+              <ChevronLeftIcon className="size-4" />
+            </Button>
+          )}
+          {next ? (
+            <Button variant="outline" size="icon-sm" asChild>
+              <Link
+                to={linkTo(next.invocation_id)}
+                aria-label="Next invocation"
+                title={`Next: ${invocationTitle(next)} (${next.invocation_id.slice(0, 8)})`}
+              >
+                <ChevronRightIcon className="size-4" />
+                <span className="sr-only">{next.invocation_id.slice(0, 8)}</span>
+              </Link>
+            </Button>
+          ) : (
+            <Button
+              variant="outline"
+              size="icon-sm"
+              disabled
+              aria-label="Next invocation"
+            >
+              <ChevronRightIcon className="size-4" />
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            aria-expanded={open}
+            aria-haspopup="dialog"
+            onClick={() => setOpen((value) => !value)}
+          >
+            Jump
+            <ChevronsUpDownIcon className="size-3.5 text-muted-foreground" />
+          </Button>
         </div>
-      </CardContent>
-    </Card>
+      )}
+
+      {open && siblings.length >= 2 && (
+        <div
+          role="dialog"
+          aria-label="Switch job invocation"
+          className="absolute top-full right-0 z-30 mt-1.5 w-[min(34rem,calc(100vw-2rem))] rounded-xl border bg-popover p-2 text-popover-foreground shadow-lg"
+        >
+          <div className="relative">
+            <SearchIcon className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input
+              type="search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Filter by pattern, workspace, status, or id…"
+              className="h-8 pl-8 text-xs"
+              autoFocus
+            />
+          </div>
+          <div
+            aria-label="Job invocations"
+            className="mt-2 max-h-80 space-y-1 overflow-y-auto"
+          >
+            {filtered.length === 0 ? (
+              <p className="px-3 py-4 text-center text-xs text-muted-foreground">
+                No invocations match &ldquo;{query.trim()}&rdquo;.
+              </p>
+            ) : (
+              filtered.map((sibling) => {
+                const title = invocationTitle(sibling);
+                const active = sibling.invocation_id === build.invocation_id;
+                return (
+                  <Link
+                    key={sibling.invocation_id}
+                    to={linkTo(sibling.invocation_id)}
+                    aria-current={active ? "page" : undefined}
+                    onClick={() => setOpen(false)}
+                    title={title}
+                    className={`flex items-center gap-2 rounded-md px-2.5 py-2 text-xs hover:bg-accent ${
+                      active ? "bg-accent font-medium" : ""
+                    }`}
+                  >
+                    <StatusBadge status={buildStatus(sibling)} />
+                    <span className="min-w-0 flex-1 truncate">{title}</span>
+                    {sibling.metadata?.GRAPH_WORKSPACE && (
+                      <code className="shrink-0 rounded bg-muted px-1 py-0.5 text-[11px] text-muted-foreground">
+                        {sibling.metadata.GRAPH_WORKSPACE}
+                      </code>
+                    )}
+                    <code className="shrink-0 text-[11px] text-muted-foreground">
+                      {sibling.invocation_id.slice(0, 8)}
+                    </code>
+                  </Link>
+                );
+              })
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function NativeCiJobNotice({ build }: { build: BuildSummary }) {
+  const tenant = build.tenant;
+  const runId = build.metadata?.GITHUB_RUN_ID;
+  const attempt = build.metadata?.GITHUB_RUN_ATTEMPT;
+  const jobName = build.metadata?.JOB_NAME;
+  const isNative = Boolean(
+    tenant &&
+      runId &&
+      jobName &&
+      (build.metadata?.FERRIS_CI_SOURCE === "native" || isNativeCiRunId(runId)),
+  );
+  const { jobs } = useCiJobs(
+    {
+      tenant,
+      run_id: runId,
+      attempt,
+      job: jobName,
+    },
+    isNative,
+  );
+  const visible = jobs.filter((job) => isCiJobFailure(job) || job.has_log);
+
+  if (visible.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      {visible.map((job) => (
+        <CiJobBanner
+          key={`${job.run_id}-${job.attempt}-${job.context_hash}`}
+          job={job}
+        />
+      ))}
+    </div>
   );
 }
 
@@ -278,6 +517,7 @@ export default function BuildDetail() {
         backSearch={backParams.toString()}
       />
       <SiblingInvocations build={build} search={params.toString()} />
+      <NativeCiJobNotice build={build} />
       <Tabs
         value={tab}
         onValueChange={(next) =>

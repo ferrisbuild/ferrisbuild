@@ -1373,6 +1373,7 @@ mod tests {
                 readonly: false,
                 issuer: rbe_core::principal::IssuerKind::Primary,
                 worker_pool: rbe_fleet::WorkerPool::default_pool(),
+                native_ci: None,
             });
             request
         };
@@ -2218,6 +2219,7 @@ mod tests {
                 default_branch: true,
             },
             worker_pool: rbe_fleet::WorkerPool::default_pool(),
+            native_ci: None,
         });
         request
     }

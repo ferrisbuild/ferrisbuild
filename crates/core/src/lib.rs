@@ -5,6 +5,7 @@ pub mod exec_path;
 pub mod github_oidc;
 pub mod grpc_credentials;
 pub mod hit_tier;
+pub mod native_ci_token;
 pub mod oidc;
 pub mod output_limits;
 pub mod page;

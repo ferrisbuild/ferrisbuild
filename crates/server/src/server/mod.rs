@@ -62,7 +62,7 @@ use rbe_bes::archive::Archive;
 use rbe_bes::journal::Journal;
 use rbe_bes::{
     with_embedded_ui_config, BesApi, BesConfig, BesService, BesStorage, GitHubStatusService,
-    GraphRemote, GraphStore, GraphStoreConfig, LiveBus,
+    GraphRemote, GraphStore, GraphStoreConfig, LiveBus, NativeCiTenantTarget,
 };
 use rbe_core::env::parsed_or;
 use rbe_kube::Kube;
@@ -861,7 +861,23 @@ impl RbeServer {
                 }
             };
 
-        let auth_state = Arc::new(auth::AuthState::try_from_env()?);
+        let (status_store, status_prefix): (Arc<dyn object_store::ObjectStore>, String) =
+            match cas_tiers.as_ref() {
+                Some((_, remote)) => (remote.store(), remote.prefix().to_string()),
+                None => {
+                    let root = PathBuf::from(&config.cache_dir).join("github-status");
+                    std::fs::create_dir_all(&root)?;
+                    (
+                        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(root)?),
+                        String::new(),
+                    )
+                }
+            };
+        let auth_state = Arc::new(
+            auth::AuthState::try_from_env()?
+                .with_ci_revocation_store(status_store.clone(), status_prefix.clone())
+                .with_metrics(metrics.clone()),
+        );
         let (public_cas_remote, public_cas_unavailable) = match &config.public_cas_s3_bucket {
             Some(bucket) => {
                 match ObjectStoreBackend::s3_from_env(bucket, config.public_cas_s3_prefix.clone()) {
@@ -955,35 +971,32 @@ impl RbeServer {
             .with_role(role.clone());
         info!("BES storage opened at {:?}", bes_config.data_dir);
 
-        let (status_store, status_prefix): (Arc<dyn object_store::ObjectStore>, String) =
-            match cas_tiers.as_ref() {
-                Some((_, remote)) => (remote.store(), remote.prefix().to_string()),
-                None => {
-                    let root = PathBuf::from(&config.cache_dir).join("github-status");
-                    std::fs::create_dir_all(&root)?;
-                    (
-                        Arc::new(object_store::local::LocalFileSystem::new_with_prefix(root)?),
-                        String::new(),
-                    )
-                }
-            };
-        let github_status = Arc::new(GitHubStatusService::from_env(
-            bes_storage.clone(),
-            role.clone(),
-            status_store,
-            status_prefix,
-            {
+        let github_status = Arc::new(
+            GitHubStatusService::from_env(
+                bes_storage.clone(),
+                role.clone(),
+                status_store,
+                status_prefix,
+                {
+                    let auth = auth_state.clone();
+                    Arc::new(move |repository, repository_id| {
+                        auth.github_tenant_for_repository(repository, repository_id)
+                    })
+                },
+                {
+                    let auth = auth_state.clone();
+                    Arc::new(move |tenant| auth.is_tenant_disabled(tenant))
+                },
+                metrics.clone(),
+            )?
+            .with_native_ci_target({
                 let auth = auth_state.clone();
-                Arc::new(move |repository, repository_id| {
-                    auth.github_tenant_for_repository(repository, repository_id)
+                Arc::new(move |tenant| {
+                    auth.github_native_ci_default_branch(tenant)
+                        .map(|default_branch| NativeCiTenantTarget { default_branch })
                 })
-            },
-            {
-                let auth = auth_state.clone();
-                Arc::new(move |tenant| auth.is_tenant_disabled(tenant))
-            },
-            metrics.clone(),
-        )?);
+            }),
+        );
         bes_storage = bes_storage.with_build_observer({
             let service = github_status.clone();
             move |summary| {
@@ -1366,6 +1379,7 @@ impl RbeServer {
             Ok(None) => None,
             Ok(Some(config)) => match Kube::in_cluster() {
                 Ok(kube) => {
+                    nodes::spawn_for_oss_ci(&config, self.role.clone(), self.metrics.clone());
                     let sandboxes = Arc::new(
                         sandbox::Sandboxes::new(config, kube).with_metrics(self.metrics.clone()),
                     );
@@ -1401,11 +1415,35 @@ impl RbeServer {
             bes_api = bes_api.with_blob_store(remote.clone());
         }
         if let Some(sandboxes) = sandboxes {
+            if self.auth_state.native_ci_keys().is_some() {
+                let orchestrator =
+                    rbe_github_ci::NativeCiOrchestrator::new(rbe_github_ci::NativeCiDependencies {
+                        role: self.role.clone(),
+                        github_status: self.github_status.clone(),
+                        sandboxes: sandboxes.clone(),
+                        policy: {
+                            let auth = self.auth_state.clone();
+                            Arc::new(move |tenant: &Tenant| auth.github_native_ci_policy(tenant))
+                        },
+                        tokens: Arc::new(AuthNativeCiTokens(self.auth_state.clone())),
+                        metrics: self.metrics.clone(),
+                    });
+                tokio::spawn(async move { orchestrator.run().await });
+            }
             bes_api = bes_api.with_sandboxes(sandboxes);
         }
+        let ci_jobs_router = rbe_github_ci::api::router(rbe_github_ci::api::CiJobsApiState {
+            store: self.github_status.store().clone(),
+            prefix: self.github_status.prefix().to_string(),
+            disabled: {
+                let auth = self.auth_state.clone();
+                Arc::new(move |tenant: &Tenant| auth.is_tenant_disabled(tenant))
+            },
+        });
         let mut unary = probes::router(metrics.clone(), readiness)
             .merge(rbe_proxy::router(proxy_state))
             .merge(bes_api.unary_router())
+            .merge(ci_jobs_router)
             .merge(rbe_bes::live::router(
                 self.live_bus.clone(),
                 self.worker_registry.clone(),
@@ -1815,6 +1853,32 @@ fn exited(
     Ok(())
 }
 
+struct AuthNativeCiTokens(Arc<auth::AuthState>);
+
+#[async_trait::async_trait]
+impl rbe_github_ci::NativeCiTokenAuthority for AuthNativeCiTokens {
+    fn sign(
+        &self,
+        claims: &rbe_core::native_ci_token::NativeCiTokenClaims,
+    ) -> anyhow::Result<String> {
+        let keys = self
+            .0
+            .native_ci_keys()
+            .ok_or_else(|| anyhow::anyhow!("FERRIS_CI_TOKEN_KEY_FILE is not configured"))?;
+        keys.sign(claims).map_err(Into::into)
+    }
+
+    async fn revoke(&self, jti: &str, exp: u64) -> anyhow::Result<()> {
+        self.0.revoke_native_ci_token(jti, exp).await
+    }
+
+    async fn sweep_expired(&self, now_unix: u64) -> usize {
+        self.0.sweep_expired_native_ci_revocations(now_unix).await
+    }
+
+    fn set_active_jobs(&self, _count: usize) {}
+}
+
 /// Waits up to [`SHUTDOWN_DRAIN_SECS`] for a listener to finish its
 /// in-flight requests; past that the process exits without it.
 async fn drain<E: std::fmt::Display>(name: &str, task: JoinHandle<Result<(), E>>) {
@@ -1859,6 +1923,7 @@ mod tests {
             github_oidc: None,
             github_oidc_path: None,
             public_bes_tenants: Vec::new(),
+            native_ci_keys: None,
         }))
     }
 

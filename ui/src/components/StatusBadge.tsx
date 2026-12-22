@@ -20,6 +20,7 @@ const STATUSES: Record<string, { tone: Tone; label: string }> = {
   in_progress: { tone: "running", label: "In progress" },
   success: { tone: "success", label: "Success" },
   failure: { tone: "failure", label: "Failure" },
+  expected_failure: { tone: "neutral", label: "Failed · expected" },
   probe: { tone: "neutral", label: "Probe" },
   interrupted: { tone: "warning", label: "Interrupted" },
   cached: { tone: "info", label: "Cached" },
@@ -41,6 +42,21 @@ const STATUSES: Record<string, { tone: Tone; label: string }> = {
 /** `FERRIS_PROBE` build metadata: a digest-only or expected-failure validation probe. */
 const PROBE_KEY = "FERRIS_PROBE";
 
+/** Whether a build failed as a `FERRIS_PROBE` expected-failure build. */
+export function isProbeBuild(build: {
+  status: string;
+  metadata?: Record<string, string>;
+}): boolean {
+  return build.status === "failure" && build.metadata?.[PROBE_KEY] !== undefined;
+}
+
+/** The `FERRIS_PROBE` metadata value attached to a build, if any. */
+export function probeReason(build: {
+  metadata?: Record<string, string>;
+}): string | undefined {
+  return build.metadata?.[PROBE_KEY];
+}
+
 /**
  * The status to show for a build: a failed build carrying `FERRIS_PROBE`
  * failed as designed (the server leaves it out of the failures too), so it
@@ -50,14 +66,14 @@ export function buildStatus(build: {
   status: string;
   metadata?: Record<string, string>;
 }): string {
-  return build.status === "failure" && build.metadata?.[PROBE_KEY] !== undefined
-    ? "probe"
-    : build.status;
+  return isProbeBuild(build) ? "probe" : build.status;
 }
 
 const TITLES: Record<string, string> = {
   probe:
     "Failed on purpose: a probe build (FERRIS_PROBE), either a digest pass without execution or validations designed to fail.",
+  expected_failure:
+    "Failed on purpose in a probe build (FERRIS_PROBE).",
 };
 
 export default function StatusBadge({ status }: { status: string }) {

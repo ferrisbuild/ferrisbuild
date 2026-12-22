@@ -10,6 +10,7 @@
 //! takes streams; at shutdown each stream ends with `UNAVAILABLE`, so Bazel
 //! resends its unacknowledged events to the next leader.
 
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,17 +24,23 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::{debug, error, info, warn};
 
 use crate::config::is_invocation_id;
+use crate::github_status::{NATIVE_CI_RUN_ID_MIN, NATIVE_CI_SOURCE_KEY, NATIVE_CI_SOURCE_VALUE};
 use crate::journal::{encode_entry, Entry, Journal, Offer};
 use crate::storage::{prost_timestamp_to_datetime, BesStorage};
+use rbe_core::principal::{NativeCiIdentity, Principal};
 use rbe_core::role::Role;
 use rbe_core::tenant::{request_membership, Membership, Tenant};
-use rbe_proto::build::bazel::build_event_stream::BuildEvent as BazelBuildEvent;
+use rbe_proto::build::bazel::build_event_stream::{
+    build_event::Payload as BazelPayload, build_event_id, BuildEvent as BazelBuildEvent,
+    BuildEventId, BuildMetadata as BazelBuildMetadata,
+};
 use rbe_proto::google::devtools::build::v1::publish_build_event_server::{
     PublishBuildEvent, PublishBuildEventServer,
 };
 use rbe_proto::google::devtools::build::v1::{
-    build_event::Event, OrderedBuildEvent, PublishBuildToolEventStreamRequest,
-    PublishBuildToolEventStreamResponse, PublishLifecycleEventRequest,
+    build_event::Event, BuildEvent as BesBuildEvent, OrderedBuildEvent,
+    PublishBuildToolEventStreamRequest, PublishBuildToolEventStreamResponse,
+    PublishLifecycleEventRequest,
 };
 
 /// Message size limit, in bytes, when `FERRIS_MAX_GRPC_MSG_SIZE` is unset.
@@ -130,6 +137,10 @@ impl PublishBuildEvent for BesService {
     ) -> Result<Response<Self::PublishBuildToolEventStreamStream>, Status> {
         self.role.require_leader()?;
         let tenancy = StreamTenant::new(request_membership(&request), self.tenant_disabled.clone());
+        let native_ci = request
+            .extensions()
+            .get::<Principal>()
+            .and_then(|principal| principal.native_ci.clone());
         let stream = request.into_inner();
         info!("BES PublishBuildToolEventStream started");
 
@@ -141,13 +152,23 @@ impl PublishBuildEvent for BesService {
             Some(journal) => {
                 let flush_every = self.flush_every;
                 tokio::spawn(async move {
-                    journaled(stream, storage, journal, role, flush_every, tenancy, ack_tx).await
+                    journaled(
+                        stream,
+                        storage,
+                        journal,
+                        role,
+                        flush_every,
+                        tenancy,
+                        native_ci,
+                        ack_tx,
+                    )
+                    .await
                 });
             }
             None => {
-                tokio::spawn(
-                    async move { unjournaled(stream, storage, role, tenancy, ack_tx).await },
-                );
+                tokio::spawn(async move {
+                    unjournaled(stream, storage, role, tenancy, native_ci, ack_tx).await
+                });
             }
         }
 
@@ -323,15 +344,111 @@ fn ack_of(event: &OrderedBuildEvent) -> PublishBuildToolEventStreamResponse {
     }
 }
 
+/// Mutates `ordered` in place before `events.jsonl` persistence and journaling:
+///
+/// - For an authenticated `ferris_ci_v1` stream (`Some(ci)`), overwrites
+///   `GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`, `JOB_NAME`, `JOB_NAME_EXPLICIT`,
+///   and `FERRIS_CI_SOURCE=native` on any `BuildMetadata` payload from the
+///   signed token claims.
+/// - For every other stream (`None`), strips `FERRIS_CI_SOURCE` and any
+///   `GITHUB_RUN_ID >= NATIVE_CI_RUN_ID_MIN` so neither `events.jsonl` nor
+///   `summary_from_event_log` after restart/failover ever records spoofed
+///   native CI metadata.
+fn stamp_ordered_event(ordered: &mut OrderedBuildEvent, native_ci: Option<&NativeCiIdentity>) {
+    let Some(bes_event) = ordered.event.as_mut() else {
+        return;
+    };
+    let Some(Event::BazelEvent(any)) = bes_event.event.as_mut() else {
+        return;
+    };
+    if !(any.type_url.ends_with("/build_event_stream.BuildEvent") || any.type_url.is_empty()) {
+        return;
+    }
+    let Ok(mut decoded) = BazelBuildEvent::decode(any.value.as_ref()) else {
+        return;
+    };
+    let Some(BazelPayload::BuildMetadata(meta)) = decoded.payload.as_mut() else {
+        return;
+    };
+    let mutated = match native_ci {
+        Some(ci) => {
+            apply_native_ci_metadata(&mut meta.metadata, ci);
+            true
+        }
+        None => {
+            let removed_source = meta.metadata.remove(NATIVE_CI_SOURCE_KEY).is_some();
+            let spoofed_run_id = meta
+                .metadata
+                .get("GITHUB_RUN_ID")
+                .and_then(|value| value.trim().parse::<u64>().ok())
+                .is_some_and(|id| id >= NATIVE_CI_RUN_ID_MIN);
+            let removed_run_id = if spoofed_run_id {
+                meta.metadata.remove("GITHUB_RUN_ID").is_some()
+            } else {
+                false
+            };
+            removed_source || removed_run_id
+        }
+    };
+    if mutated {
+        any.value = decoded.encode_to_vec();
+    }
+}
+
+fn apply_native_ci_metadata(metadata: &mut HashMap<String, String>, ci: &NativeCiIdentity) {
+    metadata.insert("GITHUB_RUN_ID".to_string(), ci.run_id.to_string());
+    metadata.insert("GITHUB_RUN_ATTEMPT".to_string(), ci.attempt.to_string());
+    metadata.insert("JOB_NAME".to_string(), ci.job_name.clone());
+    metadata.insert("JOB_NAME_EXPLICIT".to_string(), "true".to_string());
+    metadata.insert(
+        NATIVE_CI_SOURCE_KEY.to_string(),
+        NATIVE_CI_SOURCE_VALUE.to_string(),
+    );
+}
+
+/// Builds a synthetic sequence-0 `BuildMetadata` ordered event stamped from a
+/// verified `ferris_ci_v1` identity so streams that omit `BuildMetadata` (for
+/// example `bazel --nobazelrc`) still record authoritative metadata in
+/// `events.jsonl` and the BES journal.
+fn synthetic_native_ci_event(
+    template: &OrderedBuildEvent,
+    ci: &NativeCiIdentity,
+) -> OrderedBuildEvent {
+    let mut metadata = HashMap::new();
+    apply_native_ci_metadata(&mut metadata, ci);
+    let bazel_event = BazelBuildEvent {
+        id: Some(BuildEventId {
+            id: Some(build_event_id::Id::BuildMetadata(
+                build_event_id::BuildMetadataId {},
+            )),
+        }),
+        payload: Some(BazelPayload::BuildMetadata(BazelBuildMetadata { metadata })),
+        ..Default::default()
+    };
+    OrderedBuildEvent {
+        stream_id: template.stream_id.clone(),
+        sequence_number: 0,
+        event: Some(BesBuildEvent {
+            event: Some(Event::BazelEvent(prost_types::Any {
+                type_url: "type.googleapis.com/build_event_stream.BuildEvent".to_string(),
+                value: bazel_event.encode_to_vec(),
+            })),
+            ..Default::default()
+        }),
+    }
+}
+
 /// Applies and acknowledges each event as it arrives: no S3 to wait for.
 async fn unjournaled(
     mut stream: Streaming<PublishBuildToolEventStreamRequest>,
     storage: BesStorage,
     role: Role,
     mut tenancy: StreamTenant,
+    native_ci: Option<NativeCiIdentity>,
     ack_tx: AckSender,
 ) {
     let mut watch = StreamWatch::new(&storage);
+    let mut stamped_invocations = HashSet::new();
     loop {
         let message = tokio::select! {
             () = role.closed() => {
@@ -343,7 +460,7 @@ async fn unjournaled(
                 _ => return watch.ended(),
             },
         };
-        let (event, invocation_id) = match ordered_event(&message) {
+        let (mut event, invocation_id) = match ordered_event(&message) {
             None => continue,
             Some(Ok(parsed)) => parsed,
             Some(Err(status)) => {
@@ -359,6 +476,15 @@ async fn unjournaled(
             return watch.ended();
         }
         watch.saw(&invocation_id, &event);
+        if let Some(ci) = native_ci.as_ref() {
+            if stamped_invocations.insert(invocation_id.clone())
+                && !storage.has_live_state(&invocation_id)
+            {
+                let synthetic = synthetic_native_ci_event(&event, ci);
+                apply_event(&storage, &invocation_id, &synthetic).await;
+            }
+        }
+        stamp_ordered_event(&mut event, native_ci.as_ref());
         apply_event(&storage, &invocation_id, &event).await;
         let _ = ack_tx.send(Ok(ack_of(&event)));
     }
@@ -407,6 +533,7 @@ async fn flush(journal: &Journal, batch: &mut Batch, ack_tx: &AckSender) -> bool
 
 /// Applies each event, journals it and acknowledges it once its segment is
 /// in S3.
+#[allow(clippy::too_many_arguments)]
 async fn journaled(
     mut stream: Streaming<PublishBuildToolEventStreamRequest>,
     storage: BesStorage,
@@ -414,6 +541,7 @@ async fn journaled(
     role: Role,
     flush_every: Duration,
     mut tenancy: StreamTenant,
+    native_ci: Option<NativeCiIdentity>,
     ack_tx: AckSender,
 ) {
     let mut watch = StreamWatch::new(&storage);
@@ -442,7 +570,7 @@ async fn journaled(
                 }
             },
         };
-        let (event, invocation_id) = match ordered_event(&message) {
+        let (mut event, invocation_id) = match ordered_event(&message) {
             None => continue,
             Some(Ok(parsed)) => parsed,
             Some(Err(status)) => {
@@ -460,19 +588,32 @@ async fn journaled(
                 return watch.ended();
             }
         };
+        stamp_ordered_event(&mut event, native_ci.as_ref());
         let mut message = message;
+        message.ordered_build_event = Some(event.clone());
         message.project_id = format!("{JOURNALED_TENANT_PREFIX}{}", tenant.as_str());
+        let preamble = (event.sequence_number == 1)
+            .then(|| {
+                native_ci
+                    .as_ref()
+                    .map(|ci| synthetic_native_ci_event(&event, ci))
+            })
+            .flatten();
         if !batch.is_empty() && batch.invocation_id != invocation_id {
             flush(&journal, &mut batch, &ack_tx).await;
         }
         batch.invocation_id.clone_from(&invocation_id);
 
-        let mut offer = journal.offer(&invocation_id, &event).await;
+        let mut offer = journal
+            .offer_with_preamble(&invocation_id, preamble.as_ref(), &event)
+            .await;
         if offer == Offer::Gap {
             if let Err(e) = journal.fill(&invocation_id).await {
                 warn!("BES journal: reading {} back failed: {}", invocation_id, e);
             }
-            offer = journal.offer(&invocation_id, &event).await;
+            offer = journal
+                .offer_with_preamble(&invocation_id, preamble.as_ref(), &event)
+                .await;
         }
         watch.saw(&invocation_id, &event);
         let finished = matches!(classify(&event), ToolEvent::StreamFinished);
@@ -492,6 +633,14 @@ async fn journaled(
             Offer::Journal => {
                 if let Some(annex) = storage.take_annex(&invocation_id) {
                     encode_entry(&Entry::Annex(annex), &mut batch.body);
+                }
+                if let Some(synthetic) = preamble {
+                    let synthetic_request = PublishBuildToolEventStreamRequest {
+                        ordered_build_event: Some(synthetic),
+                        project_id: message.project_id.clone(),
+                        ..Default::default()
+                    };
+                    encode_entry(&Entry::Event(Box::new(synthetic_request)), &mut batch.body);
                 }
                 encode_entry(&Entry::Event(Box::new(message)), &mut batch.body);
                 batch.first.get_or_insert(event.sequence_number);
@@ -735,5 +884,526 @@ mod tests {
         client.events.send(message(1, None)).unwrap();
         assert_eq!(client.ack().await, 1, "the stream is still open");
         assert_eq!(segments(&store).await, 1);
+    }
+
+    async fn connect_with_principal(service: BesService, principal: Principal) -> Client {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        let intercepted = tonic::service::interceptor::InterceptedService::new(
+            service.into_service(),
+            move |mut req: tonic::Request<()>| {
+                req.extensions_mut().insert(principal.clone());
+                Ok(req)
+            },
+        );
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(intercepted)
+                .serve_with_incoming(incoming),
+        );
+        let mut client = PublishBuildEventClient::connect(format!("http://{address}"))
+            .await
+            .unwrap();
+        let (events, rx) = mpsc::unbounded_channel();
+        let acks = client
+            .publish_build_tool_event_stream(UnboundedReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        Client { events, acks }
+    }
+
+    fn bazel_event_message(
+        sequence_number: i64,
+        project_id: &str,
+        payload: BazelPayload,
+    ) -> PublishBuildToolEventStreamRequest {
+        let bazel = BazelBuildEvent {
+            payload: Some(payload),
+            ..Default::default()
+        };
+        let mut req = message(
+            sequence_number,
+            Some(Event::BazelEvent(prost_types::Any {
+                type_url: "type.googleapis.com/build_event_stream.BuildEvent".to_string(),
+                value: bazel.encode_to_vec(),
+            })),
+        );
+        req.project_id = project_id.to_string();
+        req
+    }
+
+    fn build_metadata_message(
+        sequence_number: i64,
+        project_id: &str,
+        entries: &[(&str, &str)],
+    ) -> PublishBuildToolEventStreamRequest {
+        let metadata = entries
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        bazel_event_message(
+            sequence_number,
+            project_id,
+            BazelPayload::BuildMetadata(BazelBuildMetadata { metadata }),
+        )
+    }
+
+    fn started_message(
+        sequence_number: i64,
+        project_id: &str,
+    ) -> PublishBuildToolEventStreamRequest {
+        bazel_event_message(
+            sequence_number,
+            project_id,
+            BazelPayload::Started(rbe_proto::build::bazel::build_event_stream::BuildStarted {
+                command: "test".to_string(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    fn finished_message(
+        sequence_number: i64,
+        project_id: &str,
+    ) -> PublishBuildToolEventStreamRequest {
+        let mut req = message(
+            sequence_number,
+            Some(Event::ComponentStreamFinished(
+                BuildComponentStreamFinished::default(),
+            )),
+        );
+        req.project_id = project_id.to_string();
+        req
+    }
+
+    #[tokio::test]
+    async fn native_ci_principal_stamps_build_metadata_in_events_jsonl_and_journal_replay() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (storage, journal) = replica(&store, a.path(), "a").await;
+        let service =
+            BesService::new(storage.clone()).with_journal(journal, Duration::from_secs(3600));
+        let tenant = Tenant::parse("gh-acme-repo").unwrap();
+        let principal = Principal {
+            role: rbe_core::principal::Role::Client,
+            name: "github-ci:gh-acme-repo:1000000000000777:buildifier".to_string(),
+            membership: Membership::Of(vec![tenant]),
+            sandboxes: false,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::GitHub {
+                default_branch: true,
+            },
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: Some(NativeCiIdentity {
+                jti: "jti-stamp-1".to_string(),
+                run_id: NATIVE_CI_RUN_ID_MIN + 777,
+                attempt: 2,
+                job_slug: "buildifier".to_string(),
+                job_name: "buildifier".to_string(),
+            }),
+        };
+        let mut client = connect_with_principal(service, principal).await;
+        let sha = "a".repeat(40);
+        client
+            .events
+            .send(started_message(1, "gh-acme-repo"))
+            .unwrap();
+        client
+            .events
+            .send(build_metadata_message(
+                2,
+                "gh-acme-repo",
+                &[
+                    ("GITHUB_RUN_ID", "99"),
+                    ("GITHUB_RUN_ATTEMPT", "1"),
+                    ("JOB_NAME", "spoofed"),
+                    ("JOB_NAME_EXPLICIT", "false"),
+                    (NATIVE_CI_SOURCE_KEY, "spoofed-source"),
+                    ("COMMIT_SHA", &sha),
+                    ("REPO_URL", "https://github.com/acme/repo"),
+                ],
+            ))
+            .unwrap();
+        client
+            .events
+            .send(finished_message(3, "gh-acme-repo"))
+            .unwrap();
+        assert_eq!(
+            (client.ack().await, client.ack().await, client.ack().await),
+            (1, 2, 3)
+        );
+
+        let live = storage.get_build(ID).await.unwrap().unwrap();
+        assert_eq!(
+            live.metadata.get("GITHUB_RUN_ID").map(String::as_str),
+            Some("1000000000000777")
+        );
+        assert_eq!(
+            live.metadata.get("GITHUB_RUN_ATTEMPT").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            live.metadata.get("JOB_NAME").map(String::as_str),
+            Some("buildifier")
+        );
+        assert_eq!(
+            live.metadata.get("JOB_NAME_EXPLICIT").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            live.metadata.get(NATIVE_CI_SOURCE_KEY).map(String::as_str),
+            Some(NATIVE_CI_SOURCE_VALUE)
+        );
+        assert_eq!(
+            live.metadata.get("COMMIT_SHA").map(String::as_str),
+            Some(sha.as_str())
+        );
+
+        let events_jsonl = std::fs::read_to_string(storage.config().events_path(ID)).unwrap();
+        assert!(!events_jsonl.contains("spoofed"));
+        assert!(events_jsonl.contains("1000000000000777"));
+
+        let _ = std::fs::remove_file(storage.config().summary_path(ID));
+        let restarted = BesStorage::new(BesConfig {
+            data_dir: a.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let rebuilt = restarted.get_build(ID).await.unwrap().unwrap();
+        assert_eq!(
+            rebuilt.metadata.get("GITHUB_RUN_ID").map(String::as_str),
+            Some("1000000000000777")
+        );
+        assert_eq!(
+            rebuilt.metadata.get("JOB_NAME").map(String::as_str),
+            Some("buildifier")
+        );
+        assert_eq!(
+            rebuilt
+                .metadata
+                .get(NATIVE_CI_SOURCE_KEY)
+                .map(String::as_str),
+            Some(NATIVE_CI_SOURCE_VALUE)
+        );
+
+        let (follower_storage, follower) = replica(&store, b.path(), "b").await;
+        follower.resume(false).await;
+        assert_eq!(follower.catch_up().await.unwrap(), 3);
+        let replayed = follower_storage.get_build(ID).await.unwrap().unwrap();
+        assert_eq!(
+            replayed.metadata.get("GITHUB_RUN_ID").map(String::as_str),
+            Some("1000000000000777")
+        );
+        assert_eq!(
+            replayed
+                .metadata
+                .get(NATIVE_CI_SOURCE_KEY)
+                .map(String::as_str),
+            Some(NATIVE_CI_SOURCE_VALUE)
+        );
+        assert_eq!(
+            replayed.metadata.get("COMMIT_SHA").map(String::as_str),
+            Some(sha.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn native_ci_nobazelrc_stream_synthesizes_metadata_in_events_jsonl_and_journal_replay() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (storage, journal) = replica(&store, a.path(), "a").await;
+        let service =
+            BesService::new(storage.clone()).with_journal(journal, Duration::from_secs(3600));
+        let tenant = Tenant::parse("gh-acme-repo").unwrap();
+        let principal = Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: "github-ci:gh-acme-repo:1000000000000888:test-linux".to_string(),
+            membership: Membership::Of(vec![tenant]),
+            sandboxes: false,
+            readonly: true,
+            issuer: rbe_core::principal::IssuerKind::GitHub {
+                default_branch: false,
+            },
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: Some(NativeCiIdentity {
+                jti: "jti-nobazelrc-1".to_string(),
+                run_id: NATIVE_CI_RUN_ID_MIN + 888,
+                attempt: 3,
+                job_slug: "test-linux".to_string(),
+                job_name: "test (linux)".to_string(),
+            }),
+        };
+        let mut client = connect_with_principal(service, principal).await;
+        client
+            .events
+            .send(started_message(1, "gh-acme-repo"))
+            .unwrap();
+        client
+            .events
+            .send(finished_message(2, "gh-acme-repo"))
+            .unwrap();
+        assert_eq!((client.ack().await, client.ack().await), (1, 2));
+
+        let live = storage.get_build(ID).await.unwrap().unwrap();
+        assert_eq!(live.tenant, "gh-acme-repo");
+        assert_eq!(
+            live.metadata.get("GITHUB_RUN_ID").map(String::as_str),
+            Some("1000000000000888")
+        );
+        assert_eq!(
+            live.metadata.get("GITHUB_RUN_ATTEMPT").map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            live.metadata.get("JOB_NAME").map(String::as_str),
+            Some("test (linux)")
+        );
+        assert_eq!(
+            live.metadata.get("JOB_NAME_EXPLICIT").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            live.metadata.get(NATIVE_CI_SOURCE_KEY).map(String::as_str),
+            Some(NATIVE_CI_SOURCE_VALUE)
+        );
+
+        let _ = std::fs::remove_file(storage.config().summary_path(ID));
+        let restarted = BesStorage::new(BesConfig {
+            data_dir: a.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let rebuilt = restarted.get_build(ID).await.unwrap().unwrap();
+        assert_eq!(
+            rebuilt.metadata.get("GITHUB_RUN_ID").map(String::as_str),
+            Some("1000000000000888")
+        );
+        assert_eq!(
+            rebuilt.metadata.get("JOB_NAME").map(String::as_str),
+            Some("test (linux)")
+        );
+        assert_eq!(
+            rebuilt
+                .metadata
+                .get(NATIVE_CI_SOURCE_KEY)
+                .map(String::as_str),
+            Some(NATIVE_CI_SOURCE_VALUE)
+        );
+
+        let (follower_storage, follower) = replica(&store, b.path(), "b").await;
+        follower.resume(false).await;
+        assert_eq!(follower.catch_up().await.unwrap(), 2);
+        let replayed = follower_storage.get_build(ID).await.unwrap().unwrap();
+        assert_eq!(
+            replayed.metadata.get("GITHUB_RUN_ID").map(String::as_str),
+            Some("1000000000000888")
+        );
+        assert_eq!(
+            replayed
+                .metadata
+                .get(NATIVE_CI_SOURCE_KEY)
+                .map(String::as_str),
+            Some(NATIVE_CI_SOURCE_VALUE)
+        );
+    }
+
+    #[tokio::test]
+    async fn non_native_principal_strips_spoofed_native_ci_metadata_before_events_jsonl_and_journal(
+    ) {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (storage, journal) = replica(&store, a.path(), "a").await;
+        let service =
+            BesService::new(storage.clone()).with_journal(journal, Duration::from_secs(3600));
+        let tenant = Tenant::parse("gh-acme-repo").unwrap();
+        let principal = Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: "github:123:456".to_string(),
+            membership: Membership::Of(vec![tenant]),
+            sandboxes: false,
+            readonly: true,
+            issuer: rbe_core::principal::IssuerKind::GitHub {
+                default_branch: false,
+            },
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
+        };
+        let mut client = connect_with_principal(service, principal).await;
+        let sha = "b".repeat(40);
+        client
+            .events
+            .send(build_metadata_message(
+                1,
+                "gh-acme-repo",
+                &[
+                    (NATIVE_CI_SOURCE_KEY, NATIVE_CI_SOURCE_VALUE),
+                    ("GITHUB_RUN_ID", "1000000000000999"),
+                    ("JOB_NAME", "spoof"),
+                    ("COMMIT_SHA", &sha),
+                ],
+            ))
+            .unwrap();
+        client
+            .events
+            .send(finished_message(2, "gh-acme-repo"))
+            .unwrap();
+        assert_eq!((client.ack().await, client.ack().await), (1, 2));
+
+        let live = storage.get_build(ID).await.unwrap().unwrap();
+        assert!(!live.metadata.contains_key(NATIVE_CI_SOURCE_KEY));
+        assert!(!live.metadata.contains_key("GITHUB_RUN_ID"));
+        assert_eq!(
+            live.metadata.get("COMMIT_SHA").map(String::as_str),
+            Some(sha.as_str())
+        );
+
+        let events_jsonl = std::fs::read_to_string(storage.config().events_path(ID)).unwrap();
+        assert!(!events_jsonl.contains(NATIVE_CI_SOURCE_KEY));
+        assert!(!events_jsonl.contains("1000000000000999"));
+
+        let _ = std::fs::remove_file(storage.config().summary_path(ID));
+        let restarted = BesStorage::new(BesConfig {
+            data_dir: a.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let rebuilt = restarted.get_build(ID).await.unwrap().unwrap();
+        assert!(!rebuilt.metadata.contains_key(NATIVE_CI_SOURCE_KEY));
+        assert!(!rebuilt.metadata.contains_key("GITHUB_RUN_ID"));
+
+        let (follower_storage, follower) = replica(&store, b.path(), "b").await;
+        follower.resume(false).await;
+        assert_eq!(follower.catch_up().await.unwrap(), 2);
+        let replayed = follower_storage.get_build(ID).await.unwrap().unwrap();
+        assert!(!replayed.metadata.contains_key(NATIVE_CI_SOURCE_KEY));
+        assert!(!replayed.metadata.contains_key("GITHUB_RUN_ID"));
+    }
+
+    #[tokio::test]
+    async fn unjournaled_stream_synthesizes_native_ci_and_preserves_github_actions_run_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = BesStorage::new(BesConfig {
+            data_dir: dir.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let service = BesService::new(storage.clone());
+        let tenant = Tenant::parse("gh-acme-repo").unwrap();
+
+        let actions_principal = Principal {
+            role: rbe_core::principal::Role::Developer,
+            name: "github:123:456".to_string(),
+            membership: Membership::Of(vec![tenant.clone()]),
+            sandboxes: false,
+            readonly: true,
+            issuer: rbe_core::principal::IssuerKind::GitHub {
+                default_branch: false,
+            },
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: None,
+        };
+        let mut actions_client = connect_with_principal(service.clone(), actions_principal).await;
+        actions_client
+            .events
+            .send(build_metadata_message(
+                1,
+                "gh-acme-repo",
+                &[
+                    (NATIVE_CI_SOURCE_KEY, NATIVE_CI_SOURCE_VALUE),
+                    ("GITHUB_RUN_ID", "12345"),
+                    ("GITHUB_RUN_ATTEMPT", "2"),
+                    ("JOB_NAME", "test-darwin"),
+                ],
+            ))
+            .unwrap();
+        actions_client
+            .events
+            .send(finished_message(2, "gh-acme-repo"))
+            .unwrap();
+        assert_eq!(
+            (actions_client.ack().await, actions_client.ack().await),
+            (1, 2)
+        );
+        let actions_build = storage.get_build(ID).await.unwrap().unwrap();
+        assert!(!actions_build.metadata.contains_key(NATIVE_CI_SOURCE_KEY));
+        assert_eq!(
+            actions_build
+                .metadata
+                .get("GITHUB_RUN_ID")
+                .map(String::as_str),
+            Some("12345")
+        );
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let storage2 = BesStorage::new(BesConfig {
+            data_dir: dir2.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let native_principal = Principal {
+            role: rbe_core::principal::Role::Client,
+            name: "github-ci:gh-acme-repo:1000000000000555:lint".to_string(),
+            membership: Membership::Of(vec![tenant]),
+            sandboxes: false,
+            readonly: false,
+            issuer: rbe_core::principal::IssuerKind::GitHub {
+                default_branch: true,
+            },
+            worker_pool: rbe_core::principal::WorkerPool::default_pool(),
+            native_ci: Some(NativeCiIdentity {
+                jti: "jti-unjournaled-1".to_string(),
+                run_id: NATIVE_CI_RUN_ID_MIN + 555,
+                attempt: 1,
+                job_slug: "lint".to_string(),
+                job_name: "lint".to_string(),
+            }),
+        };
+        let mut native_client =
+            connect_with_principal(BesService::new(storage2.clone()), native_principal).await;
+        native_client
+            .events
+            .send(started_message(1, "gh-acme-repo"))
+            .unwrap();
+        native_client
+            .events
+            .send(finished_message(2, "gh-acme-repo"))
+            .unwrap();
+        assert_eq!(
+            (native_client.ack().await, native_client.ack().await),
+            (1, 2)
+        );
+        let _ = std::fs::remove_file(storage2.config().summary_path(ID));
+        let restarted = BesStorage::new(BesConfig {
+            data_dir: dir2.path().to_path_buf(),
+            max_retention_days: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let rebuilt = restarted.get_build(ID).await.unwrap().unwrap();
+        assert_eq!(
+            rebuilt.metadata.get("GITHUB_RUN_ID").map(String::as_str),
+            Some("1000000000000555")
+        );
+        assert_eq!(
+            rebuilt
+                .metadata
+                .get(NATIVE_CI_SOURCE_KEY)
+                .map(String::as_str),
+            Some(NATIVE_CI_SOURCE_VALUE)
+        );
     }
 }

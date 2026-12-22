@@ -346,6 +346,20 @@ impl Journal {
                     return true;
                 };
                 let seq = event.sequence_number;
+                if seq == 0 {
+                    if cursor.applied == 1 {
+                        let tenant = journaled_tenant(&request.project_id);
+                        if let Err(owner) = self.storage.claim_tenant(invocation_id, &tenant).await
+                        {
+                            warn!(
+                                "BES journal: {} is journaled for tenant {} but held for {:?}",
+                                invocation_id, tenant, owner
+                            );
+                        }
+                        apply_event(&self.storage, invocation_id, &event).await;
+                    }
+                    return true;
+                }
                 if seq > cursor.applied {
                     return false;
                 }
@@ -369,6 +383,18 @@ impl Journal {
     /// Takes a live event of the leader's stream: applies it if it is the
     /// next one, and says whether it still has to be journaled.
     pub async fn offer(&self, invocation_id: &str, event: &OrderedBuildEvent) -> Offer {
+        self.offer_with_preamble(invocation_id, None, event).await
+    }
+
+    /// Takes a live event of the leader's stream, applying an optional
+    /// sequence-0 preamble event (such as authoritative native CI
+    /// `BuildMetadata`) right before applying sequence 1 for the first time.
+    pub async fn offer_with_preamble(
+        &self,
+        invocation_id: &str,
+        preamble: Option<&OrderedBuildEvent>,
+        event: &OrderedBuildEvent,
+    ) -> Offer {
         let cursor = self.cursor(invocation_id).await;
         let mut cursor = cursor.lock().await;
         cursor.touched = Instant::now();
@@ -377,6 +403,11 @@ impl Journal {
             return Offer::Gap;
         }
         if seq == cursor.applied {
+            if cursor.applied == 1 {
+                if let Some(preamble) = preamble {
+                    apply_event(&self.storage, invocation_id, preamble).await;
+                }
+            }
             apply_event(&self.storage, invocation_id, event).await;
             cursor.applied += 1;
         }

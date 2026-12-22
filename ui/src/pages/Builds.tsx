@@ -1,9 +1,31 @@
 import { useEffect, useMemo, useState } from "react";
-import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
-import { HammerIcon, InboxIcon, Loader2Icon, XIcon } from "lucide-react";
+import {
+  Link,
+  useLocation,
+  useNavigate,
+  useSearchParams,
+} from "react-router-dom";
+import {
+  ExternalLinkIcon,
+  HammerIcon,
+  InboxIcon,
+  Loader2Icon,
+  XIcon,
+} from "lucide-react";
 import { useLiveBuilds } from "@/hooks/useLive";
 import StatusBadge, { buildStatus } from "@/components/StatusBadge";
-import { BuildOrigin, invocationTitle } from "@/components/BuildMeta";
+import {
+  CiJobBanner,
+  isCiJobActive,
+  shouldSuppressAutoRedirect,
+  useCiJobs,
+} from "@/components/CiJobBanner";
+import {
+  BuildOrigin,
+  commitUrl,
+  githubRunUrl,
+  invocationTitle,
+} from "@/components/BuildMeta";
 import { EmptyState, PageHeader, SearchInput } from "@/components/page";
 import {
   cacheHitRatio,
@@ -72,6 +94,21 @@ export default function Builds() {
   });
 
   const retainedTotal = statusCounts?.all ?? total;
+  const originMeta = useMemo(
+    () =>
+      builds.find((build) =>
+        Boolean(
+          build.metadata?.REPO_URL || build.metadata?.GITHUB_REPOSITORY,
+        ),
+      )?.metadata ?? {},
+    [builds],
+  );
+  const filterCommitHref = commitFilter
+    ? commitUrl(originMeta, commitFilter)
+    : undefined;
+  const filterRunHref = runIdFilter
+    ? githubRunUrl(originMeta, runIdFilter, attemptFilter)
+    : undefined;
   const runIds = useMemo(
     () =>
       Array.from(
@@ -98,11 +135,27 @@ export default function Builds() {
     else next.delete(key);
     setSearchParams(next, { replace: true });
   };
+  const shouldFetchCiJobs = Boolean(tenantFilter && hasInvocationFilters);
+  const { jobs: ciJobs, ready: ciJobsReady } = useCiJobs(
+    {
+      tenant: tenantFilter,
+      run_id: runIdFilter,
+      attempt: attemptFilter,
+      commit: commitFilter,
+      job: jobFilter,
+    },
+    shouldFetchCiJobs,
+  );
+  const suppressAutoRedirect = shouldSuppressAutoRedirect(ciJobs);
+  const hasTerminalCiJob = ciJobs.some((job) => !isCiJobActive(job));
+
   useEffect(() => {
     if (
       !hasInvocationFilters ||
       fromBuildDetail ||
       loading ||
+      !ciJobsReady ||
+      suppressAutoRedirect ||
       builds.length !== 1 ||
       retainedTotal !== 1 ||
       filter !== "all" ||
@@ -123,6 +176,8 @@ export default function Builds() {
     hasInvocationFilters,
     fromBuildDetail,
     loading,
+    ciJobsReady,
+    suppressAutoRedirect,
     builds,
     retainedTotal,
     filter,
@@ -162,14 +217,46 @@ export default function Builds() {
               tenant: {tenantFilter}
             </Badge>
           )}
-          {commitFilter && (
-            <Badge variant="secondary" className="font-mono">
-              commit: {commitFilter.slice(0, 12)}
-            </Badge>
-          )}
+          {commitFilter &&
+            (filterCommitHref ? (
+              <Badge variant="secondary" className="font-mono" asChild>
+                <a
+                  href={filterCommitHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  title={commitFilter}
+                  className="inline-flex items-center gap-1 hover:underline"
+                >
+                  commit: {commitFilter.slice(0, 12)}
+                  <ExternalLinkIcon className="size-3" />
+                </a>
+              </Badge>
+            ) : (
+              <Badge
+                variant="secondary"
+                className="font-mono"
+                title={commitFilter}
+              >
+                commit: {commitFilter.slice(0, 12)}
+              </Badge>
+            ))}
           {jobFilter && (
             <Badge variant="secondary" className="font-mono">
               job: {jobFilter}
+            </Badge>
+          )}
+          {filterRunHref && runIdFilter && (
+            <Badge variant="secondary" className="font-mono" asChild>
+              <a
+                href={filterRunHref}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 hover:underline"
+              >
+                run: {runIdFilter}
+                {attemptFilter ? `/${attemptFilter}` : ""}
+                <ExternalLinkIcon className="size-3" />
+              </a>
             </Badge>
           )}
           {hasInvocationFilters && (
@@ -232,10 +319,25 @@ export default function Builds() {
         </div>
       )}
 
-      <Card className="gap-0 py-0">
+      {ciJobs.length > 0 && (
+        <div className="space-y-2">
+          {ciJobs.map((ciJob) => (
+            <CiJobBanner
+              key={`${ciJob.run_id}-${ciJob.attempt}-${ciJob.context_hash}`}
+              job={ciJob}
+            />
+          ))}
+        </div>
+      )}
+
+      <Card className="min-w-0 gap-0 overflow-hidden py-0">
         <div className="flex flex-col gap-3 border-b px-6 py-4 lg:flex-row lg:items-center lg:justify-between">
-          <Tabs value={filter} onValueChange={(v) => setFilter(v as Filter)}>
-            <TabsList>
+          <Tabs
+            value={filter}
+            onValueChange={(v) => setFilter(v as Filter)}
+            className="min-w-0 max-w-full"
+          >
+            <TabsList className="w-full max-w-full flex-wrap justify-start gap-1 group-data-[orientation=horizontal]/tabs:h-auto sm:w-fit [&>[data-slot=tabs-trigger]]:h-8 [&>[data-slot=tabs-trigger]]:flex-none">
               {FILTERS.map(({ key, label }) => (
                 <TabsTrigger key={key} value={key}>
                   {label}
@@ -269,7 +371,14 @@ export default function Builds() {
             retainedTotal === 0 &&
             filter === "all" &&
             !trimmedQuery ? (
-            <EmptyState icon={InboxIcon} title="waiting for first BES event">
+            <EmptyState
+              icon={InboxIcon}
+              title={
+                hasTerminalCiJob
+                  ? "No Bazel BES invocations uploaded"
+                  : "waiting for first BES event"
+              }
+            >
               <span className="font-mono text-xs">
                 {jobFilter && <>job={jobFilter} </>}
                 {runIdFilter && <>run_id={runIdFilter} </>}
@@ -298,57 +407,79 @@ export default function Builds() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {visible.map((build) => (
-                  <TableRow
-                    key={build.invocation_id}
-                    className="cursor-pointer"
-                    onClick={() =>
-                      navigate({
-                        pathname: `/builds/${encodeURIComponent(build.invocation_id)}`,
-                        search: searchParams.toString(),
-                      })
-                    }
-                  >
-                    <TableCell className="pl-6">
-                      <StatusBadge status={buildStatus(build)} />
-                    </TableCell>
-                    <TableCell className="max-w-sm">
-                      <div className="truncate font-medium">
-                        {invocationTitle(build)}
-                      </div>
-                      {build.metadata?.GRAPH_WORKSPACE && (
-                        <div className="mt-1">
-                          <Badge
-                            variant="outline"
-                            className="font-mono text-xs"
-                          >
-                            {build.metadata.GRAPH_WORKSPACE}
-                          </Badge>
-                        </div>
-                      )}
-                      <div className="truncate font-mono text-xs text-muted-foreground">
-                        {build.invocation_id}
-                      </div>
-                    </TableCell>
-                    <TableCell className="max-w-xs truncate text-sm">
-                      <BuildOrigin build={build} />
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {build.status === "in_progress"
-                        ? "–"
-                        : formatDuration(build.duration_ms)}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {build.total_actions.toLocaleString()}
-                    </TableCell>
-                    <TableCell className="text-right tabular-nums">
-                      {formatPercent(cacheHitRatio(build))}
-                    </TableCell>
-                    <TableCell className="pr-6 text-right text-muted-foreground">
-                      {timeAgo(build.start_time)}
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {visible.map((build) => {
+                  const title = invocationTitle(build);
+                  const detailTo = {
+                    pathname: `/builds/${encodeURIComponent(build.invocation_id)}`,
+                    search: searchParams.toString(),
+                  };
+                  return (
+                    <TableRow
+                      key={build.invocation_id}
+                      className="cursor-pointer"
+                      onClick={(event) => {
+                        if (
+                          event.metaKey ||
+                          event.ctrlKey ||
+                          event.shiftKey ||
+                          event.altKey ||
+                          event.button !== 0 ||
+                          (event.target as HTMLElement).closest("a, button")
+                        ) {
+                          return;
+                        }
+                        navigate(detailTo);
+                      }}
+                    >
+                      <TableCell className="pl-6">
+                        <StatusBadge status={buildStatus(build)} />
+                      </TableCell>
+                      <TableCell className="max-w-md lg:max-w-lg xl:max-w-2xl">
+                        <Link
+                          to={detailTo}
+                          title={title}
+                          className="block truncate font-medium hover:text-primary hover:underline"
+                        >
+                          {title}
+                        </Link>
+                        {build.metadata?.GRAPH_WORKSPACE && (
+                          <div className="mt-1">
+                            <Badge
+                              variant="outline"
+                              className="font-mono text-xs"
+                            >
+                              {build.metadata.GRAPH_WORKSPACE}
+                            </Badge>
+                          </div>
+                        )}
+                        <Link
+                          to={detailTo}
+                          title={build.invocation_id}
+                          className="block truncate font-mono text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          {build.invocation_id}
+                        </Link>
+                      </TableCell>
+                      <TableCell className="max-w-xs truncate text-sm xl:max-w-md">
+                        <BuildOrigin build={build} />
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        {build.status === "in_progress"
+                          ? "–"
+                          : formatDuration(build.duration_ms)}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        {build.total_actions.toLocaleString()}
+                      </TableCell>
+                      <TableCell className="text-right tabular-nums">
+                        {formatPercent(cacheHitRatio(build))}
+                      </TableCell>
+                      <TableCell className="pr-6 text-right text-muted-foreground">
+                        {timeAgo(build.start_time)}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}

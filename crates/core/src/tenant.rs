@@ -827,6 +827,7 @@ mod tests {
             readonly: false,
             issuer: IssuerKind::Primary,
             worker_pool: WorkerPool::default_pool(),
+            native_ci: None,
         };
         assert!(resolve_cas_tenant(Some(&unscoped_worker), "")
             .unwrap()
@@ -852,6 +853,7 @@ mod tests {
             readonly: false,
             issuer: IssuerKind::Primary,
             worker_pool: WorkerPool::public(),
+            native_ci: None,
         };
         assert_eq!(
             resolve_cas_tenant(Some(&public_worker), "")
@@ -874,6 +876,7 @@ mod tests {
             readonly: false,
             issuer: IssuerKind::Primary,
             worker_pool: WorkerPool::default_pool(),
+            native_ci: None,
         };
         assert_eq!(
             resolve_cas_tenant(Some(&scoped_worker), "gh-rules-vite")
@@ -896,6 +899,7 @@ mod tests {
             readonly: false,
             issuer: IssuerKind::Primary,
             worker_pool: WorkerPool::default_pool(),
+            native_ci: None,
         };
         assert!(resolve_cas_tenant(Some(&unscoped_client), "gh-rules-vite")
             .unwrap()

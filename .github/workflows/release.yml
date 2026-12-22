@@ -102,14 +102,14 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Push the server, worker and runner-client images
+      - name: Push the server, worker, runner-client and ci-runner images
         run: |
           tags=(--tag "$GITHUB_REF_NAME")
           case $GITHUB_REF_NAME in
             *rc* | *beta* | *alpha*) ;;
             *) tags+=(--tag latest) ;;
           esac
-          for image in server worker runner-client; do
+          for image in server worker runner-client ci-runner; do
             bazel run --config=linux-arm64 "//oci:${image}.image.push" -- "${tags[@]}"
           done
 
@@ -144,5 +144,6 @@ jobs:
             docker pull ghcr.io/ferrisbuild/ferris-server:${{ github.ref_name }}
             docker pull ghcr.io/ferrisbuild/ferris-worker:${{ github.ref_name }}
             docker pull ghcr.io/ferrisbuild/ferris-runner-client:${{ github.ref_name }}
+            docker pull ghcr.io/ferrisbuild/ferris-ci-runner:${{ github.ref_name }}
             ```
-            The container images are multi-platform (`linux/amd64` and `linux/arm64`). The `ferrisbuild-*-linux-arm64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli`, `ferris-runner` and the `criu` they were tested with (CRIU is GPL-2.0 and its source is `criu-source-*.tar.gz`). The `ferrisbuild-*-linux-amd64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli` and `ferris-runner`, and `ferrisbuild-*-darwin-arm64.tar.gz` holds `ferris-cli`.
+            The server, worker and runner-client images are multi-platform (`linux/amd64` and `linux/arm64`), and `ferris-ci-runner` is `linux/arm64`. The `ferrisbuild-*-linux-arm64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli`, `ferris-runner` and the `criu` they were tested with (CRIU is GPL-2.0 and its source is `criu-source-*.tar.gz`). The `ferrisbuild-*-linux-amd64.tar.gz` archive holds `ferris-server`, `ferris-worker`, `ferris-cli` and `ferris-runner`, and `ferrisbuild-*-darwin-arm64.tar.gz` holds `ferris-cli`.

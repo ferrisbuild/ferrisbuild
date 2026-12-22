@@ -1,0 +1,49 @@
+load("@rules_rust//rust:defs.bzl", "rust_library", "rust_test")
+
+rust_library(
+    name = "github_ci",
+    srcs = glob(["src/**/*.rs"]),
+    crate_name = "rbe_github_ci",
+    edition = "2021",
+    proc_macro_deps = [
+        "@rbe_crates//:async-trait",
+    ],
+    visibility = ["//:__subpackages__"],
+    deps = [
+        "//crates/bes",
+        "//crates/core",
+        "//crates/metrics",
+        "//crates/runner",
+        "//crates/sandbox",
+        "@rbe_crates//:anyhow",
+        "@rbe_crates//:axum",
+        "@rbe_crates//:base64",
+        "@rbe_crates//:bytes",
+        "@rbe_crates//:chrono",
+        "@rbe_crates//:futures",
+        "@rbe_crates//:object_store",
+        "@rbe_crates//:parking_lot",
+        "@rbe_crates//:reqwest",
+        "@rbe_crates//:serde",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:serde_yaml_ng",
+        "@rbe_crates//:sha2",
+        "@rbe_crates//:tokio",
+        "@rbe_crates//:tracing",
+        "@rbe_crates//:uuid",
+    ],
+)
+
+rust_test(
+    name = "github_ci_test",
+    crate = ":github_ci",
+    edition = "2021",
+    proc_macro_deps = [
+        "@rbe_crates//:async-trait",
+    ],
+    deps = [
+        "//crates/sandbox:fake",
+        "@rbe_crates//:tempfile",
+        "@rbe_crates//:tower",
+    ],
+)

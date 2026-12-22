@@ -5,10 +5,10 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import Layout, { installSidebarKeyboardGuard } from "./Layout";
 
-const auth = vi.hoisted(() => ({ signedIn: false }));
+const auth = vi.hoisted(() => ({ signedIn: false, anonymous: false }));
 
 vi.mock("@/auth/oidc", () => ({
-  isAnonymousPublic: () => false,
+  isAnonymousPublic: () => auth.anonymous,
   isSignedIn: () => auth.signedIn,
   login: vi.fn(),
   logout: vi.fn(),
@@ -56,6 +56,7 @@ function renderLayout(pathname: string) {
 describe("Layout navigation", () => {
   beforeEach(() => {
     auth.signedIn = false;
+    auth.anonymous = false;
   });
 
   it("uses the official FerrisBuild SVG logo in the sidebar and favicon without an expansion trigger and keeps mobile navigation", () => {
@@ -127,5 +128,47 @@ describe("Layout navigation", () => {
     expect(html).toContain('aria-label="User menu for Ada Lovelace"');
     expect(html).toContain("ada@example.test");
     expect(html).toContain("Log out");
+  });
+
+  it("renders the external GitHub link after Graph in desktop sidebar and mobile navigation", () => {
+    const html = renderLayout("/graph");
+    const githubLinks = html.match(
+      /<a [^>]*href="https:\/\/github\.com\/ferrisbuild"[^>]*>/g,
+    );
+    expect(githubLinks).toHaveLength(2);
+    for (const tag of githubLinks ?? []) {
+      expect(tag).toContain('target="_blank"');
+      expect(tag).toContain('rel="noopener noreferrer"');
+      expect(tag).not.toContain('aria-current="page"');
+    }
+
+    const mobileSplit = html.indexOf('aria-label="Mobile navigation"');
+    expect(mobileSplit).toBeGreaterThan(-1);
+    const desktopHtml = html.slice(0, mobileSplit);
+    const mobileHtml = html.slice(mobileSplit);
+
+    expect(desktopHtml.indexOf("<span>Graph</span>")).toBeGreaterThan(-1);
+    expect(desktopHtml.indexOf("<span>GitHub</span>")).toBeGreaterThan(
+      desktopHtml.indexOf("<span>Graph</span>"),
+    );
+    expect(mobileHtml.indexOf("<span>Graph</span>")).toBeGreaterThan(-1);
+    expect(mobileHtml.indexOf("<span>GitHub</span>")).toBeGreaterThan(
+      mobileHtml.indexOf("<span>Graph</span>"),
+    );
+  });
+
+  it("keeps the external GitHub link visible in anonymous public mode", () => {
+    auth.anonymous = true;
+    const html = renderLayout("/");
+
+    expect(html).not.toContain("<span>Workers</span>");
+    expect(html).not.toContain("<span>Externals</span>");
+    const githubLinks = html.match(
+      /<a [^>]*href="https:\/\/github\.com\/ferrisbuild"[^>]*>/g,
+    );
+    expect(githubLinks).toHaveLength(2);
+    expect(html.indexOf("<span>GitHub</span>")).toBeGreaterThan(
+      html.indexOf("<span>Graph</span>"),
+    );
   });
 });

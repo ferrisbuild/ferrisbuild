@@ -39,7 +39,7 @@ USAGE:
                                Extract and upload Bazel dependency graphs, or inspect status
   ferris-cli install           Copy this binary to ~/.ferris/bin/ferris-cli and save
                                FERRIS_MCP_URL, if set, in ~/.ferris/config.json
-  ferris-cli credential-helper get [--github-oidc [--audience <AUD>]]
+  ferris-cli credential-helper get [--github-oidc [--audience <AUD>] | --token-env <VAR>]
                                Bazel credential helper (--credential_helper)
 
 CONNECT OPTIONS:
@@ -144,6 +144,14 @@ async fn valid_access_token(force_refresh: bool) -> anyhow::Result<String> {
 struct CredentialHelperArgs {
     github_oidc: bool,
     audience: Option<String>,
+    token_env: Option<String>,
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && matches!(name.as_bytes()[0], b'A'..=b'Z' | b'a'..=b'z' | b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn parse_credential_helper_args(
@@ -153,6 +161,7 @@ fn parse_credential_helper_args(
     let mut saw_get = false;
     let mut github_oidc = false;
     let mut audience: Option<String> = None;
+    let mut token_env: Option<String> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -169,16 +178,34 @@ fn parse_credential_helper_args(
                 github_oidc = true;
                 audience = Some(other["--audience=".len()..].to_string());
             }
+            "--token-env" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--token-env requires a variable name"))?;
+                token_env = Some(value.clone());
+            }
+            other if other.starts_with("--token-env=") => {
+                token_env = Some(other["--token-env=".len()..].to_string());
+            }
             other => anyhow::bail!(
-                "unknown credential-helper argument {other:?}; usage: ferris-cli credential-helper get [--github-oidc [--audience <AUD>]]"
+                "unknown credential-helper argument {other:?}; usage: ferris-cli credential-helper get [--github-oidc [--audience <AUD>] | --token-env <VAR>]"
             ),
         }
     }
     anyhow::ensure!(
         saw_get,
-        "usage: ferris-cli credential-helper get [--github-oidc [--audience <AUD>]]"
+        "usage: ferris-cli credential-helper get [--github-oidc [--audience <AUD>] | --token-env <VAR>]"
     );
-    if audience.is_none() {
+    if let Some(var_name) = token_env.as_deref() {
+        if github_oidc || audience.is_some() {
+            anyhow::bail!("--token-env cannot be combined with --github-oidc or --audience");
+        }
+        anyhow::ensure!(
+            is_valid_env_var_name(var_name),
+            "--token-env variable name {var_name:?} must be a valid POSIX environment variable name"
+        );
+    }
+    if token_env.is_none() && audience.is_none() {
         if let Some(from_env) = env_audience {
             github_oidc = true;
             audience = Some(from_env);
@@ -192,13 +219,29 @@ fn parse_credential_helper_args(
     Ok(CredentialHelperArgs {
         github_oidc,
         audience,
+        token_env,
     })
+}
+
+fn token_from_env_lookup(
+    var_name: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<String> {
+    let value = lookup(var_name)
+        .map(|raw| raw.trim().to_string())
+        .filter(|trimmed| !trimmed.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("environment variable {var_name} is unset or empty for --token-env")
+        })?;
+    Ok(value)
 }
 
 /// `ferris-cli credential-helper get`: the Bazel credential helper protocol.
 ///
 /// Bazel writes `{"uri": ...}` on stdin and reads the headers to attach to
 /// every remote cache, BES and remote downloader call for that URI. When
+/// `--token-env <VAR>` is set, the helper reads the bearer token directly from
+/// that environment variable without placing credentials in `.bazelrc`. When
 /// `--github-oidc` or `FERRIS_GITHUB_AUDIENCE` is set, the helper fetches and
 /// caches a short-lived GitHub Actions OIDC JWT and returns an RFC 3339
 /// `expires` field for Bazel 8 and 9; otherwise it uses the interactive login
@@ -209,6 +252,11 @@ async fn credential_helper(args: &[String]) -> anyhow::Result<()> {
     std::io::stdin()
         .read_to_string(&mut request)
         .context("reading the request from Bazel")?;
+    if let Some(var_name) = parsed.token_env.as_deref() {
+        let token = token_from_env_lookup(var_name, |name| std::env::var(name).ok())?;
+        println!("{}", credential_response(&token));
+        return Ok(());
+    }
     if parsed.github_oidc {
         let oidc_env = github_oidc::GitHubOidcEnv::from_env(parsed.audience.unwrap_or_default())?;
         let token = github_oidc::obtain_token(&oidc_env).await?;
@@ -276,6 +324,7 @@ mod tests {
             CredentialHelperArgs {
                 github_oidc: false,
                 audience: None,
+                token_env: None,
             }
         );
         assert_eq!(
@@ -292,6 +341,7 @@ mod tests {
             CredentialHelperArgs {
                 github_oidc: true,
                 audience: Some("https://rbe.example.com".to_string()),
+                token_env: None,
             }
         );
         assert_eq!(
@@ -303,6 +353,7 @@ mod tests {
             CredentialHelperArgs {
                 github_oidc: true,
                 audience: Some("https://rbe.example.com".to_string()),
+                token_env: None,
             }
         );
         assert_eq!(
@@ -314,6 +365,7 @@ mod tests {
             CredentialHelperArgs {
                 github_oidc: true,
                 audience: Some("https://rbe.example.com".to_string()),
+                token_env: None,
             }
         );
         assert_eq!(
@@ -325,6 +377,7 @@ mod tests {
             CredentialHelperArgs {
                 github_oidc: true,
                 audience: Some("https://rbe.example.com".to_string()),
+                token_env: None,
             }
         );
         assert_eq!(
@@ -336,10 +389,49 @@ mod tests {
             CredentialHelperArgs {
                 github_oidc: true,
                 audience: Some("https://rbe.example.com".to_string()),
+                token_env: None,
             }
         );
+        assert_eq!(
+            parse_credential_helper_args(
+                &strs(&["get", "--token-env", "FERRIS_CI_TOKEN"]),
+                Some("https://rbe.example.com".to_string()),
+            )
+            .unwrap(),
+            CredentialHelperArgs {
+                github_oidc: false,
+                audience: None,
+                token_env: Some("FERRIS_CI_TOKEN".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_credential_helper_args(&strs(&["--token-env=FERRIS_CI_TOKEN", "get"]), None)
+                .unwrap(),
+            CredentialHelperArgs {
+                github_oidc: false,
+                audience: None,
+                token_env: Some("FERRIS_CI_TOKEN".to_string()),
+            }
+        );
+        assert!(parse_credential_helper_args(
+            &strs(&["get", "--token-env", "FERRIS_CI_TOKEN", "--github-oidc"]),
+            None,
+        )
+        .is_err());
+        assert!(
+            parse_credential_helper_args(&strs(&["get", "--token-env", "1BAD"]), None).is_err()
+        );
+        assert!(parse_credential_helper_args(&strs(&["get", "--token-env"]), None).is_err());
         assert!(parse_credential_helper_args(&strs(&["get", "--github-oidc"]), None).is_err());
         assert!(parse_credential_helper_args(&strs(&["--github-oidc"]), None).is_err());
+
+        let tok = token_from_env_lookup("FERRIS_CI_TOKEN", |k| {
+            (k == "FERRIS_CI_TOKEN").then(|| "  ferris_ci_v1.abc.def \n".to_string())
+        })
+        .unwrap();
+        assert_eq!(tok, "ferris_ci_v1.abc.def");
+        assert!(token_from_env_lookup("FERRIS_CI_TOKEN", |_| Some("   ".to_string())).is_err());
+        assert!(token_from_env_lookup("FERRIS_CI_TOKEN", |_| None).is_err());
     }
 
     #[tokio::test]

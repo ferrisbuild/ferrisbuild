@@ -41,6 +41,12 @@ use super::snapshot::{SnapshotConfig, JOB_OSS_POD_SELECTOR, JOB_POD_SELECTOR};
 use rbe_core::role::Role;
 use rbe_kube::Kube;
 use rbe_metrics::Metrics;
+use rbe_sandbox::sandbox::{SandboxConfig, POOL_LABEL};
+
+/// Default sandbox pool name scaled by [`NodegroupConfig::for_oss_ci`].
+const OSS_CI_DEFAULT_POOL: &str = "oss-github-ci";
+/// Default number of OSS CI runner pods packed per Spot node.
+const OSS_CI_DEFAULT_PODS_PER_NODE: usize = 2;
 
 /// EKS throttles its control-plane API, and an instance takes minutes to boot.
 const INTERVAL: Duration = Duration::from_secs(10);
@@ -139,6 +145,48 @@ impl NodegroupConfig {
                 .clone()
                 .unwrap_or_else(|| jobs.namespace.clone()),
             pod_selector: JOB_OSS_POD_SELECTOR.to_string(),
+        }))
+    }
+
+    /// The isolated OSS native-CI pods' node group: `None` unless
+    /// `FERRIS_OSS_CI_NODEGROUP` names it. Shares `FERRIS_AUTOSCALE_EKS_CLUSTER`
+    /// and packs `FERRIS_OSS_CI_PODS_PER_NODE` (default 2) pods per node.
+    pub fn for_oss_ci(sandboxes: &SandboxConfig) -> anyhow::Result<Option<Self>> {
+        Self::for_oss_ci_from(sandboxes, rbe_core::env::non_empty)
+    }
+
+    fn for_oss_ci_from(
+        sandboxes: &SandboxConfig,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Option<Self>> {
+        let Some(nodegroup) = var("FERRIS_OSS_CI_NODEGROUP") else {
+            return Ok(None);
+        };
+        let cluster = var("FERRIS_AUTOSCALE_EKS_CLUSTER").ok_or_else(|| {
+            anyhow::anyhow!("FERRIS_OSS_CI_NODEGROUP needs FERRIS_AUTOSCALE_EKS_CLUSTER")
+        })?;
+        let workers_per_node = match var("FERRIS_OSS_CI_PODS_PER_NODE") {
+            Some(value) => value.parse::<usize>()?.max(1),
+            None => OSS_CI_DEFAULT_PODS_PER_NODE,
+        };
+        let pool_name =
+            var("FERRIS_OSS_CI_POOL").unwrap_or_else(|| OSS_CI_DEFAULT_POOL.to_string());
+        let namespace = var("FERRIS_OSS_CI_NAMESPACE")
+            .or_else(|| {
+                sandboxes
+                    .pools
+                    .get(&pool_name)
+                    .and_then(|pool| pool.namespace.clone())
+            })
+            .unwrap_or_else(|| sandboxes.namespace.clone());
+        let pod_selector = var("FERRIS_OSS_CI_POD_SELECTOR")
+            .unwrap_or_else(|| format!("{POOL_LABEL}={pool_name}"));
+        Ok(Some(Self {
+            cluster,
+            nodegroup,
+            workers_per_node,
+            namespace,
+            pod_selector,
         }))
     }
 
@@ -262,18 +310,7 @@ impl KubeNodePool {
                 label_selector(&self.config.pod_selector)
             ))
             .await?;
-        Ok(pods["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|pod| {
-                !matches!(
-                    pod["status"]["phase"].as_str(),
-                    Some("Succeeded" | "Failed")
-                )
-            })
-            .cloned()
-            .collect())
+        Ok(filter_live_pods(&pods))
     }
 
     async fn get(&self, path: &str) -> anyhow::Result<Value> {
@@ -288,6 +325,64 @@ impl KubeNodePool {
             self.aws.region, self.config.cluster, self.config.nodegroup
         )
     }
+}
+
+fn filter_live_pods(pods: &Value) -> Vec<Value> {
+    pods["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pod| {
+            !matches!(
+                pod["status"]["phase"].as_str(),
+                Some("Succeeded" | "Failed")
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+fn build_nodes_snapshot(
+    nodes_body: &Value,
+    live_pods: &[Value],
+    now: DateTime<Utc>,
+) -> (Vec<Node>, usize) {
+    let mut workers: HashMap<&str, usize> = HashMap::new();
+    let mut unscheduled = 0;
+    for pod in live_pods {
+        match pod["spec"]["nodeName"].as_str() {
+            Some(node) => *workers.entry(node).or_default() += 1,
+            None => unscheduled += 1,
+        }
+    }
+    let nodes = nodes_body["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|node| {
+            let name = node["metadata"]["name"].as_str()?;
+            Some(Node {
+                name: name.to_string(),
+                instance: node["spec"]["providerID"]
+                    .as_str()
+                    .and_then(|id| id.rsplit('/').next())
+                    .filter(|id| id.starts_with("i-"))
+                    .map(str::to_string),
+                cordoned: node["spec"]["unschedulable"].as_bool().unwrap_or(false),
+                workers: workers.get(name).copied().unwrap_or(0),
+                age: node["metadata"]["creationTimestamp"]
+                    .as_str()
+                    .and_then(|created| DateTime::parse_from_rfc3339(created).ok())
+                    .map_or(Duration::MAX, |created| {
+                        (now - created.with_timezone(&Utc))
+                            .to_std()
+                            .unwrap_or_default()
+                    }),
+                ready: node_is_ready(node),
+            })
+        })
+        .collect();
+    (nodes, unscheduled)
 }
 
 fn label_selector(selector: &str) -> String {
@@ -360,42 +455,7 @@ impl NodePool for KubeNodePool {
             ))
             .await?;
         let pods = self.live_pods().await?;
-        let mut workers: HashMap<&str, usize> = HashMap::new();
-        let mut unscheduled = 0;
-        for pod in &pods {
-            match pod["spec"]["nodeName"].as_str() {
-                Some(node) => *workers.entry(node).or_default() += 1,
-                None => unscheduled += 1,
-            }
-        }
-        let nodes = nodes["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|node| {
-                let name = node["metadata"]["name"].as_str()?;
-                Some(Node {
-                    name: name.to_string(),
-                    instance: node["spec"]["providerID"]
-                        .as_str()
-                        .and_then(|id| id.rsplit('/').next())
-                        .filter(|id| id.starts_with("i-"))
-                        .map(str::to_string),
-                    cordoned: node["spec"]["unschedulable"].as_bool().unwrap_or(false),
-                    workers: workers.get(name).copied().unwrap_or(0),
-                    age: node["metadata"]["creationTimestamp"]
-                        .as_str()
-                        .and_then(|created| DateTime::parse_from_rfc3339(created).ok())
-                        .map_or(Duration::MAX, |created| {
-                            (Utc::now() - created.with_timezone(&Utc))
-                                .to_std()
-                                .unwrap_or_default()
-                        }),
-                    ready: node_is_ready(node),
-                })
-            })
-            .collect();
-        Ok((nodes, unscheduled))
+        Ok(build_nodes_snapshot(&nodes, &pods, Utc::now()))
     }
 
     async fn grow(&self, group: &Nodegroup, desired: usize, max: usize) -> anyhow::Result<()> {
@@ -551,6 +611,21 @@ pub(crate) fn spawn_for_oss_jobs(jobs: &SnapshotConfig, role: Role, metrics: Arc
             tokio::spawn(run(config, pool, role, metrics));
         }
         Err(e) => error!("oss producer node autoscaler disabled: {e:#}"),
+    }
+}
+
+/// Starts the isolated OSS native-CI node autoscaler when enabled.
+pub(crate) fn spawn_for_oss_ci(sandboxes: &SandboxConfig, role: Role, metrics: Arc<Metrics>) {
+    let config = match NodegroupConfig::for_oss_ci(sandboxes) {
+        Ok(Some(config)) => config,
+        Ok(None) => return,
+        Err(e) => return error!("oss ci node autoscaler disabled: {e:#}"),
+    };
+    match KubeNodePool::new(config.clone(), None) {
+        Ok(pool) => {
+            tokio::spawn(run(config, pool, role, metrics));
+        }
+        Err(e) => error!("oss ci node autoscaler disabled: {e:#}"),
     }
 }
 
@@ -1216,5 +1291,175 @@ mod tests {
         assert_eq!(cfg.namespace, "ferris-oss-warm");
         assert_eq!(cfg.pod_selector, JOB_OSS_POD_SELECTOR);
         assert_eq!(cfg.workers_per_node, 1);
+    }
+
+    #[test]
+    fn oss_ci_nodegroup_defaults_to_two_pods_per_node_and_pool_namespace() {
+        let mut pools = std::collections::BTreeMap::new();
+        pools.insert(
+            "oss-github-ci".to_string(),
+            rbe_sandbox::sandbox::SandboxPool {
+                namespace: Some("ferris-oss-ci".to_string()),
+                ..Default::default()
+            },
+        );
+        let sandboxes = SandboxConfig {
+            namespace: "default-ns".to_string(),
+            template: std::path::PathBuf::new(),
+            max: 8,
+            default_ttl: Duration::from_secs(3600),
+            max_ttl: Duration::from_secs(7200),
+            port: 4096,
+            run_retention: Duration::from_secs(600),
+            open: false,
+            pools,
+            quotas: Default::default(),
+        };
+
+        assert!(NodegroupConfig::for_oss_ci_from(&sandboxes, |_| None)
+            .unwrap()
+            .is_none());
+
+        let missing_cluster = |key: &str| match key {
+            "FERRIS_OSS_CI_NODEGROUP" => Some("oss-ci-arm64-spot-v1".to_string()),
+            _ => None,
+        };
+        assert!(NodegroupConfig::for_oss_ci_from(&sandboxes, missing_cluster).is_err());
+
+        let env = |key: &str| match key {
+            "FERRIS_OSS_CI_NODEGROUP" => Some("oss-ci-arm64-spot-v1".to_string()),
+            "FERRIS_AUTOSCALE_EKS_CLUSTER" => Some("cluster-test".to_string()),
+            _ => None,
+        };
+        let cfg = NodegroupConfig::for_oss_ci_from(&sandboxes, env)
+            .unwrap()
+            .expect("OSS CI nodegroup config");
+        assert_eq!(cfg.cluster, "cluster-test");
+        assert_eq!(cfg.nodegroup, "oss-ci-arm64-spot-v1");
+        assert_eq!(cfg.namespace, "ferris-oss-ci");
+        assert_eq!(cfg.pod_selector, "ferrisrbe.dev/pool=oss-github-ci");
+        assert_eq!(cfg.workers_per_node, 2);
+        assert_eq!(cfg.needed(0), 0);
+        assert_eq!(cfg.needed(1), 1);
+        assert_eq!(cfg.needed(2), 1);
+        assert_eq!(cfg.needed(3), 2);
+        assert_eq!(cfg.needed(4), 2);
+
+        let override_env = |key: &str| match key {
+            "FERRIS_OSS_CI_NODEGROUP" => Some("oss-ci-arm64-spot-v1".to_string()),
+            "FERRIS_AUTOSCALE_EKS_CLUSTER" => Some("cluster-test".to_string()),
+            "FERRIS_OSS_CI_PODS_PER_NODE" => Some("0".to_string()),
+            "FERRIS_OSS_CI_NAMESPACE" => Some("custom-ci".to_string()),
+            "FERRIS_OSS_CI_POD_SELECTOR" => Some("app=custom-ci".to_string()),
+            _ => None,
+        };
+        let custom = NodegroupConfig::for_oss_ci_from(&sandboxes, override_env)
+            .unwrap()
+            .expect("overridden OSS CI nodegroup config");
+        assert_eq!(custom.workers_per_node, 1);
+        assert_eq!(custom.namespace, "custom-ci");
+        assert_eq!(custom.pod_selector, "app=custom-ci");
+    }
+
+    #[test]
+    fn run_retention_finished_pods_do_not_block_scale_down_to_zero() {
+        let now = Utc::now();
+        let old_created =
+            (now - chrono::Duration::seconds(MIN_NODE_AGE.as_secs() as i64 + 30)).to_rfc3339();
+        let young_created = (now - chrono::Duration::seconds(60)).to_rfc3339();
+        let nodes_body = json!({
+            "items": [{
+                "metadata": {
+                    "name": "ip-10-0-1-10",
+                    "creationTimestamp": old_created
+                },
+                "spec": {
+                    "providerID": "aws:///us-east-1f/i-0123456789abcdef0",
+                    "unschedulable": false
+                },
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}]
+                }
+            }]
+        });
+        let cfg = NodegroupConfig {
+            cluster: "cluster-test".into(),
+            nodegroup: "oss-ci-arm64-spot-v1".into(),
+            workers_per_node: 2,
+            namespace: "ferris-oss-ci".into(),
+            pod_selector: "ferrisrbe.dev/pool=oss-github-ci".into(),
+        };
+        let asg = Nodegroup {
+            desired: 1,
+            max: 4,
+            active: true,
+            asg: "eks-oss-ci-asg".into(),
+            instances: ["i-0123456789abcdef0"].map(String::from).into(),
+        };
+
+        let active_and_retained = json!({
+            "items": [
+                {"spec": {"nodeName": "ip-10-0-1-10"}, "status": {"phase": "Running"}},
+                {"spec": {"nodeName": "ip-10-0-1-10"}, "status": {"phase": "Succeeded"}},
+                {"spec": {"nodeName": "ip-10-0-1-10"}, "status": {"phase": "Failed"}},
+                {"spec": {}, "status": {"phase": "Pending"}},
+                {"spec": {}, "status": {"phase": "Pending"}}
+            ]
+        });
+        let live = filter_live_pods(&active_and_retained);
+        assert_eq!(live.len(), 3);
+        let (nodes, unscheduled) = build_nodes_snapshot(&nodes_body, &live, now);
+        assert_eq!(nodes[0].workers, 1);
+        assert_eq!(unscheduled, 2);
+        assert_eq!(
+            node_step(cfg.needed(live.len()), &asg, &nodes, unscheduled),
+            NodeStep::Grow { desired: 2, max: 4 }
+        );
+
+        let only_retained = json!({
+            "items": [
+                {"spec": {"nodeName": "ip-10-0-1-10"}, "status": {"phase": "Succeeded"}},
+                {"spec": {"nodeName": "ip-10-0-1-10"}, "status": {"phase": "Failed"}}
+            ]
+        });
+        let live = filter_live_pods(&only_retained);
+        assert_eq!(live.len(), 0);
+        let (nodes, unscheduled) = build_nodes_snapshot(&nodes_body, &live, now);
+        assert_eq!(nodes[0].workers, 0);
+        assert_eq!(unscheduled, 0);
+        assert_eq!(
+            node_step(cfg.needed(live.len()), &asg, &nodes, unscheduled),
+            NodeStep::Remove {
+                node: "ip-10-0-1-10".into(),
+                instance: "i-0123456789abcdef0".into(),
+            }
+        );
+
+        let young_nodes_body = json!({
+            "items": [{
+                "metadata": {
+                    "name": "ip-10-0-1-10",
+                    "creationTimestamp": young_created
+                },
+                "spec": {
+                    "providerID": "aws:///us-east-1f/i-0123456789abcdef0",
+                    "unschedulable": false
+                },
+                "status": {
+                    "conditions": [{"type": "Ready", "status": "True"}]
+                }
+            }]
+        });
+        let (young_nodes, young_unscheduled) = build_nodes_snapshot(&young_nodes_body, &live, now);
+        assert_eq!(young_nodes[0].workers, 0);
+        assert_eq!(
+            node_step(
+                cfg.needed(live.len()),
+                &asg,
+                &young_nodes,
+                young_unscheduled
+            ),
+            NodeStep::Hold
+        );
     }
 }

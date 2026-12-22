@@ -116,10 +116,22 @@ impl IssuerKind {
     }
 }
 
+/// Authoritative native GitHub CI run/job identity verified from a signed
+/// `ferris_ci_v1` ephemeral token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeCiIdentity {
+    pub jti: String,
+    pub run_id: u64,
+    pub attempt: u32,
+    pub job_slug: String,
+    pub job_name: String,
+}
+
 /// The credential behind a call: its [`Role`], the tenants it may act for,
 /// and its name as the audit trail records it: `static:`, `worker:` plus the
 /// first 8 hex digits of the token's SHA-256, `github:<repository_id>:<run_id>`,
-/// or the issuer's principal prefix (`keycloak:` by default) plus the user name.
+/// `github-ci:<tenant>:<run_id>:<job_slug>`, or the issuer's principal prefix
+/// (`keycloak:` by default) plus the user name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub role: Role,
@@ -136,6 +148,8 @@ pub struct Principal {
     /// Execution pool a [`Role::Worker`] credential is bound to; always
     /// [`WorkerPool::default_pool`] for non-worker principals.
     pub worker_pool: WorkerPool,
+    /// Signed native GitHub CI identity when authenticated with `ferris_ci_v1`.
+    pub native_ci: Option<NativeCiIdentity>,
 }
 
 /// What a gRPC credential may call.

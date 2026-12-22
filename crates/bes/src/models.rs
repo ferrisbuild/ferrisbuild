@@ -247,10 +247,15 @@ pub struct BuildInputs {
 /// probe or a run of validations designed to fail.
 const PROBE_KEY: &str = "FERRIS_PROBE";
 
+/// Whether `metadata` marks an invocation as a probe expected to fail.
+pub fn is_probe_metadata(metadata: &BTreeMap<String, String>) -> bool {
+    metadata.contains_key(PROBE_KEY)
+}
+
 /// Whether a build of this status and metadata is a probe that failed, as
 /// probes do, rather than a failed build.
 pub fn is_failed_probe(status: BuildStatus, metadata: &BTreeMap<String, String>) -> bool {
-    status == BuildStatus::Failure && metadata.contains_key(PROBE_KEY)
+    status == BuildStatus::Failure && is_probe_metadata(metadata)
 }
 
 /// Global statistics across the recorded invocations, which the retention
@@ -302,6 +307,8 @@ impl Default for HealthResponse {
 pub enum TargetExecutionStatus {
     Success,
     Failure,
+    /// Failed inside a `FERRIS_PROBE` expected-failure build.
+    ExpectedFailure,
     Cached,
     /// Not requested on the command line; seen only through its actions.
     Dependency,

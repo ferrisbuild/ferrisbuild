@@ -64,11 +64,20 @@ pub async fn sandboxes_with_pools_and_quotas(
     pools: BTreeMap<String, SandboxPool>,
     quotas: SandboxQuotas,
 ) -> (Sandboxes, Arc<Pods>) {
-    async fn list(State(pods): State<Arc<Pods>>) -> Json<Value> {
-        Json(json!({"items": *pods.0.lock().unwrap()}))
+    async fn list(State(pods): State<Arc<Pods>>, UrlPath(ns): UrlPath<String>) -> Json<Value> {
+        let items: Vec<Value> = pods
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p["metadata"]["namespace"].as_str().unwrap_or("gitlab") == ns)
+            .cloned()
+            .collect();
+        Json(json!({"items": items}))
     }
     async fn create(
         State(pods): State<Arc<Pods>>,
+        UrlPath(ns): UrlPath<String>,
         Json(mut pod): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -86,6 +95,7 @@ pub async fn sandboxes_with_pools_and_quotas(
         {
             pod["metadata"]["name"] = json!(format!("ferris-sandbox-{next_idx}"));
         }
+        pod["metadata"]["namespace"] = json!(ns);
         if pod["metadata"]["uid"]
             .as_str()
             .is_none_or(|uid| uid.is_empty())
@@ -97,48 +107,63 @@ pub async fn sandboxes_with_pools_and_quotas(
     }
     async fn one(
         State(pods): State<Arc<Pods>>,
-        UrlPath(name): UrlPath<String>,
+        UrlPath((ns, name)): UrlPath<(String, String)>,
     ) -> (StatusCode, Json<Value>) {
-        match pods
-            .0
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|p| p["metadata"]["name"] == name.as_str())
-        {
+        match pods.0.lock().unwrap().iter().find(|p| {
+            p["metadata"]["name"] == name.as_str()
+                && p["metadata"]["namespace"].as_str().unwrap_or("gitlab") == ns
+        }) {
             Some(pod) => (StatusCode::OK, Json(pod.clone())),
             None => (StatusCode::NOT_FOUND, Json(Value::Null)),
         }
     }
-    async fn remove(State(pods): State<Arc<Pods>>, UrlPath(name): UrlPath<String>) -> StatusCode {
-        pods.0
-            .lock()
-            .unwrap()
-            .retain(|p| p["metadata"]["name"] != name.as_str());
+    async fn remove(
+        State(pods): State<Arc<Pods>>,
+        UrlPath((ns, name)): UrlPath<(String, String)>,
+    ) -> StatusCode {
+        pods.0.lock().unwrap().retain(|p| {
+            !(p["metadata"]["name"] == name.as_str()
+                && p["metadata"]["namespace"].as_str().unwrap_or("gitlab") == ns)
+        });
         StatusCode::OK
     }
     async fn patch_pod(
         State(pods): State<Arc<Pods>>,
-        UrlPath(name): UrlPath<String>,
+        UrlPath((_ns, name)): UrlPath<(String, String)>,
         body: String,
     ) -> Json<Value> {
         assert!(body.contains("ferrisrbe.dev/cancelled"), "{body}");
         pods.1.lock().unwrap().push(name);
         Json(Value::Null)
     }
-    async fn log(UrlPath(name): UrlPath<String>) -> String {
-        format!("log of {name}")
+    async fn log(
+        State(pods): State<Arc<Pods>>,
+        UrlPath((ns, name)): UrlPath<(String, String)>,
+    ) -> String {
+        pods.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| {
+                p["metadata"]["name"] == name.as_str()
+                    && p["metadata"]["namespace"].as_str().unwrap_or("gitlab") == ns
+            })
+            .and_then(|p| p["metadata"]["annotations"]["test.ferris/log"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("log of {name}"))
     }
     async fn create_secret(
         State(pods): State<Arc<Pods>>,
-        Json(secret): Json<Value>,
+        UrlPath(ns): UrlPath<String>,
+        Json(mut secret): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
+        secret["metadata"]["namespace"] = json!(ns);
         pods.2.lock().unwrap().push(secret.clone());
         (StatusCode::CREATED, Json(secret))
     }
     async fn patch_secret(
         State(pods): State<Arc<Pods>>,
-        UrlPath(name): UrlPath<String>,
+        UrlPath((ns, name)): UrlPath<(String, String)>,
         Json(patch_body): Json<Value>,
     ) -> (StatusCode, Json<Value>) {
         if pods.5.load(Ordering::SeqCst) {
@@ -148,10 +173,10 @@ pub async fn sandboxes_with_pools_and_quotas(
             );
         }
         let mut secrets = pods.2.lock().unwrap();
-        let Some(secret) = secrets
-            .iter_mut()
-            .find(|s| s["metadata"]["name"] == name.as_str())
-        else {
+        let Some(secret) = secrets.iter_mut().find(|s| {
+            s["metadata"]["name"] == name.as_str()
+                && s["metadata"]["namespace"].as_str().unwrap_or("gitlab") == ns
+        }) else {
             return (StatusCode::NOT_FOUND, Json(Value::Null));
         };
         if let Some(owners) = patch_body["metadata"].get("ownerReferences") {
@@ -161,12 +186,15 @@ pub async fn sandboxes_with_pools_and_quotas(
     }
     async fn delete_secret(
         State(pods): State<Arc<Pods>>,
-        UrlPath(name): UrlPath<String>,
+        UrlPath((ns, name)): UrlPath<(String, String)>,
     ) -> StatusCode {
         pods.3.lock().unwrap().push(name.clone());
         let mut secrets = pods.2.lock().unwrap();
         let before = secrets.len();
-        secrets.retain(|s| s["metadata"]["name"] != name.as_str());
+        secrets.retain(|s| {
+            !(s["metadata"]["name"] == name.as_str()
+                && s["metadata"]["namespace"].as_str().unwrap_or("gitlab") == ns)
+        });
         if secrets.len() < before {
             StatusCode::OK
         } else {
@@ -176,15 +204,15 @@ pub async fn sandboxes_with_pools_and_quotas(
 
     let pods = Arc::new(Pods::default());
     let app = Router::new()
-        .route("/api/v1/namespaces/gitlab/pods", get(list).post(create))
+        .route("/api/v1/namespaces/{ns}/pods", get(list).post(create))
         .route(
-            "/api/v1/namespaces/gitlab/pods/{name}",
+            "/api/v1/namespaces/{ns}/pods/{name}",
             get(one).patch(patch_pod).delete(remove),
         )
-        .route("/api/v1/namespaces/gitlab/pods/{name}/log", get(log))
-        .route("/api/v1/namespaces/gitlab/secrets", post(create_secret))
+        .route("/api/v1/namespaces/{ns}/pods/{name}/log", get(log))
+        .route("/api/v1/namespaces/{ns}/secrets", post(create_secret))
         .route(
-            "/api/v1/namespaces/gitlab/secrets/{name}",
+            "/api/v1/namespaces/{ns}/secrets/{name}",
             patch(patch_secret).delete(delete_secret),
         )
         .with_state(pods.clone());

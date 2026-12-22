@@ -8,6 +8,7 @@ rust_library(
     visibility = ["//visibility:public"],
     deps = [
         "//:tls_roots",
+        "@rbe_crates//:base64",
         "@rbe_crates//:chrono",
         "@rbe_crates//:hex",
         "@rbe_crates//:once_cell",

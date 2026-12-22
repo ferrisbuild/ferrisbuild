@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { SearchIcon } from "lucide-react";
-import StatusBadge from "@/components/StatusBadge";
+import StatusBadge, { isProbeBuild } from "@/components/StatusBadge";
 import type { BuildSummary, TargetExecution } from "@/types";
 import {
   Card,
@@ -31,14 +31,23 @@ const BUCKETS: { key: Bucket; label: string }[] = [
   { key: "all", label: "All" },
 ];
 
+/** Whether a target failed directly or via a failed action such as a validation action. */
+export function isTargetFailed(target: TargetExecution): boolean {
+  return (
+    target.status === "failure" ||
+    target.status === "expected_failure" ||
+    (target.failed_actions ?? 0) > 0
+  );
+}
+
 /** A target ran if the ActionCache missed at least one of its actions. */
 function bucketTargets(targets: TargetExecution[]) {
-  const failed = targets.filter((t) => t.status === "failure");
+  const failed = targets.filter((t) => isTargetFailed(t));
   const executed = targets.filter(
-    (t) => t.status !== "failure" && (t.cache_misses ?? 0) > 0,
+    (t) => !isTargetFailed(t) && (t.cache_misses ?? 0) > 0,
   );
   const cached = targets.filter(
-    (t) => t.status !== "failure" && (t.cache_misses ?? 0) === 0,
+    (t) => !isTargetFailed(t) && (t.cache_misses ?? 0) === 0,
   );
   return { executed, cached, failed, all: targets };
 }
@@ -57,10 +66,11 @@ export default function TargetsTab({
   build: BuildSummary;
   targets: TargetExecution[];
 }) {
+  const probe = isProbeBuild(build);
   const buckets = useMemo(() => bucketTargets(targets), [targets]);
-  const [bucket, setBucket] = useState<Bucket>(
-    buckets.failed.length > 0 ? "failed" : "executed",
-  );
+  const [selectedBucket, setSelectedBucket] = useState<Bucket | null>(null);
+  const bucket: Bucket =
+    selectedBucket ?? (buckets.failed.length > 0 ? "failed" : "executed");
   const [query, setQuery] = useState("");
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -96,8 +106,12 @@ export default function TargetsTab({
             />
           </div>
         </CardAction>
-        <Tabs value={bucket} onValueChange={(v) => setBucket(v as Bucket)}>
-          <TabsList>
+        <Tabs
+          value={bucket}
+          onValueChange={(v) => setSelectedBucket(v as Bucket)}
+          className="min-w-0 max-w-full"
+        >
+          <TabsList className="w-full max-w-full flex-wrap justify-start gap-1 group-data-[orientation=horizontal]/tabs:h-auto sm:w-fit [&>[data-slot=tabs-trigger]]:h-8 [&>[data-slot=tabs-trigger]]:flex-none">
             {BUCKETS.map(({ key, label }) => (
               <TabsTrigger key={key} value={key}>
                 {label}
@@ -150,7 +164,17 @@ export default function TargetsTab({
                       {target.target_kind || "–"}
                     </TableCell>
                     <TableCell>
-                      <StatusBadge status={target.status} />
+                      <StatusBadge
+                        status={
+                          target.status === "expected_failure"
+                            ? "expected_failure"
+                            : isTargetFailed(target)
+                              ? probe
+                                ? "expected_failure"
+                                : "failure"
+                              : target.status
+                        }
+                      />
                     </TableCell>
                     <TableCell className="text-right text-xs tabular-nums">
                       {target.cache_hits ?? 0} hit · {target.cache_misses ?? 0}{" "}

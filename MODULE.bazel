@@ -5,18 +5,19 @@ module(
 
 bazel_dep(name = "aspect_bazel_lib", version = "2.22.5")
 bazel_dep(name = "aspect_rules_js", version = "3.6.1")
-bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "criu", version = "0.0.0")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "protobuf", version = "32.1", repo_name = "com_google_protobuf")
 bazel_dep(name = "rules_cc", version = "0.2.25")
+bazel_dep(name = "rules_distroless", version = "0.9.4")
 bazel_dep(name = "rules_oci", version = "2.3.0")
 bazel_dep(name = "rules_py", version = "2.0.0-rc1", repo_name = "aspect_rules_py")
 bazel_dep(name = "rules_rust", version = "0.70.0")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "rules_vite", version = "0.1.0")
 bazel_dep(name = "llvm", version = "0.8.24")
-bazel_dep(name = "zstd", version = "1.5.7")
+bazel_dep(name = "zstd", version = "1.5.7.bcr.1")
 
 local_path_override(
     module_name = "criu",
@@ -227,6 +228,11 @@ crate.spec(
     version = "1.0",
 )
 crate.spec(
+    package = "serde_yaml_ng",
+    repositories = ["rbe_crates"],
+    version = "0.10",
+)
+crate.spec(
     package = "sha2",
     repositories = ["rbe_crates"],
     version = "0.10",
@@ -412,6 +418,15 @@ shadcn.components(
 use_repo(shadcn, "rbe_shadcn")
 
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
+http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
+
+http_file(
+    name = "rbe_bazelisk_linux_arm64",
+    downloaded_file_path = "bazelisk",
+    executable = True,
+    sha256 = "b2bcc040c213b44586b121bda6d983c35df121b917c3a7a66fb16f2fa0df1a4f",
+    url = "https://github.com/bazelbuild/bazelisk/releases/download/v1.30.0/bazelisk-linux-arm64",
+)
 
 http_archive(
     name = "bubblewrap",
@@ -485,3 +500,53 @@ oci.pull(
     ],
 )
 use_repo(oci, "rbe_debian_bookworm_slim", "rbe_debian_bookworm_slim_linux_amd64", "rbe_debian_bookworm_slim_linux_arm64_v8")
+
+apt = use_extension("@rules_distroless//apt:extensions.bzl", "apt")
+apt.sources_list(
+    architectures = [
+        "arm64",
+        "all",
+    ],
+    components = ["main"],
+    suites = [
+        "bookworm",
+        "bookworm-updates",
+    ],
+    types = ["deb"],
+    uris = [
+        "https://snapshot.debian.org/archive/debian/20260101T000000Z",
+    ],
+)
+apt.sources_list(
+    architectures = [
+        "arm64",
+        "all",
+    ],
+    components = ["main"],
+    suites = ["bookworm-security"],
+    types = ["deb"],
+    uris = [
+        "https://snapshot.debian.org/archive/debian-security/20260101T000000Z",
+    ],
+)
+apt.install(
+    dependency_set = "rbe_ci_runner_apt",
+    packages = [
+        "ca-certificates:arm64",
+        "curl:arm64",
+        "diffutils:arm64",
+        "git:arm64",
+        "libstdc++6:arm64",
+        "patch:arm64",
+        "procps:arm64",
+        "python3:arm64",
+        "unzip:arm64",
+        "xz-utils:arm64",
+    ],
+    suites = [
+        "bookworm",
+        "bookworm-updates",
+        "bookworm-security",
+    ],
+)
+use_repo(apt, "rbe_ci_runner_apt")

@@ -52,12 +52,19 @@ function oncePerBuild(history: TargetExecution[]) {
     if (!seen) byBuild.set(ex.invocation_id, ex);
     else if (ex.status === "failure" && seen.status !== "failure")
       byBuild.set(ex.invocation_id, { ...seen, status: "failure" });
+    else if (
+      ex.status === "expected_failure" &&
+      seen.status !== "failure" &&
+      seen.status !== "expected_failure"
+    )
+      byBuild.set(ex.invocation_id, { ...seen, status: "expected_failure" });
   }
   return [...byBuild.values()];
 }
 
 function barColor(status: string) {
   if (status === "failure") return "bg-destructive";
+  if (status === "expected_failure") return "bg-muted-foreground";
   if (status === "cached") return "bg-chart-2";
   return "bg-success";
 }

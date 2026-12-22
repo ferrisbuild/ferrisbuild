@@ -4,6 +4,8 @@ import type {
   BuildStatusFilter,
   Page,
   BuildSummary,
+  CiJobsResponse,
+  CiJobView,
   GlobalStats,
   BuildEvent,
   BuildInputs,
@@ -222,6 +224,38 @@ export async function getExternals(
 ): Promise<ExternalsPage> {
   const { data } = await api.get<ExternalsPage>("/proxy/externals", {
     params: query,
+  });
+  return data;
+}
+
+export interface CiJobsQuery {
+  tenant?: string;
+  run_id?: string;
+  attempt?: string;
+  commit?: string;
+  job?: string;
+}
+
+/** Lists native GitHub CI jobs matching `query`, returning `[]` on 404. */
+export async function getCiJobs(query: CiJobsQuery = {}): Promise<CiJobView[]> {
+  try {
+    const { data } = await api.get<CiJobsResponse>("/ci-jobs", {
+      params: query,
+    });
+    return data.jobs ?? [];
+  } catch (e) {
+    if (axios.isAxiosError(e) && e.response?.status === 404) return [];
+    throw e;
+  }
+}
+
+/** Fetches the redacted pod log tail (`text/plain`) for a native CI job. */
+export async function getCiJobLog(logUrl: string): Promise<string> {
+  const headers = await authHeader();
+  const { data } = await axios.get<string>(logUrl, {
+    headers,
+    responseType: "text",
+    transformResponse: (r) => r,
   });
   return data;
 }

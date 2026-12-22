@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use prometheus::core::Collector;
 use prometheus::{
-    CounterVec, Encoder, Gauge, GaugeVec, HistogramOpts, HistogramVec, Opts, Registry, TextEncoder,
+    CounterVec, Encoder, Gauge, GaugeVec, Histogram, HistogramOpts, HistogramVec, Opts, Registry,
+    TextEncoder,
 };
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 use tokio::time::interval;
@@ -135,6 +136,18 @@ fn gauge_vec(registry: &Registry, name: &str, help: &str, labels: &[&str]) -> Ga
     registered(
         registry,
         GaugeVec::new(Opts::new(name, help), labels).expect("valid gauge definition"),
+    )
+}
+
+/// Buckets for native GitHub CI pod scheduling wait duration in seconds.
+const GITHUB_CI_SCHEDULING_BUCKETS: &[f64] =
+    &[1.0, 5.0, 10.0, 30.0, 60.0, 120.0, 180.0, 300.0, 600.0];
+
+fn histogram(registry: &Registry, name: &str, help: &str, buckets: &[f64]) -> Histogram {
+    registered(
+        registry,
+        Histogram::with_opts(HistogramOpts::new(name, help).buckets(buckets.to_vec()))
+            .expect("valid histogram definition"),
     )
 }
 
@@ -287,6 +300,13 @@ pub struct Metrics {
     github_webhook_total: CounterVec,
     github_status_posts_total: CounterVec,
     github_status_pending_age_seconds: Gauge,
+    github_ci_runs_total: CounterVec,
+    github_ci_jobs_total: CounterVec,
+    github_ci_active_jobs: Gauge,
+    github_ci_scheduling_seconds: Histogram,
+    github_ci_token_auth_total: CounterVec,
+    github_ci_deliveries_total: CounterVec,
+    github_ci_approvals_total: CounterVec,
     /// Bounded per-build graph requests, labelled by `route` and `outcome`.
     build_graph_requests_total: CounterVec,
     /// Overlay entries evicted from the independent build graph LRU.
@@ -884,6 +904,47 @@ impl Metrics {
                 "rbe_github_status_pending_age_seconds",
                 "Age of the oldest pending GitHub Commit Status",
             ),
+            github_ci_runs_total: counter_vec(
+                r,
+                "rbe_github_ci_runs_total",
+                "Native GitHub CI runs by event and outcome",
+                &["event", "outcome"],
+            ),
+            github_ci_jobs_total: counter_vec(
+                r,
+                "rbe_github_ci_jobs_total",
+                "Native GitHub CI jobs by terminal outcome",
+                &["outcome"],
+            ),
+            github_ci_active_jobs: gauge(
+                r,
+                "rbe_github_ci_active_jobs",
+                "Currently active native GitHub CI jobs",
+            ),
+            github_ci_scheduling_seconds: histogram(
+                r,
+                "rbe_github_ci_scheduling_seconds",
+                "Seconds a native GitHub CI pod waited to be scheduled and start",
+                GITHUB_CI_SCHEDULING_BUCKETS,
+            ),
+            github_ci_token_auth_total: counter_vec(
+                r,
+                "rbe_github_ci_token_auth_total",
+                "Native GitHub CI ephemeral token authentication attempts by outcome",
+                &["outcome"],
+            ),
+            github_ci_deliveries_total: counter_vec(
+                r,
+                "rbe_github_ci_deliveries_total",
+                "Native GitHub CI webhook deliveries processed by event and outcome",
+                &["event", "outcome"],
+            ),
+            github_ci_approvals_total: counter_vec(
+                r,
+                "rbe_github_ci_approvals_total",
+                "Native GitHub CI pull-request approvals by method and outcome",
+                &["method", "outcome"],
+            ),
             build_graph_requests_total: counter_vec(
                 r,
                 "rbe_build_graph_requests_total",
@@ -947,6 +1008,21 @@ impl Metrics {
                 .inc_by(0.0);
         }
         metrics.github_status_pending_age_seconds.set(0.0);
+        metrics.github_ci_active_jobs.set(0.0);
+        for outcome in ["ok", "revoked", "expired", "invalid", "denied"] {
+            metrics
+                .github_ci_token_auth_total
+                .with_label_values(&[outcome])
+                .inc_by(0.0);
+        }
+        for method in ["check_run", "label"] {
+            for outcome in ["approved", "duplicate", "denied", "stale"] {
+                metrics
+                    .github_ci_approvals_total
+                    .with_label_values(&[method, outcome])
+                    .inc_by(0.0);
+            }
+        }
         for route in ["snapshot", "delta"] {
             for outcome in ["ok", "error", "loading", "not_found", "traversal_limit"] {
                 metrics
@@ -1492,6 +1568,53 @@ impl Metrics {
     pub fn set_github_status_pending_age(&self, seconds: i64) {
         self.github_status_pending_age_seconds
             .set(seconds.max(0) as f64);
+    }
+
+    /// Records a native GitHub CI run lifecycle event (`event` e.g. `push`,
+    /// `pull_request`, `rerun`; `outcome` e.g. `started`, `awaiting_approval`,
+    /// `config_error`, `no_config`, `cancelled`, `completed`).
+    pub fn record_github_ci_run(&self, event: &str, outcome: &str) {
+        self.github_ci_runs_total
+            .with_label_values(&[event, outcome])
+            .inc();
+    }
+
+    /// Records a native GitHub CI job reaching a terminal or retried outcome.
+    pub fn record_github_ci_job(&self, outcome: &str) {
+        self.github_ci_jobs_total
+            .with_label_values(&[outcome])
+            .inc();
+    }
+
+    /// Sets the number of currently active native GitHub CI jobs.
+    pub fn set_github_ci_active_jobs(&self, count: usize) {
+        self.github_ci_active_jobs.set(count as f64);
+    }
+
+    /// Observes how long a native GitHub CI pod waited before starting.
+    pub fn observe_github_ci_scheduling_seconds(&self, seconds: f64) {
+        self.github_ci_scheduling_seconds.observe(seconds.max(0.0));
+    }
+
+    /// Records a `ferris_ci_v1` ephemeral token authentication outcome.
+    pub fn record_github_ci_token_auth(&self, outcome: &str) {
+        self.github_ci_token_auth_total
+            .with_label_values(&[outcome])
+            .inc();
+    }
+
+    /// Records a native GitHub CI webhook delivery outcome.
+    pub fn record_github_ci_delivery(&self, event: &str, outcome: &str) {
+        self.github_ci_deliveries_total
+            .with_label_values(&[event, outcome])
+            .inc();
+    }
+
+    /// Records a native GitHub CI pull-request approval attempt.
+    pub fn record_github_ci_approval(&self, method: &str, outcome: &str) {
+        self.github_ci_approvals_total
+            .with_label_values(&[method, outcome])
+            .inc();
     }
 
     /// Records one per-build graph request without unbounded tenant or invocation labels.
