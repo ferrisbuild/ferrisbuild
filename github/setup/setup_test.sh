@@ -771,6 +771,72 @@ run_setup "os-unsupported-freebsd" \
 assert_eq "$last_status" "1" "os-unsupported-freebsd exit"
 assert_file_contains "$last_stdout" "::error::unsupported operating system: FreeBSD" "os-unsupported-freebsd error"
 
+dual_stage="${work_root}/dual-stage"
+mkdir -p "$dual_stage"
+printf '#!/usr/bin/env bash\necho ferris-cli\n' > "${dual_stage}/ferris-cli"
+printf '#!/usr/bin/env bash\necho ferris-unified\n' > "${dual_stage}/ferris"
+chmod 0755 "${dual_stage}/ferris-cli" "${dual_stage}/ferris"
+dual_archive="${platform_fixtures}/ferrisbuild-4.4.0-darwin-arm64.tar.gz"
+tar -C "$dual_stage" -czf "$dual_archive" ./ferris-cli ./ferris
+if command -v sha256sum >/dev/null 2>&1; then
+  dual_digest="$(sha256sum "$dual_archive" | awk '{ print $1 }')"
+else
+  dual_digest="$(shasum -a 256 "$dual_archive" | awk '{ print $1 }')"
+fi
+run_setup "dual-archive-prefers-ferris-cli" \
+  "PATH=${platform_bin}:${PATH}" \
+  "FAKE_UNAME_S=Darwin" \
+  "FAKE_UNAME_M=arm64" \
+  "GITHUB_REPOSITORY=org/app" \
+  "FERRIS_SETUP_TENANT=gh-app" \
+  "FERRIS_SETUP_CLI=" \
+  "FERRIS_SETUP_VERSION=v4.4.0" \
+  "FERRIS_SETUP_SHA256=${dual_digest}" \
+  "FERRIS_SETUP_BES=true"
+assert_eq "$last_status" "0" "dual-archive-prefers-ferris-cli exit"
+assert_file_contains "$last_out" "ferris-cli=${last_runner_temp}/ferris-bin/ferris-cli" "dual-archive extracts ferris-cli"
+if [[ -e "${last_runner_temp}/ferris-bin/ferris" ]]; then
+  fail "dual-archive-prefers-ferris-cli must not extract ferris when ferris-cli is present"
+fi
+
+ferris_only_stage="${work_root}/ferris-only-stage"
+mkdir -p "$ferris_only_stage"
+printf '#!/usr/bin/env bash\necho ferris-unified\n' > "${ferris_only_stage}/ferris"
+chmod 0755 "${ferris_only_stage}/ferris"
+ferris_only_archive="${platform_fixtures}/ferrisbuild-4.4.1-darwin-arm64.tar.gz"
+tar -C "$ferris_only_stage" -czf "$ferris_only_archive" ./ferris
+if command -v sha256sum >/dev/null 2>&1; then
+  ferris_only_digest="$(sha256sum "$ferris_only_archive" | awk '{ print $1 }')"
+else
+  ferris_only_digest="$(shasum -a 256 "$ferris_only_archive" | awk '{ print $1 }')"
+fi
+run_setup "ferris-only-archive-fallback" \
+  "PATH=${platform_bin}:${PATH}" \
+  "FAKE_UNAME_S=Darwin" \
+  "FAKE_UNAME_M=arm64" \
+  "GITHUB_REPOSITORY=org/app" \
+  "FERRIS_SETUP_TENANT=gh-app" \
+  "FERRIS_SETUP_CLI=" \
+  "FERRIS_SETUP_VERSION=v4.4.1" \
+  "FERRIS_SETUP_SHA256=${ferris_only_digest}" \
+  "FERRIS_SETUP_BES=true"
+assert_eq "$last_status" "0" "ferris-only-archive-fallback exit"
+assert_file_contains "$last_out" "ferris-cli=${last_runner_temp}/ferris-bin/ferris" "ferris-only-archive falls back to ferris"
+
+ferris_path_dir="${work_root}/ferris-only-path"
+mkdir -p "$ferris_path_dir"
+printf '#!/usr/bin/env bash\nexit 0\n' > "${ferris_path_dir}/ferris"
+chmod 0755 "${ferris_path_dir}/ferris"
+run_setup "preinstalled-ferris-on-path" \
+  "PATH=${ferris_path_dir}:/usr/bin:/bin" \
+  "GITHUB_REPOSITORY=org/app" \
+  "FERRIS_SETUP_TENANT=gh-app" \
+  "FERRIS_SETUP_CLI=" \
+  "FERRIS_SETUP_VERSION=" \
+  "FERRIS_SETUP_BES=true"
+assert_eq "$last_status" "0" "preinstalled-ferris-on-path exit"
+assert_file_contains "$last_out" "ferris-cli=${ferris_path_dir}/ferris" "preinstalled-ferris-on-path resolves ferris"
+
 assert_file_contains "$action_yml" 'exec bash "${GITHUB_ACTION_PATH}/setup.sh"' "action.yml invokes setup.sh"
 assert_file_contains "$action_yml" "default: ferrisbuild/ferrisbuild" "action.yml release repo default"
 assert_file_not_contains "$action_yml" "default: ferrisbuild/ferrisrbe" "action.yml removes old release repo default"

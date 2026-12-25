@@ -8,7 +8,6 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/../../workspace.sh"
-# Built on this machine; build:macos's Apple cc toolchain leaves ring's C objects out of the link.
 bzl() { (cd "$ferris_workspace" && COSMOS_REMOTE=off bazel "$1" --noenable_platform_specific_config --ui_event_filters=-info,-stdout --noshow_progress "${@:2}"); }
 image=${1:?usage: run.sh <runner image>}
 dir=${FERRIS_LOCAL_DIR:-$HOME/.cache/ferris-producer-local}

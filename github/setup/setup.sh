@@ -167,6 +167,8 @@ if [[ -n "${FERRIS_SETUP_CLI:-}" ]]; then
   cli_path="$FERRIS_SETUP_CLI"
 elif [[ -z "${FERRIS_SETUP_VERSION:-}" ]] && command -v ferris-cli >/dev/null 2>&1; then
   cli_path="$(command -v ferris-cli)"
+elif [[ -z "${FERRIS_SETUP_VERSION:-}" ]] && command -v ferris >/dev/null 2>&1; then
+  cli_path="$(command -v ferris)"
 else
   if [[ -z "${FERRIS_SETUP_VERSION:-}" ]]; then
     echo "::error::set inputs.version (release tag) or inputs.ferris-cli when ferris-cli is not pre-installed"
@@ -231,9 +233,16 @@ else
     echo "::error::SHA-256 mismatch for ${archive}: expected ${expected_sha}, got ${actual_sha}"
     exit 1
   fi
-  tar -C "$bin_dir" -xzf "${dl_dir}/${archive}" ./ferris-cli 2>/dev/null || tar -C "$bin_dir" -xzf "${dl_dir}/${archive}" ferris-cli
-  chmod 0755 "${bin_dir}/ferris-cli"
-  cli_path="${bin_dir}/ferris-cli"
+  if tar -C "$bin_dir" -xzf "${dl_dir}/${archive}" ./ferris-cli 2>/dev/null || tar -C "$bin_dir" -xzf "${dl_dir}/${archive}" ferris-cli 2>/dev/null; then
+    chmod 0755 "${bin_dir}/ferris-cli"
+    cli_path="${bin_dir}/ferris-cli"
+  elif tar -C "$bin_dir" -xzf "${dl_dir}/${archive}" ./ferris 2>/dev/null || tar -C "$bin_dir" -xzf "${dl_dir}/${archive}" ferris 2>/dev/null; then
+    chmod 0755 "${bin_dir}/ferris"
+    cli_path="${bin_dir}/ferris"
+  else
+    echo "::error::archive ${archive} did not contain ferris-cli or ferris"
+    exit 1
+  fi
 fi
 
 audience="${FERRIS_SETUP_AUDIENCE:-https://${grpc_host}}"

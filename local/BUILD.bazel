@@ -1,16 +1,43 @@
 load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
 
+_WORKER_DATA = [
+    "//oci:worker.arm64",
+    "//third_party/bubblewrap:bwrap.linux_arm64",
+]
+
+_WORKER_ARGS = [
+    "$(rootpaths //oci:worker.arm64)",
+    "$(rootpaths //third_party/bubblewrap:bwrap.linux_arm64)",
+]
+
 sh_binary(
-    name = "up",
+    name = "up_host",
     srcs = ["up.sh"],
     args = [
         "$(rootpath //:ferris-server)",
-        "$(rootpaths //oci:worker.arm64)",
-        "$(rootpaths //third_party/bubblewrap:bwrap.linux_arm64)",
-    ],
+    ] + _WORKER_ARGS,
     data = [
         "//:ferris-server",
-        "//oci:worker.arm64",
-        "//third_party/bubblewrap:bwrap.linux_arm64",
-    ],
+    ] + _WORKER_DATA,
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+sh_binary(
+    name = "up_podman",
+    srcs = ["up.sh"],
+    args = [
+        "--server-loader",
+        "$(rootpath //oci:server.arm64.image.load)",
+    ] + _WORKER_ARGS,
+    data = [
+        "//oci:server.arm64.image.load",
+    ] + _WORKER_DATA,
+)
+
+alias(
+    name = "up",
+    actual = select({
+        "@platforms//os:macos": ":up_podman",
+        "//conditions:default": ":up_host",
+    }),
 )

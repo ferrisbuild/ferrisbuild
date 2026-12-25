@@ -322,6 +322,31 @@ fn combine_worker_tokens(worker_tokens_raw: &str, public_worker_token_raw: &str)
 }
 
 impl AuthConfig {
+    /// Open configuration with HTTP and gRPC authentication disabled, never
+    /// reading the process environment.
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            grpc_enabled: false,
+            issuer: None,
+            allowed_clients: Vec::new(),
+            required_role: None,
+            required_group: None,
+            static_tokens: Vec::new(),
+            readonly_tokens: Vec::new(),
+            warm_reader_tokens: Vec::new(),
+            warm_producer_tokens: Vec::new(),
+            worker_tokens: Vec::new(),
+            tenancy: TenancyConfig::default(),
+            sandbox_role: None,
+            claims: ClaimMapping::default(),
+            github_oidc: None,
+            github_oidc_path: None,
+            public_bes_tenants: Vec::new(),
+            native_ci_keys: None,
+        }
+    }
+
     /// Loads [`AuthConfig`] from the process environment, failing if
     /// `FERRIS_GITHUB_OIDC_CONFIG` is set but unreadable or invalid.
     pub fn try_from_env() -> anyhow::Result<Self> {
@@ -1106,6 +1131,12 @@ pub struct AuthState {
 }
 
 impl AuthState {
+    /// Open authentication state for local mode, never reading the process
+    /// environment.
+    pub fn disabled() -> Self {
+        Self::new(AuthConfig::disabled())
+    }
+
     pub fn new(mut config: AuthConfig) -> Self {
         let mut worker_members: Vec<(String, Membership, WorkerPool)> = Vec::new();
         for entry in &config.worker_tokens {

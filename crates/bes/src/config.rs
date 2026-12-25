@@ -37,7 +37,21 @@ pub struct BesConfig {
     pub retention_interval: Duration,
 }
 
+/// Default disk cap for local BES storage (`512 MiB`).
+pub const LOCAL_MAX_SIZE_BYTES: u64 = 512 * 1024 * 1024;
+
 impl BesConfig {
+    /// Local-mode BES configuration rooted at `data_dir`, never reading the
+    /// process environment.
+    pub fn local(data_dir: PathBuf) -> Self {
+        Self {
+            data_dir,
+            max_retention_days: None,
+            max_size_bytes: Some(LOCAL_MAX_SIZE_BYTES),
+            retention_interval: DEFAULT_RETENTION_INTERVAL,
+        }
+    }
+
     /// Reads `FERRIS_BES_DATA_DIR` (default `/data/bes`),
     /// `FERRIS_BES_MAX_RETENTION_DAYS`, `FERRIS_BES_MAX_SIZE_GB` (fractions
     /// allowed) and `FERRIS_BES_RETENTION_INTERVAL_SECS` (default 6 h); a

@@ -38,7 +38,10 @@ git_override(
 single_version_override(
     module_name = "rules_rust",
     patch_strip = 1,
-    patches = ["//third_party/patches:rules_rust-0001-coverage-extra-objects.patch"],
+    patches = [
+        "//third_party/patches:rules_rust-0001-coverage-extra-objects.patch",
+        "//third_party/patches:rules_rust-0002-apple-support-ar-wrapper.patch",
+    ],
     version = "0.70.0",
 )
 

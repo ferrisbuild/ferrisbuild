@@ -79,11 +79,44 @@ fn env_config(var: impl Fn(&str) -> Option<String>, public_bes: bool) -> serde_j
     serde_json::Value::Object(map)
 }
 
-fn env_config_script(public_bes: bool, public_only_host: bool) -> String {
+/// Runtime `env-config` values injected into `index.html`.
+#[derive(Clone)]
+pub struct EmbeddedUiEnv {
+    oidc_config: serde_json::Value,
+    public_bes_hosts: Vec<String>,
+    public_bes: PublicBesFn,
+}
+
+impl EmbeddedUiEnv {
+    /// Reads OIDC and public-BES-host settings from the process environment.
+    pub fn from_env(public_bes: PublicBesFn) -> Self {
+        Self {
+            oidc_config: OIDC_ENV_CONFIG.clone(),
+            public_bes_hosts: PUBLIC_BES_HOSTS.clone(),
+            public_bes,
+        }
+    }
+
+    /// Empty runtime configuration for local mode, never reading process
+    /// environment variables.
+    pub fn local() -> Self {
+        Self {
+            oidc_config: serde_json::Value::Object(serde_json::Map::new()),
+            public_bes_hosts: Vec::new(),
+            public_bes: Arc::new(|| false),
+        }
+    }
+}
+
+fn env_config_script_with(
+    oidc_config: &serde_json::Value,
+    public_bes: bool,
+    public_only_host: bool,
+) -> String {
     let mut payload = if public_only_host {
         serde_json::Value::Object(serde_json::Map::new())
     } else {
-        OIDC_ENV_CONFIG.clone()
+        oidc_config.clone()
     };
     if public_bes {
         if let serde_json::Value::Object(map) = &mut payload {
@@ -96,10 +129,20 @@ fn env_config_script(public_bes: bool, public_only_host: bool) -> String {
     )
 }
 
+#[cfg(test)]
+fn env_config_script(public_bes: bool, public_only_host: bool) -> String {
+    env_config_script_with(&OIDC_ENV_CONFIG, public_bes, public_only_host)
+}
+
 /// `index.html` with the runtime configuration injected. Content that is not
 /// valid UTF-8 is served unchanged.
-fn render_index(contents: &[u8], public_bes: bool, public_only_host: bool) -> Vec<u8> {
-    let script = env_config_script(public_bes, public_only_host);
+fn render_index(
+    contents: &[u8],
+    oidc_config: &serde_json::Value,
+    public_bes: bool,
+    public_only_host: bool,
+) -> Vec<u8> {
+    let script = env_config_script_with(oidc_config, public_bes, public_only_host);
     std::str::from_utf8(contents)
         .map(|html| html.replace(ENV_CONFIG_MARKER, &script).into_bytes())
         .unwrap_or_else(|_| contents.to_vec())
@@ -117,13 +160,33 @@ pub fn with_embedded_ui_config(
     assets: &'static Dir<'static>,
     public_bes: PublicBesFn,
 ) -> Router {
+    with_embedded_ui_env(router, assets, EmbeddedUiEnv::from_env(public_bes))
+}
+
+/// [`with_embedded_ui`] with explicit runtime configuration injected into
+/// `index.html`.
+pub fn with_embedded_ui_env(
+    router: Router,
+    assets: &'static Dir<'static>,
+    ui_env: EmbeddedUiEnv,
+) -> Router {
+    let ui_env = Arc::new(ui_env);
     router.fallback(move |headers: HeaderMap, uri: Uri| {
-        let public_bes = public_bes();
+        let ui_env = Arc::clone(&ui_env);
+        let public_bes = (ui_env.public_bes)();
         let host = headers
             .get(header::HOST)
             .and_then(|value| value.to_str().ok());
-        let public_only_host = is_public_bes_host(host, &PUBLIC_BES_HOSTS);
-        async move { serve(assets, uri.path(), public_bes, public_only_host) }
+        let public_only_host = is_public_bes_host(host, &ui_env.public_bes_hosts);
+        async move {
+            serve(
+                assets,
+                uri.path(),
+                &ui_env.oidc_config,
+                public_bes,
+                public_only_host,
+            )
+        }
     })
 }
 
@@ -132,6 +195,7 @@ pub fn with_embedded_ui_config(
 fn serve(
     assets: &'static Dir<'static>,
     path: &str,
+    oidc_config: &serde_json::Value,
     public_bes: bool,
     public_only_host: bool,
 ) -> Response {
@@ -161,7 +225,7 @@ fn serve(
     };
     let is_index = file.path() == std::path::Path::new(INDEX_HTML);
     let body = if is_index {
-        render_index(file.contents(), public_bes, public_only_host)
+        render_index(file.contents(), oidc_config, public_bes, public_only_host)
     } else {
         file.contents().to_vec()
     };
@@ -369,5 +433,34 @@ mod tests {
         );
         assert!(!public_script.contains("OIDC_ISSUER"));
         assert!(!public_script.contains("OIDC_CLIENT_ID"));
+    }
+
+    #[tokio::test]
+    async fn local_embedded_ui_serves_empty_env_config() {
+        let non_empty_oidc = serde_json::json!({
+            "OIDC_ISSUER": "https://issuer.example.com",
+            "OIDC_CLIENT_ID": "ferris-rbe-ui",
+        });
+        assert!(env_config_script_with(&non_empty_oidc, false, false).contains("OIDC_ISSUER"));
+
+        let app = with_embedded_ui_env(Router::new(), &INDEX_WITH_MARKER, EmbeddedUiEnv::local());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header(header::HOST, "127.0.0.1:8088")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8_lossy(&body);
+        assert!(html.contains(ENV_CONFIG_MARKER), "{html}");
+        assert!(!html.contains("OIDC_ISSUER"), "{html}");
+        assert!(!html.contains("PUBLIC_BES"), "{html}");
     }
 }

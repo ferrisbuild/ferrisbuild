@@ -1,0 +1,15 @@
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+
+exports_files(
+    ["render_formula.sh"],
+    visibility = ["//visibility:public"],
+)
+
+sh_test(
+    name = "render_formula_test",
+    srcs = ["render_formula_test.sh"],
+    data = ["render_formula.sh"],
+    env = {
+        "FERRIS_RENDER_FORMULA": "$(rootpath render_formula.sh)",
+    },
+)

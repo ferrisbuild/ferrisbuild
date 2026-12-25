@@ -1,9 +1,9 @@
 //! CAS backend over a remote REAPI `ContentAddressableStorage` and
 //! `ByteStream` service, such as `bazel-remote`.
 //!
-//! Lookups degrade instead of failing: a failed existence check or read is
-//! reported as a missing blob, which callers resolve by uploading or
-//! executing again. Writes surface their errors.
+//! Existence checks degrade on transport failure so callers re-upload rather
+//! than trusting an unknown state. Reads and writes surface RPC errors and
+//! non-`OK`/`NOT_FOUND` statuses; only `NOT_FOUND` is reported as missing.
 //!
 //! Lookups and reads are idempotent, so a transport failure (the connection
 //! reset or closed with a GOAWAY, as during a rollout of the server) is
@@ -44,9 +44,15 @@ const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
 const ENV_MAX_GRPC_MSG_SIZE: &str = "FERRIS_MAX_GRPC_MSG_SIZE";
 const DEFAULT_MAX_GRPC_MSG_SIZE: usize = 100 * 1024 * 1024;
 
-/// Largest blob that [`CasBackend::read_stream`] fetches with a unary batch
-/// read when the ByteStream read cannot be started.
-const UNARY_READ_FALLBACK_LIMIT: i64 = 4 * 1024 * 1024;
+/// Largest blob fetched with a unary `BatchReadBlobs` call; blobs at or above
+/// this size (matching the server's 4 MiB batch limit) are read over
+/// `ByteStream`, and [`CasBackend::read_stream`] only falls back to unary
+/// batch reads below it.
+const MAX_BATCH_READ_BYTES: i64 = 4 * 1024 * 1024;
+
+/// Cap on the initial buffer pre-allocation when collecting a ByteStream read
+/// into memory so a corrupt digest size cannot trigger an unbounded allocation.
+const MAX_READ_PREALLOC_BYTES: i64 = 64 * 1024 * 1024;
 
 /// Depth of the channel feeding a ByteStream upload.
 const UPLOAD_CHANNEL_DEPTH: usize = 64;
@@ -301,6 +307,137 @@ impl GrpcCasBackend {
             digest_function: SHA256_DIGEST_FUNCTION,
         }
     }
+
+    async fn read_batch_single(&self, digest: &DigestInfo) -> CasResult<Option<Bytes>> {
+        let request = self.batch_read_request(std::slice::from_ref(digest));
+        let response = retry_transient("BatchReadBlobs", || {
+            let mut client = self.client.clone();
+            let request = request.clone();
+            async move { client.batch_read_blobs(request).await }
+        })
+        .await;
+        match response {
+            Ok(response) => {
+                let Some(item) = response.into_inner().responses.into_iter().next() else {
+                    return Err(CasError::Storage(format!(
+                        "BatchReadBlobs returned no response for {}",
+                        digest.hash_to_string()
+                    )));
+                };
+                let code = item.status.as_ref().map(|s| s.code).unwrap_or(0);
+                if code == Code::Ok as i32 {
+                    Ok(Some(item.data.into()))
+                } else if code == Code::NotFound as i32 {
+                    Ok(None)
+                } else {
+                    let message = item
+                        .status
+                        .as_ref()
+                        .map(|s| s.message.as_str())
+                        .unwrap_or("");
+                    Err(CasError::Storage(format!(
+                        "BatchReadBlobs failed for {}: code {} ({})",
+                        digest.hash_to_string(),
+                        code,
+                        message
+                    )))
+                }
+            }
+            Err(e) if e.code() == Code::NotFound => Ok(None),
+            Err(e) => {
+                warn!("Failed to read blob {}: {}", digest.hash_to_string(), e);
+                Err(CasError::Storage(format!(
+                    "gRPC read failed for {}: {}",
+                    digest.hash_to_string(),
+                    e
+                )))
+            }
+        }
+    }
+
+    async fn read_bytestream(&self, digest: &DigestInfo) -> CasResult<Option<Bytes>> {
+        let mut request = ReadRequest {
+            resource_name: format!(
+                "{}blobs/{}/{}",
+                instance_prefix(&self.instance_name),
+                digest.hash_to_string(),
+                digest.size
+            ),
+            read_offset: 0,
+            read_limit: 0,
+        };
+        let response = retry_transient("ByteStream read", || {
+            let mut client = self.byte_stream_client.clone();
+            let request = request.clone();
+            async move { client.read(request).await }
+        })
+        .await;
+        let mut inner = match response {
+            Ok(response) => response.into_inner(),
+            Err(e) if e.code() == Code::NotFound => return Ok(None),
+            Err(e) => {
+                warn!(
+                    "Failed to start ByteStream read for {}: {}",
+                    digest.hash_to_string(),
+                    e
+                );
+                return Err(CasError::Storage(format!(
+                    "ByteStream read failed for {}: {}",
+                    digest.hash_to_string(),
+                    e
+                )));
+            }
+        };
+
+        let mut buf = Vec::with_capacity(digest.size.clamp(0, MAX_READ_PREALLOC_BYTES) as usize);
+        let mut resumes = 0;
+        loop {
+            match inner.message().await {
+                Ok(Some(chunk)) => {
+                    request.read_offset += chunk.data.len() as i64;
+                    buf.extend_from_slice(&chunk.data);
+                }
+                Ok(None) => return Ok(Some(Bytes::from(buf))),
+                Err(status) if status.code() == Code::NotFound && request.read_offset == 0 => {
+                    return Ok(None);
+                }
+                Err(status) if is_transient(&status) && resumes + 1 < READ_ATTEMPTS => {
+                    resumes += 1;
+                    warn!(
+                        "ByteStream read of {} cut off at offset {} ({}), resuming",
+                        request.resource_name,
+                        request.read_offset,
+                        status.message()
+                    );
+                    tokio::time::sleep(READ_RETRY_BACKOFF * (1 << resumes)).await;
+                    let reopened = retry_transient("ByteStream read", || {
+                        let mut client = self.byte_stream_client.clone();
+                        let request = request.clone();
+                        async move { client.read(request).await }
+                    })
+                    .await;
+                    match reopened {
+                        Ok(response) => inner = response.into_inner(),
+                        Err(e) if e.code() == Code::NotFound && request.read_offset == 0 => {
+                            return Ok(None);
+                        }
+                        Err(e) => {
+                            return Err(CasError::Storage(format!(
+                                "ByteStream read error for {}: {e}",
+                                digest.hash_to_string()
+                            )));
+                        }
+                    }
+                }
+                Err(status) => {
+                    return Err(CasError::Storage(format!(
+                        "ByteStream read error for {}: {status}",
+                        digest.hash_to_string()
+                    )));
+                }
+            }
+        }
+    }
 }
 
 /// The start of a ByteStream resource name: `<instance>/`, or nothing for
@@ -411,8 +548,10 @@ impl CasBackend for GrpcCasBackend {
         }
     }
 
-    /// A failed RPC or a non-OK status for the blob is reported as not
-    /// present.
+    /// Reads a blob over `BatchReadBlobs` when it fits below
+    /// [`MAX_BATCH_READ_BYTES`], or over `ByteStream` otherwise. Returns
+    /// `Ok(None)` only on `NOT_FOUND`; RPC errors and other per-blob statuses
+    /// propagate as errors.
     async fn read(&self, digest: &DigestInfo) -> CasResult<Option<Bytes>> {
         trace!(
             "GrpcCasBackend::read() called for digest: {} (size={})",
@@ -420,30 +559,15 @@ impl CasBackend for GrpcCasBackend {
             digest.size
         );
 
-        let request = self.batch_read_request(std::slice::from_ref(digest));
-        let response = retry_transient("BatchReadBlobs", || {
-            let mut client = self.client.clone();
-            let request = request.clone();
-            async move { client.batch_read_blobs(request).await }
-        })
-        .await;
-        match response {
-            Ok(response) => Ok(response
-                .into_inner()
-                .responses
-                .into_iter()
-                .next()
-                .filter(|response| response.status.as_ref().map(|s| s.code).unwrap_or(0) == 0)
-                .map(|response| response.data.into())),
-            Err(e) => {
-                warn!("Failed to read blob {}: {}", digest.hash_to_string(), e);
-                Ok(None)
-            }
+        if digest.size >= MAX_BATCH_READ_BYTES {
+            self.read_bytestream(digest).await
+        } else {
+            self.read_batch_single(digest).await
         }
     }
 
-    /// Blobs the remote reports with a non-OK status come back as `None`; a
-    /// failed RPC fails the whole batch.
+    /// Blobs the remote reports as `NOT_FOUND` come back as `None`; any other
+    /// non-OK status or failed RPC fails the whole batch.
     async fn batch_read(
         &self,
         digests: &[DigestInfo],
@@ -471,8 +595,24 @@ impl CasBackend for GrpcCasBackend {
                 .into_iter()
                 .map(|response| {
                     let digest = response_digest(response.digest, "read")?;
-                    let ok = response.status.as_ref().map(|s| s.code).unwrap_or(0) == 0;
-                    Ok((digest, ok.then(|| response.data.into())))
+                    let code = response.status.as_ref().map(|s| s.code).unwrap_or(0);
+                    if code == Code::Ok as i32 {
+                        Ok((digest, Some(response.data.into())))
+                    } else if code == Code::NotFound as i32 {
+                        Ok((digest, None))
+                    } else {
+                        let message = response
+                            .status
+                            .as_ref()
+                            .map(|s| s.message.as_str())
+                            .unwrap_or("");
+                        Err(CasError::Storage(format!(
+                            "BatchReadBlobs failed for {}: code {} ({})",
+                            digest.hash_to_string(),
+                            code,
+                            message
+                        )))
+                    }
                 })
                 .collect(),
             Err(e) => {
@@ -483,8 +623,9 @@ impl CasBackend for GrpcCasBackend {
     }
 
     /// Streams the blob over ByteStream, resuming at the offset reached when
-    /// a transient failure cuts it off. When the stream cannot be started,
-    /// blobs under 4 MiB are fetched with a unary read instead.
+    /// a transient failure cuts it off. When the stream cannot be started for
+    /// a reason other than `NOT_FOUND`, blobs below [`MAX_BATCH_READ_BYTES`]
+    /// are fetched with a unary batch read instead.
     async fn read_stream(
         &self,
         digest: &DigestInfo,
@@ -514,16 +655,17 @@ impl CasBackend for GrpcCasBackend {
                 request,
                 response.into_inner(),
             ))),
+            Err(e) if e.code() == Code::NotFound => Ok(None),
             Err(e) => {
                 warn!(
                     "Failed to start ByteStream read for {}: {}",
                     digest.hash_to_string(),
                     e
                 );
-                if digest.size >= UNARY_READ_FALLBACK_LIMIT {
+                if digest.size >= MAX_BATCH_READ_BYTES {
                     return Err(CasError::Storage(format!("ByteStream read failed: {}", e)));
                 }
-                Ok(self.read(digest).await?.map(|data| {
+                Ok(self.read_batch_single(digest).await?.map(|data| {
                     Box::pin(futures::stream::once(async move { Ok(data) }))
                         as BoxStream<'static, CasResult<Bytes>>
                 }))
@@ -918,5 +1060,272 @@ mod tests {
         let error = read_all(&backend, &digest).await.unwrap_err();
         assert!(error.to_string().contains("connection reset"), "{error}");
         assert_eq!(offsets.lock().len(), READ_ATTEMPTS as usize);
+    }
+
+    #[derive(Clone)]
+    struct ConfigurableCas {
+        blobs: Arc<parking_lot::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        batch_limit: i64,
+        batch_rpc_error: Option<Code>,
+        batch_item_error: Option<Code>,
+        bytestream_rpc_error: Option<Code>,
+        stream_not_found_immediately: bool,
+    }
+
+    #[tonic::async_trait]
+    impl ContentAddressableStorage for ConfigurableCas {
+        type GetTreeStream = ReceiverStream<Result<GetTreeResponse, Status>>;
+
+        async fn find_missing_blobs(
+            &self,
+            _: Request<FindMissingBlobsRequest>,
+        ) -> Result<Response<FindMissingBlobsResponse>, Status> {
+            Err(Status::unimplemented("find_missing_blobs"))
+        }
+
+        async fn batch_update_blobs(
+            &self,
+            _: Request<BatchUpdateBlobsRequest>,
+        ) -> Result<Response<BatchUpdateBlobsResponse>, Status> {
+            Err(Status::unimplemented("batch_update_blobs"))
+        }
+
+        async fn batch_read_blobs(
+            &self,
+            request: Request<BatchReadBlobsRequest>,
+        ) -> Result<Response<BatchReadBlobsResponse>, Status> {
+            if let Some(code) = self.batch_rpc_error {
+                return Err(Status::new(code, "injected batch RPC error"));
+            }
+            let req = request.into_inner();
+            let total: i64 = req
+                .digests
+                .iter()
+                .fold(0i64, |sum, d| sum.saturating_add(d.size_bytes));
+            if total > self.batch_limit {
+                return Err(Status::invalid_argument(format!(
+                    "BatchReadBlobs asks for {total} bytes, over limit {}",
+                    self.batch_limit
+                )));
+            }
+            let blobs = self.blobs.lock();
+            let responses = req
+                .digests
+                .into_iter()
+                .map(|digest| {
+                    if let Some(code) = self.batch_item_error {
+                        return rbe_proto::build::bazel::remote::execution::v2::batch_read_blobs_response::Response {
+                            digest: Some(digest),
+                            data: Vec::new(),
+                            compressor: 0,
+                            status: Some(rbe_proto::google::rpc::Status {
+                                code: code as i32,
+                                message: "injected item error".into(),
+                                ..Default::default()
+                            }),
+                        };
+                    }
+                    match blobs.get(&digest.hash) {
+                        Some(data) => rbe_proto::build::bazel::remote::execution::v2::batch_read_blobs_response::Response {
+                            digest: Some(digest),
+                            data: data.clone(),
+                            compressor: 0,
+                            status: Some(rbe_proto::google::rpc::Status {
+                                code: Code::Ok as i32,
+                                ..Default::default()
+                            }),
+                        },
+                        None => rbe_proto::build::bazel::remote::execution::v2::batch_read_blobs_response::Response {
+                            digest: Some(digest),
+                            data: Vec::new(),
+                            compressor: 0,
+                            status: Some(rbe_proto::google::rpc::Status {
+                                code: Code::NotFound as i32,
+                                message: "Blob not found".into(),
+                                ..Default::default()
+                            }),
+                        },
+                    }
+                })
+                .collect();
+            Ok(Response::new(BatchReadBlobsResponse { responses }))
+        }
+
+        async fn get_tree(
+            &self,
+            _: Request<GetTreeRequest>,
+        ) -> Result<Response<Self::GetTreeStream>, Status> {
+            Err(Status::unimplemented("get_tree"))
+        }
+
+        async fn split_blob(
+            &self,
+            _: Request<SplitBlobRequest>,
+        ) -> Result<Response<SplitBlobResponse>, Status> {
+            Err(Status::unimplemented("split_blob"))
+        }
+
+        async fn splice_blob(
+            &self,
+            _: Request<SpliceBlobRequest>,
+        ) -> Result<Response<SpliceBlobResponse>, Status> {
+            Err(Status::unimplemented("splice_blob"))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl ByteStream for ConfigurableCas {
+        type ReadStream = ReceiverStream<Result<ReadResponse, Status>>;
+
+        async fn read(
+            &self,
+            request: Request<ReadRequest>,
+        ) -> Result<Response<Self::ReadStream>, Status> {
+            if let Some(code) = self.bytestream_rpc_error {
+                return Err(Status::new(code, "injected ByteStream RPC error"));
+            }
+            let req = request.into_inner();
+            let hash = req
+                .resource_name
+                .split('/')
+                .rev()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            let data = self.blobs.lock().get(&hash).cloned();
+            if data.is_none() && self.stream_not_found_immediately {
+                return Err(Status::not_found("Blob not found"));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                let Some(data) = data else {
+                    let _ = tx.send(Err(Status::not_found("Blob not found"))).await;
+                    return;
+                };
+                let start = req.read_offset.max(0) as usize;
+                let end = match req.read_limit {
+                    0 => data.len(),
+                    limit => (start + limit.max(0) as usize).min(data.len()),
+                };
+                for chunk in data[start..end].chunks(256 * 1024) {
+                    if tx
+                        .send(Ok(ReadResponse {
+                            data: chunk.to_vec(),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            Ok(Response::new(ReceiverStream::new(rx)))
+        }
+
+        async fn write(
+            &self,
+            _: Request<Streaming<WriteRequest>>,
+        ) -> Result<Response<WriteResponse>, Status> {
+            Err(Status::unimplemented("write"))
+        }
+
+        async fn query_write_status(
+            &self,
+            _: Request<QueryWriteStatusRequest>,
+        ) -> Result<Response<QueryWriteStatusResponse>, Status> {
+            Err(Status::unimplemented("query_write_status"))
+        }
+    }
+
+    async fn serve_cas(cas: ConfigurableCas) -> GrpcCasBackend {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(ContentAddressableStorageServer::new(cas.clone()))
+                .add_service(ByteStreamServer::new(cas))
+                .serve_with_incoming(incoming),
+        );
+        GrpcCasBackend::new(&address.to_string(), BearerAuth::default())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_uses_bytestream_for_blobs_over_the_batch_limit() {
+        let (data, digest) = sample(4 * 1024 * 1024 + 65_536);
+        let cas = ConfigurableCas {
+            blobs: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::from([
+                (digest.hash_to_string(), data.clone()),
+            ]))),
+            batch_limit: 4 * 1024 * 1024,
+            batch_rpc_error: None,
+            batch_item_error: None,
+            bytestream_rpc_error: None,
+            stream_not_found_immediately: false,
+        };
+        let backend = serve_cas(cas).await;
+
+        let read = backend.read(&digest).await.unwrap().unwrap();
+        assert_eq!(read.as_ref(), data.as_slice());
+    }
+
+    #[tokio::test]
+    async fn read_returns_none_for_missing_blobs_over_the_batch_limit() {
+        let (_, missing) = sample(4 * 1024 * 1024 + 1024);
+        for immediate in [false, true] {
+            let cas = ConfigurableCas {
+                blobs: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+                batch_limit: 4 * 1024 * 1024,
+                batch_rpc_error: None,
+                batch_item_error: None,
+                bytestream_rpc_error: None,
+                stream_not_found_immediately: immediate,
+            };
+            let backend = serve_cas(cas).await;
+            assert!(backend.read(&missing).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn read_propagates_rpc_errors_and_non_not_found_item_statuses() {
+        let (_, small) = sample(128);
+        let (_, large) = sample(4 * 1024 * 1024 + 1024);
+
+        let rpc_err_backend = serve_cas(ConfigurableCas {
+            blobs: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            batch_limit: 4 * 1024 * 1024,
+            batch_rpc_error: Some(Code::PermissionDenied),
+            batch_item_error: None,
+            bytestream_rpc_error: Some(Code::Internal),
+            stream_not_found_immediately: false,
+        })
+        .await;
+        assert!(rpc_err_backend.read(&small).await.is_err());
+        assert!(rpc_err_backend.read(&large).await.is_err());
+
+        let item_err_backend = serve_cas(ConfigurableCas {
+            blobs: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            batch_limit: 4 * 1024 * 1024,
+            batch_rpc_error: None,
+            batch_item_error: Some(Code::Internal),
+            bytestream_rpc_error: None,
+            stream_not_found_immediately: false,
+        })
+        .await;
+        assert!(item_err_backend.read(&small).await.is_err());
+
+        let missing_backend = serve_cas(ConfigurableCas {
+            blobs: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            batch_limit: 4 * 1024 * 1024,
+            batch_rpc_error: None,
+            batch_item_error: None,
+            bytestream_rpc_error: None,
+            stream_not_found_immediately: false,
+        })
+        .await;
+        assert!(missing_backend.read(&small).await.unwrap().is_none());
     }
 }

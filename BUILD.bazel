@@ -73,16 +73,15 @@ rust_binary(
     ],
 )
 
-# The cli target lives in src/cli/, not src/bin/: the worker target globs every
-# src/bin/*.rs into its own sources and would swallow this binary.
-rust_binary(
-    name = "ferris-cli",
+rust_library(
+    name = "ferris_cli_lib",
     srcs = glob(
         ["src/cli/**/*.rs"],
+        exclude = ["src/cli/main.rs"],
     ),
-    crate_root = "src/cli/main.rs",
+    crate_name = "ferris_cli",
+    crate_root = "src/cli/lib.rs",
     edition = "2021",
-    stamp = 0,
     visibility = ["//visibility:public"],
     deps = [
         ":tls_roots",
@@ -99,6 +98,59 @@ rust_binary(
         "@rbe_crates//:sha2",
         "@rbe_crates//:tokio",
         "@rbe_crates//:uuid",
+    ],
+)
+
+rust_binary(
+    name = "ferris-cli",
+    srcs = ["src/cli/main.rs"],
+    crate_root = "src/cli/main.rs",
+    edition = "2021",
+    stamp = 0,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":ferris_cli_lib",
+        "@rbe_crates//:tokio",
+    ],
+)
+
+rust_binary(
+    name = "ferris",
+    srcs = glob(["src/ferris/**/*.rs"]),
+    compile_data = [":ui_dist"],
+    crate_root = "src/ferris/main.rs",
+    edition = "2021",
+    rustc_env = {
+        "RBE_UI_DIST": "$(execpath :ui_dist)",
+    },
+    stamp = 0,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":ferris_cli_lib",
+        "//crates/core",
+        "//crates/server",
+        "@rbe_crates//:anyhow",
+        "@rbe_crates//:chrono",
+        "@rbe_crates//:include_dir",
+        "@rbe_crates//:libc",
+        "@rbe_crates//:serde",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:tokio",
+        "@rbe_crates//:tracing",
+        "@rbe_crates//:tracing-subscriber",
+    ],
+)
+
+rust_test(
+    name = "ferris_test",
+    crate = ":ferris",
+    data = [":ferris"],
+    edition = "2021",
+    env = {
+        "FERRIS_BIN": "$(rootpath :ferris)",
+    },
+    deps = [
+        "@rbe_crates//:tempfile",
     ],
 )
 
@@ -125,7 +177,7 @@ rust_test(
 
 rust_test(
     name = "cli_test",
-    crate = ":ferris-cli",
+    crate = ":ferris_cli_lib",
     data = ["//github/setup:setup.sh"],
     edition = "2021",
     env = {

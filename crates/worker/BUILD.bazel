@@ -40,6 +40,8 @@ rust_test(
     tags = ["rbe-privileged"],
     deps = [
         "@rbe_crates//:tempfile",
+        "@rbe_crates//:tokio-stream",
+        "@rbe_crates//:tonic",
         "@rbe_crates//:uuid",
     ],
 )

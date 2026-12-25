@@ -283,6 +283,7 @@ async fn check_sandbox(
             stdout_path: dir.with_extension("stdout"),
             stderr_path: dir.with_extension("stderr"),
             capture_limit: 64 * 1024,
+            cgroup_dir: None,
             cgroup_procs: None,
         };
         let outcome = process::run(spec, std::future::pending()).await?;
@@ -319,6 +320,7 @@ async fn check_network_isolation(workdir: &Path) -> anyhow::Result<()> {
         stdout_path: dir.with_extension("stdout"),
         stderr_path: dir.with_extension("stderr"),
         capture_limit: 64 * 1024,
+        cgroup_dir: None,
         cgroup_procs: None,
     };
     let outcome = process::run(spec, std::future::pending())
@@ -993,6 +995,7 @@ impl ResilientRbeWorker {
             stdout_path: exec_dir.with_extension("stdout"),
             stderr_path: exec_dir.with_extension("stderr"),
             capture_limit: max_capture_size() as u64,
+            cgroup_dir: cgroup.as_ref().map(ActionCgroup::dir_fd),
             cgroup_procs: cgroup.as_ref().map(ActionCgroup::procs_fd),
         };
         timestamps.execution_start_ms = now_ms();
@@ -1030,10 +1033,13 @@ impl ResilientRbeWorker {
             }
         };
         info!(
-            "Assignment {} ended: {:?} after {:?} (stdout {} of {} bytes, stderr {} of {} bytes)",
+            "Assignment {} ended: {:?} after {:?} (spawn {:?}, wait {:?}, drain {:?}; stdout {} of {} bytes, stderr {} of {} bytes)",
             execution_id,
             outcome.termination,
             outcome.duration,
+            outcome.spawn_duration,
+            outcome.wait_duration,
+            outcome.drain_duration,
             outcome.stdout.size,
             outcome.stdout.written,
             outcome.stderr.size,

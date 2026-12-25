@@ -70,7 +70,24 @@ pub struct GraphStoreConfig {
     pub max_concurrent_builds: usize,
 }
 
+/// Default memory budget for local-mode CSR graph indexes (`64 MiB`).
+pub const LOCAL_MAX_MEMORY_MB: usize = 64;
+
+/// Default maximum number of workspaces stored in local mode.
+pub const LOCAL_MAX_WORKSPACES_PER_TENANT: usize = 16;
+
 impl GraphStoreConfig {
+    /// Local-mode graph store configuration rooted at `root_dir`, never
+    /// reading the process environment.
+    pub fn local(root_dir: PathBuf) -> Self {
+        Self {
+            root_dir,
+            max_memory_bytes: LOCAL_MAX_MEMORY_MB.saturating_mul(1024 * 1024),
+            max_workspaces_per_tenant: LOCAL_MAX_WORKSPACES_PER_TENANT,
+            max_concurrent_builds: DEFAULT_MAX_CONCURRENT_BUILDS,
+        }
+    }
+
     /// Builds configuration from `root_dir` and environment variables
     /// `FERRIS_GRAPH_MAX_MEMORY_MB` (default `256`) and
     /// `FERRIS_GRAPH_MAX_WORKSPACES_PER_TENANT` (default `32`).

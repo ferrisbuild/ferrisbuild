@@ -19,7 +19,7 @@ bazel run //conformance:run -- worker-image
 FERRIS_EXTRA_PLATFORM_PROPERTIES=CHROOT \
   FERRIS_LOCAL_WORKER_LABELS=os=linux,arch=arm64,CHROOT=false \
   FERRIS_LOCAL_WORKER_IMAGE=localhost/ferrisbuild-conformance-worker \
-  bazel run --noenable_platform_specific_config //local:up
+  bazel run //local:up
 
 # in another terminal
 bazel run //conformance:run -- bazel

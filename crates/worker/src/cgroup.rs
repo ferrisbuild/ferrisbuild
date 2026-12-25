@@ -394,8 +394,14 @@ mod linux {
     }
 
     impl ActionCgroup {
+        /// A descriptor of the cgroup directory, for `clone3` with
+        /// `CLONE_INTO_CGROUP`.
+        pub fn dir_fd(&self) -> RawFd {
+            self.dir.as_raw_fd()
+        }
+
         /// A descriptor of the cgroup's `cgroup.procs`: a child writes `0`
-        /// to it before `exec` to move itself in.
+        /// to it before `exec` to move itself in when `clone3` is unavailable.
         pub fn procs_fd(&self) -> RawFd {
             self.procs.as_raw_fd()
         }
@@ -459,6 +465,10 @@ mod other {
     }
 
     impl ActionCgroup {
+        pub fn dir_fd(&self) -> RawFd {
+            -1
+        }
+
         pub fn procs_fd(&self) -> RawFd {
             -1
         }

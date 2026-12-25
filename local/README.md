@@ -1,6 +1,6 @@
 # Local FerrisBuild
 
-The server on this machine and a Linux worker in podman, to reproduce a
+A local FerrisBuild server and a Linux worker in podman, to reproduce a
 worker bug and check its fix before anything is deployed.
 
 Labels and paths here are this module's: run them from its root. Inside
@@ -9,11 +9,25 @@ Cosmos the module is `bazel/rbe` and its labels take the `@ferrisbuild` prefix
 which of the two they run in (`local/workspace.sh`).
 
 ```bash
-bazel run --noenable_platform_specific_config //local:up   # Ctrl-C stops both
+bazel run //local:up   # Ctrl-C stops both
 ```
 
-On a Mac the flag keeps `build:macos`'s Apple cc toolchain off the server: it
-leaves ring's C objects out of the link. The worker cross-compiles with the
+`FERRIS_LOCAL_SERVER` picks how the server runs (`podman` by default on macOS,
+`host` by default on Linux):
+
+- **`podman` (`//local:up_podman`, default on macOS):** loads
+  `//oci:server.arm64.image.load` (`ghcr.io/ferrisbuild/ferris-server:latest`)
+  and runs the server container (`ferrisbuild-local-server`) with
+  `$FERRIS_LOCAL_DIR/server` mounted at `/data`, publishing `9094` (gRPC) and
+  `8088` (HTTP) on `localhost`. Because `//local:up` selects `//local:up_podman`
+  on macOS, it never builds `//:ferris-server` for the Mac host. Set
+  `FERRIS_LOCAL_SERVER_IMAGE` to run a preloaded image without invoking the
+  loader. Ctrl-C stops both containers.
+- **`host` (`//local:up_host`, default on Linux):** builds and runs
+  `//:ferris-server` directly on the host, while the worker runs in podman.
+  On Linux, run `//local:up_podman` to run the server in podman as well.
+
+Both the Linux server image and the Linux worker cross-compile with the
 hermetic LLVM toolchain of the root module.
 
 Then build what failed from the workspace that failed, with every action on

@@ -119,6 +119,7 @@ struct RemoteWorkspaceStatus {
 }
 
 enum AuthMode {
+    None,
     Static(String),
     Oidc,
 }
@@ -826,30 +827,65 @@ fn build_endpoint_url(base: &str, path: &str, tenant: Option<&str>) -> Result<re
     Ok(url)
 }
 
+fn is_loopback_http_url(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn resolve_auth_mode(base: &str) -> AuthMode {
+    if let Some(token) = resolve_static_token() {
+        return AuthMode::Static(token);
+    }
+    if is_loopback_http_url(base) {
+        return AuthMode::None;
+    }
+    AuthMode::Oidc
+}
+
 async fn send_with_auth<F, Fut>(
     client: &reqwest::Client,
     mode: &AuthMode,
     mut token_provider: F,
-    build_req: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
+    build_req: impl Fn(&reqwest::Client, Option<&str>) -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response>
 where
     F: FnMut(bool) -> Fut,
     Fut: Future<Output = Result<String>>,
 {
     match mode {
-        AuthMode::Static(token) => build_req(client, token)
+        AuthMode::None => build_req(client, None)
+            .send()
+            .await
+            .context("calling FerrisBuild graph API"),
+        AuthMode::Static(token) => build_req(client, Some(token.as_str()))
             .send()
             .await
             .context("calling FerrisBuild graph API"),
         AuthMode::Oidc => {
             let token = token_provider(false).await?;
-            let resp = build_req(client, &token)
+            let resp = build_req(client, Some(token.as_str()))
                 .send()
                 .await
                 .context("calling FerrisBuild graph API")?;
             if resp.status() == StatusCode::UNAUTHORIZED {
                 let refreshed = token_provider(true).await?;
-                return build_req(client, &refreshed)
+                return build_req(client, Some(refreshed.as_str()))
                     .send()
                     .await
                     .context("retrying FerrisBuild graph API after token refresh");
@@ -908,10 +944,7 @@ async fn run_publish(args: PublishArgs) -> Result<()> {
         let cached = crate::github_oidc::obtain_token(&oidc_env).await?;
         AuthMode::Static(cached.token)
     } else {
-        match resolve_static_token() {
-            Some(token) => AuthMode::Static(token),
-            None => AuthMode::Oidc,
-        }
+        resolve_auth_mode(&base)
     };
     let client = rbe_tls_roots::http_client_builder().build()?;
     let url = build_endpoint_url(
@@ -943,13 +976,16 @@ where
     Fut: Future<Output = Result<String>>,
 {
     let response = send_with_auth(client, mode, token_provider, |client, token| {
-        client
+        let req = client
             .put(url.clone())
-            .bearer_auth(token)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .header(reqwest::header::CONTENT_ENCODING, "zstd")
             .header(GRAPH_SHA256_HEADER, &encoded.sha256)
-            .body(encoded.bytes.clone())
+            .body(encoded.bytes.clone());
+        match token {
+            Some(tok) => req.bearer_auth(tok),
+            None => req,
+        }
     })
     .await?;
 
@@ -977,10 +1013,7 @@ where
 async fn run_status(args: StatusArgs) -> Result<()> {
     let workspace = detect_workspace_name(args.workspace.as_deref(), &args.dir)?;
     let base = resolve_base_url(args.api_url)?;
-    let mode = match resolve_static_token() {
-        Some(token) => AuthMode::Static(token),
-        None => AuthMode::Oidc,
-    };
+    let mode = resolve_auth_mode(&base);
     let client = rbe_tls_roots::http_client_builder().build()?;
     let url = build_endpoint_url(
         &base,
@@ -1042,7 +1075,11 @@ where
     Fut: Future<Output = Result<String>>,
 {
     let response = send_with_auth(client, mode, token_provider, |client, token| {
-        client.get(url.clone()).bearer_auth(token)
+        let req = client.get(url.clone());
+        match token {
+            Some(tok) => req.bearer_auth(tok),
+            None => req,
+        }
     })
     .await?;
     let status = response.status();
@@ -1596,5 +1633,114 @@ exit 3
             parsed_aud.audience.as_deref(),
             Some("https://app.ferris.build")
         );
+    }
+
+    #[test]
+    fn loopback_http_detection_matches_only_plaintext_loopback() {
+        assert!(is_loopback_http_url("http://127.0.0.1:8088"));
+        assert!(is_loopback_http_url("http://127.0.0.2:8088/api"));
+        assert!(is_loopback_http_url("http://localhost:8088"));
+        assert!(is_loopback_http_url("http://LOCALHOST:8088"));
+        assert!(is_loopback_http_url("http://[::1]:8088"));
+
+        assert!(!is_loopback_http_url("https://127.0.0.1:8088"));
+        assert!(!is_loopback_http_url("https://localhost:8088"));
+        assert!(!is_loopback_http_url("http://rbe.example.com:8088"));
+        assert!(!is_loopback_http_url("https://rbe.example.com"));
+        assert!(!is_loopback_http_url("not-a-url"));
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_loopback_publish_and_status_omit_authorization_header() {
+        let saw_auth = Arc::new(AtomicUsize::new(0));
+        let saw_auth_put = Arc::clone(&saw_auth);
+        let saw_auth_get = Arc::clone(&saw_auth);
+
+        let app = Router::new()
+            .route(
+                "/api/graphs/local-ws",
+                put(move |headers: HeaderMap, body: Bytes| {
+                    let saw_auth = Arc::clone(&saw_auth_put);
+                    async move {
+                        if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                            saw_auth.fetch_add(1, Ordering::SeqCst);
+                            return AxumStatus::BAD_REQUEST;
+                        }
+                        decode_zstd(&body).expect("server decodes uploaded snapshot");
+                        AxumStatus::OK
+                    }
+                }),
+            )
+            .route(
+                "/api/graphs/local-ws/status",
+                get(move |headers: HeaderMap| {
+                    let saw_auth = Arc::clone(&saw_auth_get);
+                    async move {
+                        if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                            saw_auth.fetch_add(1, Ordering::SeqCst);
+                            return (AxumStatus::BAD_REQUEST, Json(serde_json::json!({})));
+                        }
+                        (
+                            AxumStatus::OK,
+                            Json(serde_json::json!({
+                                "state": "ready",
+                                "tenant": "",
+                                "workspace": "local-ws"
+                            })),
+                        )
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let parsed = parse_bazel_query(Cursor::new(
+            r#"{"type":"RULE","rule":{"name":"//app:bin","ruleClass":"rust_binary","ruleInput":[]}}"#,
+        ))
+        .unwrap();
+        let meta = SnapshotMeta {
+            workspace: "local-ws".to_string(),
+            commit: None,
+            branch: None,
+            generated_at: "2026-12-25T00:00:00Z".to_string(),
+            git_available: false,
+            warning: None,
+            modules_error: None,
+            bazel_query_ms: 1,
+            git_log_ms: 0,
+            mod_graph_ms: 0,
+        };
+        let snap = build_snapshot(parsed, Vec::new(), None, meta).unwrap();
+        let encoded = encode_zstd(&snap).unwrap();
+
+        let client = reqwest::Client::new();
+        let put_url =
+            build_endpoint_url(&format!("http://{addr}"), "/api/graphs/local-ws", None).unwrap();
+        publish_to_url(&client, &put_url, &encoded, &AuthMode::None, |_| async {
+            unreachable!("AuthMode::None must not invoke OIDC token provider")
+        })
+        .await
+        .expect("unauthenticated local publish succeeds");
+
+        let status_url = build_endpoint_url(
+            &format!("http://{addr}"),
+            "/api/graphs/local-ws/status",
+            None,
+        )
+        .unwrap();
+        let fetched = fetch_status_from_url(&client, &status_url, &AuthMode::None, |_| async {
+            unreachable!("AuthMode::None must not invoke OIDC token provider")
+        })
+        .await
+        .expect("unauthenticated local status succeeds");
+        assert_eq!(fetched.state, "ready");
+        assert_eq!(fetched.workspace, "local-ws");
+        assert_eq!(saw_auth.load(Ordering::SeqCst), 0);
+
+        server.abort();
     }
 }

@@ -1149,6 +1149,7 @@ mod tests {
                 stdout_path: dir.join(format!("{task}-{round}.out")),
                 stderr_path: dir.join(format!("{task}-{round}.err")),
                 capture_limit: 1024,
+                cgroup_dir: None,
                 cgroup_procs: None,
             };
             crate::process::run(spec, std::future::pending())
@@ -1393,5 +1394,270 @@ mod tests {
 
         assert!(result.is_err());
         assert!(!temp.path().join("escape").exists());
+    }
+
+    /// Minimal REAPI CAS + ByteStream server enforcing the 4 MiB batch read
+    /// limit so tests exercise `Materializer::fetch_directory` through a real
+    /// `GrpcCasBackend`.
+    struct BatchLimitedCas {
+        blobs: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+        batch_limit: i64,
+    }
+
+    #[tonic::async_trait]
+    impl rbe_proto::build::bazel::remote::execution::v2::content_addressable_storage_server::ContentAddressableStorage
+        for BatchLimitedCas
+    {
+        type GetTreeStream =
+            tokio_stream::wrappers::ReceiverStream<Result<rbe_proto::build::bazel::remote::execution::v2::GetTreeResponse, tonic::Status>>;
+
+        async fn find_missing_blobs(
+            &self,
+            _: tonic::Request<
+                rbe_proto::build::bazel::remote::execution::v2::FindMissingBlobsRequest,
+            >,
+        ) -> Result<
+            tonic::Response<
+                rbe_proto::build::bazel::remote::execution::v2::FindMissingBlobsResponse,
+            >,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("find_missing_blobs"))
+        }
+
+        async fn batch_update_blobs(
+            &self,
+            _: tonic::Request<
+                rbe_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsRequest,
+            >,
+        ) -> Result<
+            tonic::Response<
+                rbe_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsResponse,
+            >,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("batch_update_blobs"))
+        }
+
+        async fn batch_read_blobs(
+            &self,
+            request: tonic::Request<
+                rbe_proto::build::bazel::remote::execution::v2::BatchReadBlobsRequest,
+            >,
+        ) -> Result<
+            tonic::Response<
+                rbe_proto::build::bazel::remote::execution::v2::BatchReadBlobsResponse,
+            >,
+            tonic::Status,
+        > {
+            let req = request.into_inner();
+            let total: i64 = req
+                .digests
+                .iter()
+                .fold(0i64, |sum, d| sum.saturating_add(d.size_bytes));
+            if total > self.batch_limit {
+                return Err(tonic::Status::invalid_argument(format!(
+                    "BatchReadBlobs asks for {total} bytes, over max_batch_total_size_bytes ({})",
+                    self.batch_limit
+                )));
+            }
+            let blobs = self.blobs.lock().unwrap();
+            let responses = req
+                .digests
+                .into_iter()
+                .map(|digest| match blobs.get(&digest.hash) {
+                    Some(data) => rbe_proto::build::bazel::remote::execution::v2::batch_read_blobs_response::Response {
+                        digest: Some(digest),
+                        data: data.clone(),
+                        compressor: 0,
+                        status: Some(rbe_proto::google::rpc::Status {
+                            code: tonic::Code::Ok as i32,
+                            ..Default::default()
+                        }),
+                    },
+                    None => rbe_proto::build::bazel::remote::execution::v2::batch_read_blobs_response::Response {
+                        digest: Some(digest),
+                        data: Vec::new(),
+                        compressor: 0,
+                        status: Some(rbe_proto::google::rpc::Status {
+                            code: tonic::Code::NotFound as i32,
+                            message: "Blob not found".into(),
+                            ..Default::default()
+                        }),
+                    },
+                })
+                .collect();
+            Ok(tonic::Response::new(
+                rbe_proto::build::bazel::remote::execution::v2::BatchReadBlobsResponse {
+                    responses,
+                },
+            ))
+        }
+
+        async fn get_tree(
+            &self,
+            _: tonic::Request<rbe_proto::build::bazel::remote::execution::v2::GetTreeRequest>,
+        ) -> Result<tonic::Response<Self::GetTreeStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("get_tree"))
+        }
+
+        async fn split_blob(
+            &self,
+            _: tonic::Request<rbe_proto::build::bazel::remote::execution::v2::SplitBlobRequest>,
+        ) -> Result<
+            tonic::Response<rbe_proto::build::bazel::remote::execution::v2::SplitBlobResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("split_blob"))
+        }
+
+        async fn splice_blob(
+            &self,
+            _: tonic::Request<rbe_proto::build::bazel::remote::execution::v2::SpliceBlobRequest>,
+        ) -> Result<
+            tonic::Response<rbe_proto::build::bazel::remote::execution::v2::SpliceBlobResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("splice_blob"))
+        }
+    }
+
+    #[tonic::async_trait]
+    impl rbe_proto::google::bytestream::byte_stream_server::ByteStream for BatchLimitedCas {
+        type ReadStream = tokio_stream::wrappers::ReceiverStream<
+            Result<rbe_proto::google::bytestream::ReadResponse, tonic::Status>,
+        >;
+
+        async fn read(
+            &self,
+            request: tonic::Request<rbe_proto::google::bytestream::ReadRequest>,
+        ) -> Result<tonic::Response<Self::ReadStream>, tonic::Status> {
+            let req = request.into_inner();
+            let hash = req
+                .resource_name
+                .split('/')
+                .rev()
+                .nth(1)
+                .unwrap_or_default()
+                .to_string();
+            let data = self.blobs.lock().unwrap().get(&hash).cloned();
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                let Some(data) = data else {
+                    let _ = tx
+                        .send(Err(tonic::Status::not_found("Blob not found")))
+                        .await;
+                    return;
+                };
+                let start = req.read_offset.max(0) as usize;
+                let end = match req.read_limit {
+                    0 => data.len(),
+                    limit => (start + limit.max(0) as usize).min(data.len()),
+                };
+                for chunk in data[start..end].chunks(256 * 1024) {
+                    if tx
+                        .send(Ok(rbe_proto::google::bytestream::ReadResponse {
+                            data: chunk.to_vec(),
+                        }))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            Ok(tonic::Response::new(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            ))
+        }
+
+        async fn write(
+            &self,
+            _: tonic::Request<tonic::Streaming<rbe_proto::google::bytestream::WriteRequest>>,
+        ) -> Result<tonic::Response<rbe_proto::google::bytestream::WriteResponse>, tonic::Status>
+        {
+            Err(tonic::Status::unimplemented("write"))
+        }
+
+        async fn query_write_status(
+            &self,
+            _: tonic::Request<rbe_proto::google::bytestream::QueryWriteStatusRequest>,
+        ) -> Result<
+            tonic::Response<rbe_proto::google::bytestream::QueryWriteStatusResponse>,
+            tonic::Status,
+        > {
+            Err(tonic::Status::unimplemented("query_write_status"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_directory_larger_than_the_batch_limit_is_fetched_over_grpc() {
+        use rbe_core::grpc_credentials::BearerAuth;
+        use rbe_proto::build::bazel::remote::execution::v2::content_addressable_storage_server::ContentAddressableStorageServer;
+        use rbe_proto::build::bazel::remote::execution::v2::Digest;
+        use rbe_proto::google::bytestream::byte_stream_server::ByteStreamServer;
+        use rbe_storage::cas::backends::GrpcCasBackend;
+
+        let shared_blob = DigestInfo::from_bytes(b"x");
+        let files: Vec<FileNode> = (0..50_000)
+            .map(|i| FileNode {
+                name: format!("input_{i:05}.txt"),
+                digest: Some(Digest {
+                    hash: shared_blob.hash_to_string(),
+                    size_bytes: shared_blob.size,
+                }),
+                is_executable: false,
+                node_properties: None,
+            })
+            .collect();
+        let encoded = prost::Message::encode_to_vec(&Directory {
+            files,
+            ..Default::default()
+        });
+        assert!(
+            encoded.len() > 4 * 1024 * 1024,
+            "test directory must exceed the 4 MiB batch read limit (got {} bytes)",
+            encoded.len()
+        );
+        let dir_digest = DigestInfo::from_bytes(&encoded);
+
+        let blobs = Arc::new(std::sync::Mutex::new(HashMap::from([(
+            dir_digest.hash_to_string(),
+            encoded,
+        )])));
+        let batch_limit = 4 * 1024 * 1024;
+        let cas_service = ContentAddressableStorageServer::new(BatchLimitedCas {
+            blobs: blobs.clone(),
+            batch_limit,
+        });
+        let bs_service = ByteStreamServer::new(BatchLimitedCas { blobs, batch_limit });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let incoming =
+            tonic::transport::server::TcpIncoming::from_listener(listener, true, None).unwrap();
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(cas_service)
+                .add_service(bs_service)
+                .serve_with_incoming(incoming),
+        );
+
+        let temp = TempDir::new().unwrap();
+        let cas = Arc::new(
+            GrpcCasBackend::new(&address.to_string(), BearerAuth::default())
+                .await
+                .unwrap(),
+        );
+        let blob_cache = Arc::new(
+            rbe_storage::cas::backends::DiskBackend::new(temp.path().join("cache"))
+                .await
+                .unwrap(),
+        );
+        let materializer = Materializer::new(cas, blob_cache, MaterializerConfig::default());
+
+        let fetched = materializer.fetch_directory(&dir_digest).await.unwrap();
+        assert_eq!(fetched.files.len(), 50_000);
+        assert_eq!(fetched.files[0].name, "input_00000.txt");
+        assert_eq!(fetched.files[49_999].name, "input_49999.txt");
     }
 }

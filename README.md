@@ -13,13 +13,15 @@ Bazel is the only client it is designed and tested against.
 | `ferris-server` | Remote Execution API v2 (CAS, Action Cache, ByteStream, Execution, Capabilities), Remote Asset, the Build Event Service with a web UI and an MCP endpoint over the build data, a pull-through download proxy, and the warm-job planner. Two replicas, state on disk and in S3, no database. |
 | `ferris-worker` | Runs the actions the server schedules, sandboxed with bubblewrap. Workers connect to the server, so they scale in and out without registration. |
 | `ferris-runner` | Runs in CI nodes and job pods: produces the warm images, prefetches them, and resumes a job's Bazel server (`prepare`, `job-warm`, `produce`, `prefetch`). |
-| `ferris-cli`    | Authenticated access from a laptop: OIDC login, Bazel credential helper and a local MCP server. |
+| `ferris`        | Single local + CLI binary: starts a native loopback cache, BES, and web UI (`start`, `stop`, `status`, `ui`, `env`) and keeps all `ferris-cli` subcommands. |
+| `ferris-cli`    | Lightweight CLI without the embedded server or UI: OIDC login, Bazel credential helper, graph publishing, and a local MCP server. |
 | `ferris-ci`     | CI over Radicle patches, run in FerrisBuild sandboxes. |
 
-The container images (`ferris-server`, `ferris-worker` and `ferris-runner-client`) are multi-platform (`linux/amd64` and `linux/arm64`). Release archives carry `ferris-server`, `ferris-worker`, `ferris-cli` and `ferris-runner` for both, plus `ferris-cli` for `darwin/arm64`. Warm CI jobs (CRIU) target Linux on `arm64`.
+The container images (`ferris-server`, `ferris-worker` and `ferris-runner-client`) are multi-platform (`linux/amd64` and `linux/arm64`). Release archives carry `ferris`, `ferris-server`, `ferris-worker`, `ferris-cli` and `ferris-runner` for both Linux architectures, plus `ferris` and `ferris-cli` for `darwin/arm64`. Warm CI jobs (CRIU) target Linux on `arm64`.
 
 ## Install
 
+- [docs/local.md](docs/local.md): single-user native local cache, BES, and web UI with `ferris start`.
 - [docs/install.md](docs/install.md): EKS with the [Helm chart](chart/README.md).
 - [docs/oidc.md](docs/oidc.md): sign-in with any OpenID Connect issuer.
 - [docs/github.md](docs/github.md) and [docs/ephemeral-runners.md](docs/ephemeral-runners.md): warm CI jobs on GitHub Actions or GitLab.

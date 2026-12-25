@@ -43,6 +43,10 @@ pub struct ProcessSpec {
     /// Bytes of each stream kept; the rest is read and dropped, so the
     /// process never blocks on a full pipe, and a notice closes the file.
     pub capture_limit: u64,
+    /// An open descriptor of the cgroup directory to enter directly at
+    /// `clone3(CLONE_INTO_CGROUP)` time; falls back to [`Self::cgroup_procs`]
+    /// when `None` or unsupported by the kernel.
+    pub cgroup_dir: Option<RawFd>,
     /// An open `cgroup.procs` of the cgroup the process runs in, which the
     /// child writes to before `exec`; the worker's cgroup when `None`.
     pub cgroup_procs: Option<RawFd>,
@@ -158,6 +162,9 @@ pub struct ProcessOutcome {
     pub stdout: Captured,
     pub stderr: Captured,
     pub duration: Duration,
+    pub spawn_duration: Duration,
+    pub wait_duration: Duration,
+    pub drain_duration: Duration,
 }
 
 impl ProcessOutcome {
@@ -179,20 +186,37 @@ impl ProcessOutcome {
 /// for their end would hold the worker slot for as long as it lives.
 const STDIO_DRAIN: Duration = Duration::from_secs(5);
 
-/// Runs `spec` until it exits, its timeout expires, or `cancel` resolves.
-///
-/// # Errors
-///
-/// When the process cannot be spawned (missing program, bad working
-/// directory, network isolation unavailable) or waiting on it fails. Under a
-/// sandbox, bubblewrap is what is spawned: a sandbox it cannot set up, or a
-/// program missing inside it, is an exit code of 1 with bubblewrap's reason
-/// on stderr.
-pub async fn run(
-    spec: ProcessSpec,
-    cancel: impl Future<Output = ()>,
-) -> std::io::Result<ProcessOutcome> {
-    let started = Instant::now();
+enum SpawnedChild {
+    Tokio(tokio::process::Child),
+    #[cfg(target_os = "linux")]
+    Pidfd(clone_cgroup::PidfdChild),
+}
+
+impl SpawnedChild {
+    fn group_id(&self) -> Option<i32> {
+        match self {
+            Self::Tokio(child) => child.id().and_then(|id| i32::try_from(id).ok()),
+            #[cfg(target_os = "linux")]
+            Self::Pidfd(child) => Some(child.pid()),
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        match self {
+            Self::Tokio(child) => child.wait().await,
+            #[cfg(target_os = "linux")]
+            Self::Pidfd(child) => child.wait().await,
+        }
+    }
+}
+
+fn spawn_via_command(
+    spec: &ProcessSpec,
+) -> std::io::Result<(
+    SpawnedChild,
+    tokio::task::JoinHandle<Captured>,
+    tokio::task::JoinHandle<Captured>,
+)> {
     let mut command = match &spec.sandbox {
         Some(sandbox) => {
             let mut command = Command::new(&sandbox.bwrap);
@@ -226,7 +250,6 @@ pub async fn run(
         let _starting = crate::fork_lock::starting();
         command.spawn()?
     };
-    let group = child.id().and_then(|id| i32::try_from(id).ok());
     let stdout = tokio::spawn(capture(
         child.stdout.take(),
         spec.stdout_path.clone(),
@@ -237,7 +260,63 @@ pub async fn run(
         spec.stderr_path.clone(),
         spec.capture_limit,
     ));
+    Ok((SpawnedChild::Tokio(child), stdout, stderr))
+}
 
+fn spawn_process(
+    spec: &ProcessSpec,
+) -> std::io::Result<(
+    SpawnedChild,
+    tokio::task::JoinHandle<Captured>,
+    tokio::task::JoinHandle<Captured>,
+)> {
+    #[cfg(target_os = "linux")]
+    if let Some(cgroup_dir) = spec.cgroup_dir {
+        match clone_cgroup::spawn(spec, cgroup_dir) {
+            Ok(mut child) => {
+                let stdout = tokio::spawn(capture(
+                    child.take_stdout(),
+                    spec.stdout_path.clone(),
+                    spec.capture_limit,
+                ));
+                let stderr = tokio::spawn(capture(
+                    child.take_stderr(),
+                    spec.stderr_path.clone(),
+                    spec.capture_limit,
+                ));
+                return Ok((SpawnedChild::Pidfd(child), stdout, stderr));
+            }
+            Err(clone_cgroup::SpawnError::Fallback(err)) => {
+                tracing::debug!(
+                    "clone3(CLONE_INTO_CGROUP) unavailable ({}), falling back to cgroup.procs",
+                    err
+                );
+            }
+            Err(clone_cgroup::SpawnError::Io(err)) => return Err(err),
+        }
+    }
+    spawn_via_command(spec)
+}
+
+/// Runs `spec` until it exits, its timeout expires, or `cancel` resolves.
+///
+/// # Errors
+///
+/// When the process cannot be spawned (missing program, bad working
+/// directory, network isolation unavailable) or waiting on it fails. Under a
+/// sandbox, bubblewrap is what is spawned: a sandbox it cannot set up, or a
+/// program missing inside it, is an exit code of 1 with bubblewrap's reason
+/// on stderr.
+pub async fn run(
+    spec: ProcessSpec,
+    cancel: impl Future<Output = ()>,
+) -> std::io::Result<ProcessOutcome> {
+    let started = Instant::now();
+    let (mut child, stdout, stderr) = spawn_process(&spec)?;
+    let spawn_duration = started.elapsed();
+    let group = child.group_id();
+
+    let wait_started = Instant::now();
     tokio::pin!(cancel);
     let termination = tokio::select! {
         status = child.wait() => termination_of(status?),
@@ -246,13 +325,21 @@ pub async fn run(
     };
     kill_group(group);
     let _ = child.wait().await;
+    let wait_duration = wait_started.elapsed();
 
+    let drain_started = Instant::now();
     let drained_by = tokio::time::Instant::now() + STDIO_DRAIN;
+    let stdout = collect(stdout, &spec.stdout_path, drained_by).await;
+    let stderr = collect(stderr, &spec.stderr_path, drained_by).await;
+    let drain_duration = drain_started.elapsed();
     Ok(ProcessOutcome {
         termination,
-        stdout: collect(stdout, &spec.stdout_path, drained_by).await,
-        stderr: collect(stderr, &spec.stderr_path, drained_by).await,
+        stdout,
+        stderr,
         duration: started.elapsed(),
+        spawn_duration,
+        wait_duration,
+        drain_duration,
     })
 }
 
@@ -440,6 +527,516 @@ fn termination_of(status: ExitStatus) -> Termination {
     }
 }
 
+#[cfg(target_os = "linux")]
+mod clone_cgroup {
+    use super::{bring_loopback_up, write_proc_file, ProcessSpec, DEFAULT_PATH};
+    use std::ffi::{CString, OsStr, OsString};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    use tokio::io::unix::AsyncFd;
+    use tokio::io::Interest;
+    use tokio::net::unix::pipe::Receiver;
+
+    const CLONE_PIDFD: u64 = 0x0000_1000;
+    const CLONE_INTO_CGROUP: u64 = 0x0000_0002_0000_0000;
+
+    /// Linux `struct clone_args` layout through the `cgroup` field (version 2).
+    #[repr(C)]
+    struct CloneArgs {
+        flags: u64,
+        pidfd: u64,
+        child_tid: u64,
+        parent_tid: u64,
+        exit_signal: u64,
+        stack: u64,
+        stack_size: u64,
+        tls: u64,
+        set_tid: u64,
+        set_tid_size: u64,
+        cgroup: u64,
+    }
+
+    pub enum SpawnError {
+        Fallback(io::Error),
+        Io(io::Error),
+    }
+
+    /// Child process spawned directly into its action cgroup via `clone3` and
+    /// watched via its `pidfd`.
+    pub struct PidfdChild {
+        pid: i32,
+        pidfd: Option<AsyncFd<OwnedFd>>,
+        exited: Option<ExitStatus>,
+        stdout: Option<Receiver>,
+        stderr: Option<Receiver>,
+    }
+
+    impl PidfdChild {
+        pub fn pid(&self) -> i32 {
+            self.pid
+        }
+
+        pub fn take_stdout(&mut self) -> Option<Receiver> {
+            self.stdout.take()
+        }
+
+        pub fn take_stderr(&mut self) -> Option<Receiver> {
+            self.stderr.take()
+        }
+
+        pub async fn wait(&mut self) -> io::Result<ExitStatus> {
+            if let Some(status) = self.exited {
+                return Ok(status);
+            }
+            let pidfd = self
+                .pidfd
+                .as_ref()
+                .ok_or_else(|| io::Error::other("missing pidfd"))?;
+            let status = reap_via_pidfd(self.pid, pidfd).await?;
+            self.exited = Some(status);
+            Ok(status)
+        }
+    }
+
+    impl Drop for PidfdChild {
+        fn drop(&mut self) {
+            if self.exited.is_some() {
+                return;
+            }
+            unsafe {
+                libc::killpg(self.pid, libc::SIGKILL);
+                libc::kill(self.pid, libc::SIGKILL);
+            }
+            let mut raw_status: libc::c_int = 0;
+            if unsafe { libc::waitpid(self.pid, &mut raw_status, libc::WNOHANG) } == self.pid {
+                self.exited = Some(ExitStatus::from_raw(raw_status));
+                return;
+            }
+            if let (Some(pidfd), Ok(handle)) =
+                (self.pidfd.take(), tokio::runtime::Handle::try_current())
+            {
+                let pid = self.pid;
+                handle.spawn(async move {
+                    let _ = reap_via_pidfd(pid, &pidfd).await;
+                });
+            }
+        }
+    }
+
+    async fn reap_via_pidfd(pid: i32, pidfd: &AsyncFd<OwnedFd>) -> io::Result<ExitStatus> {
+        loop {
+            let mut raw_status: libc::c_int = 0;
+            let waited = unsafe { libc::waitpid(pid, &mut raw_status, libc::WNOHANG) };
+            if waited == pid {
+                return Ok(ExitStatus::from_raw(raw_status));
+            }
+            if waited < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            let mut guard = pidfd.readable().await?;
+            guard.clear_ready();
+        }
+    }
+
+    fn cstring_bytes(bytes: &[u8]) -> io::Result<CString> {
+        CString::new(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+    }
+
+    fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
+        let mut fds = [0 as libc::c_int; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+
+    fn open_dev_null() -> io::Result<OwnedFd> {
+        let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn ensure_above_stdio(fd: OwnedFd) -> io::Result<OwnedFd> {
+        if fd.as_raw_fd() > 2 {
+            return Ok(fd);
+        }
+        let moved = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if moved < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(moved) })
+    }
+
+    fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn resolve_candidates(program: &OsStr, env: &[(String, String)]) -> io::Result<Vec<CString>> {
+        let bytes = program.as_bytes();
+        if bytes.contains(&b'/') {
+            return Ok(vec![cstring_bytes(bytes)?]);
+        }
+        let path_var = env
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "PATH")
+            .map(|(_, value)| OsString::from(value))
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_else(|| OsString::from(DEFAULT_PATH));
+        let mut candidates = Vec::new();
+        for dir in path_var.as_bytes().split(|&b| b == b':') {
+            let mut full = Vec::with_capacity(dir.len() + 1 + bytes.len());
+            if !dir.is_empty() {
+                full.extend_from_slice(dir);
+                full.push(b'/');
+            }
+            full.extend_from_slice(bytes);
+            if let Ok(c) = CString::new(full) {
+                candidates.push(c);
+            }
+        }
+        if candidates.is_empty() {
+            candidates.push(cstring_bytes(bytes)?);
+        }
+        Ok(candidates)
+    }
+
+    fn read_child_errno(err_r: RawFd) -> io::Result<Option<i32>> {
+        let mut buf = [0u8; 4];
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let n =
+                unsafe { libc::read(err_r, buf[offset..].as_mut_ptr().cast(), buf.len() - offset) };
+            if n == 0 {
+                break;
+            }
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            offset += n as usize;
+        }
+        if offset == 0 {
+            Ok(None)
+        } else if offset == buf.len() {
+            Ok(Some(i32::from_ne_bytes(buf)))
+        } else {
+            Ok(Some(libc::EIO))
+        }
+    }
+
+    fn reap_blocking(pid: i32) {
+        let mut status: libc::c_int = 0;
+        loop {
+            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+            if waited >= 0 || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                break;
+            }
+        }
+    }
+
+    unsafe fn child_errno() -> i32 {
+        *libc::__errno_location()
+    }
+
+    unsafe fn fail_child(err_w: RawFd, errno: i32) -> ! {
+        let bytes = errno.to_ne_bytes();
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let n = libc::write(err_w, bytes[offset..].as_ptr().cast(), bytes.len() - offset);
+            if n > 0 {
+                offset += n as usize;
+            } else if n < 0 && child_errno() == libc::EINTR {
+                continue;
+            } else {
+                break;
+            }
+        }
+        libc::_exit(127);
+    }
+
+    unsafe fn dup2_retry(src: RawFd, dst: RawFd) -> i32 {
+        loop {
+            let res = libc::dup2(src, dst);
+            if res >= 0 {
+                return res;
+            }
+            if child_errno() != libc::EINTR {
+                return -1;
+            }
+        }
+    }
+
+    /// Spawns `spec` directly inside `cgroup_dir` with `clone3(CLONE_INTO_CGROUP | CLONE_PIDFD)`.
+    ///
+    /// Entering the cgroup inside `copy_process` takes `cgroup_threadgroup_rwsem`
+    /// only for reading and avoids the `synchronize_rcu()` stall that writing to
+    /// `cgroup.procs` incurs after an idle gap.
+    pub fn spawn(spec: &ProcessSpec, cgroup_dir: RawFd) -> Result<PidfdChild, SpawnError> {
+        if cgroup_dir < 0 {
+            return Err(SpawnError::Fallback(io::Error::from_raw_os_error(
+                libc::EBADF,
+            )));
+        }
+
+        let (exec_program, argv_os, user) = match &spec.sandbox {
+            Some(sandbox) => {
+                let mut argv = vec![sandbox.bwrap.as_os_str().to_os_string()];
+                argv.extend(sandbox.arguments(spec.isolate_network, &spec.working_dir));
+                argv.push(OsString::from(&spec.program));
+                argv.extend(spec.args.iter().map(OsString::from));
+                (sandbox.bwrap.as_os_str().to_os_string(), argv, sandbox.user)
+            }
+            None => {
+                let mut argv = Vec::with_capacity(1 + spec.args.len());
+                argv.push(OsString::from(&spec.program));
+                argv.extend(spec.args.iter().map(OsString::from));
+                (OsString::from(&spec.program), argv, None)
+            }
+        };
+
+        let candidates = resolve_candidates(&exec_program, &spec.env).map_err(SpawnError::Io)?;
+        let candidate_ptrs: Vec<*const libc::c_char> =
+            candidates.iter().map(|c| c.as_ptr()).collect();
+
+        let argv_cstr: Vec<CString> = argv_os
+            .iter()
+            .map(|a| cstring_bytes(a.as_bytes()))
+            .collect::<io::Result<_>>()
+            .map_err(SpawnError::Io)?;
+        let mut argv_ptrs: Vec<*const libc::c_char> =
+            argv_cstr.iter().map(|c| c.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let envp_cstr: Vec<CString> = spec
+            .env
+            .iter()
+            .map(|(k, v)| cstring_bytes(format!("{k}={v}").as_bytes()))
+            .collect::<io::Result<_>>()
+            .map_err(SpawnError::Io)?;
+        let mut envp_ptrs: Vec<*const libc::c_char> =
+            envp_cstr.iter().map(|c| c.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+
+        let cwd_cstr =
+            cstring_bytes(spec.working_dir.as_os_str().as_bytes()).map_err(SpawnError::Io)?;
+
+        let net_maps = if spec.isolate_network && spec.sandbox.is_none() {
+            let uid = unsafe { libc::getuid() };
+            let gid = unsafe { libc::getgid() };
+            Some((format!("{uid} {uid} 1"), format!("{gid} {gid} 1")))
+        } else {
+            None
+        };
+
+        let devnull = open_dev_null().map_err(SpawnError::Io)?;
+        let (stdout_r, stdout_w) = pipe_cloexec().map_err(SpawnError::Io)?;
+        let (stderr_r, stderr_w) = pipe_cloexec().map_err(SpawnError::Io)?;
+        let (err_r, err_w) = pipe_cloexec().map_err(SpawnError::Io)?;
+
+        let devnull = ensure_above_stdio(devnull).map_err(SpawnError::Io)?;
+        let stdout_w = ensure_above_stdio(stdout_w).map_err(SpawnError::Io)?;
+        let stderr_w = ensure_above_stdio(stderr_w).map_err(SpawnError::Io)?;
+        let err_w = ensure_above_stdio(err_w).map_err(SpawnError::Io)?;
+
+        set_nonblocking(stdout_r.as_raw_fd()).map_err(SpawnError::Io)?;
+        set_nonblocking(stderr_r.as_raw_fd()).map_err(SpawnError::Io)?;
+
+        let devnull_fd = devnull.as_raw_fd();
+        let stdout_w_fd = stdout_w.as_raw_fd();
+        let stderr_w_fd = stderr_w.as_raw_fd();
+        let err_w_fd = err_w.as_raw_fd();
+
+        let starting = crate::fork_lock::starting();
+        let mut pidfd_raw: libc::c_int = -1;
+        let mut clone_args = CloneArgs {
+            flags: CLONE_PIDFD | CLONE_INTO_CGROUP,
+            pidfd: (&mut pidfd_raw as *mut libc::c_int) as usize as u64,
+            child_tid: 0,
+            parent_tid: 0,
+            exit_signal: libc::SIGCHLD as u64,
+            stack: 0,
+            stack_size: 0,
+            tls: 0,
+            set_tid: 0,
+            set_tid_size: 0,
+            cgroup: cgroup_dir as u64,
+        };
+
+        let pid = unsafe {
+            libc::syscall(
+                libc::SYS_clone3,
+                &mut clone_args as *mut CloneArgs,
+                std::mem::size_of::<CloneArgs>(),
+            )
+        };
+
+        if pid < 0 {
+            drop(starting);
+            let err = io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ENOSYS | libc::EPERM | libc::EINVAL | libc::E2BIG | libc::EACCES) => {
+                    Err(SpawnError::Fallback(err))
+                }
+                _ => Err(SpawnError::Io(err)),
+            };
+        }
+
+        if pid == 0 {
+            unsafe {
+                if libc::setpgid(0, 0) != 0 {
+                    fail_child(err_w_fd, child_errno());
+                }
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                if dup2_retry(devnull_fd, 0) < 0
+                    || dup2_retry(stdout_w_fd, 1) < 0
+                    || dup2_retry(stderr_w_fd, 2) < 0
+                {
+                    fail_child(err_w_fd, child_errno());
+                }
+                if libc::chdir(cwd_cstr.as_ptr()) != 0 {
+                    fail_child(err_w_fd, child_errno());
+                }
+                if let Some(uid) = user {
+                    if libc::syscall(libc::SYS_setgid, uid as libc::gid_t) != 0 {
+                        fail_child(err_w_fd, child_errno());
+                    }
+                    if libc::syscall(libc::SYS_setuid, uid as libc::uid_t) != 0 {
+                        fail_child(err_w_fd, child_errno());
+                    }
+                }
+                if let Some((ref uid_map, ref gid_map)) = net_maps {
+                    if libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNET) != 0 {
+                        fail_child(err_w_fd, child_errno());
+                    }
+                    if let Err(e) = write_proc_file(c"/proc/self/setgroups", b"deny") {
+                        fail_child(err_w_fd, e.raw_os_error().unwrap_or(libc::EIO));
+                    }
+                    if let Err(e) = write_proc_file(c"/proc/self/uid_map", uid_map.as_bytes()) {
+                        fail_child(err_w_fd, e.raw_os_error().unwrap_or(libc::EIO));
+                    }
+                    if let Err(e) = write_proc_file(c"/proc/self/gid_map", gid_map.as_bytes()) {
+                        fail_child(err_w_fd, e.raw_os_error().unwrap_or(libc::EIO));
+                    }
+                    if let Err(e) = bring_loopback_up() {
+                        fail_child(err_w_fd, e.raw_os_error().unwrap_or(libc::EIO));
+                    }
+                }
+                let mut first_eacces: Option<i32> = None;
+                let mut last_err = libc::ENOENT;
+                for &cand in &candidate_ptrs {
+                    libc::execve(cand, argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                    let e = child_errno();
+                    if candidate_ptrs.len() == 1 {
+                        fail_child(err_w_fd, e);
+                    }
+                    match e {
+                        libc::EACCES => {
+                            if first_eacces.is_none() {
+                                first_eacces = Some(e);
+                            }
+                        }
+                        libc::ENOENT | libc::ENOTDIR => {
+                            last_err = e;
+                        }
+                        other => fail_child(err_w_fd, other),
+                    }
+                }
+                fail_child(err_w_fd, first_eacces.unwrap_or(last_err));
+            }
+        }
+
+        let pid = pid as i32;
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd_raw) };
+        drop(devnull);
+        drop(stdout_w);
+        drop(stderr_w);
+        drop(err_w);
+
+        let child_err = read_child_errno(err_r.as_raw_fd());
+        drop(err_r);
+        drop(starting);
+
+        match child_err {
+            Ok(None) => {}
+            Ok(Some(errno)) => {
+                reap_blocking(pid);
+                return Err(SpawnError::Io(io::Error::from_raw_os_error(errno)));
+            }
+            Err(e) => {
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                reap_blocking(pid);
+                return Err(SpawnError::Io(e));
+            }
+        }
+
+        let async_pidfd =
+            match unsafe { AsyncFd::register_with_interest(pidfd, Interest::READABLE) } {
+                Ok(fd) => fd,
+                Err(e) => {
+                    unsafe {
+                        libc::killpg(pid, libc::SIGKILL);
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                    reap_blocking(pid);
+                    return Err(SpawnError::Io(e.into()));
+                }
+            };
+        let stdout_rx = match Receiver::from_owned_fd(stdout_r) {
+            Ok(rx) => rx,
+            Err(e) => {
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                reap_blocking(pid);
+                return Err(SpawnError::Io(e));
+            }
+        };
+        let stderr_rx = match Receiver::from_owned_fd(stderr_r) {
+            Ok(rx) => rx,
+            Err(e) => {
+                unsafe {
+                    libc::killpg(pid, libc::SIGKILL);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                reap_blocking(pid);
+                return Err(SpawnError::Io(e));
+            }
+        };
+
+        Ok(PidfdChild {
+            pid,
+            pidfd: Some(async_pidfd),
+            exited: None,
+            stdout: Some(stdout_rx),
+            stderr: Some(stderr_rx),
+        })
+    }
+}
+
 /// Kills every process of the group led by the child. `killpg` takes only
 /// integers and reports an unknown or already-exited group as `ESRCH`, which
 /// is ignored, so the call is sound for any value.
@@ -468,6 +1065,7 @@ mod tests {
             stdout_path: scratch_file("out"),
             stderr_path: scratch_file("err"),
             capture_limit: 1 << 20,
+            cgroup_dir: None,
             cgroup_procs: None,
         }
     }
@@ -779,5 +1377,161 @@ echo "BLOCKED"
         let mut spec = bash("true", GENEROUS);
         spec.program = "/does/not/exist".to_string();
         assert!(run(spec, pending()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn phase_durations_are_recorded_within_total_duration() {
+        let outcome = run(bash("sleep 0.02; echo hi", GENEROUS), pending())
+            .await
+            .unwrap();
+        assert_eq!(outcome.termination, Termination::Exited(0));
+        assert!(outcome.wait_duration >= Duration::from_millis(10));
+        assert!(outcome.spawn_duration <= outcome.duration);
+        assert!(outcome.wait_duration <= outcome.duration);
+        assert!(outcome.drain_duration <= outcome.duration);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn test_cgroup_dir(name: &str) -> Option<(PathBuf, std::os::fd::OwnedFd)> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::env::var_os("RBE_TEST_CGROUP_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/sys/fs/cgroup"));
+        let path = base.join(name);
+        std::fs::create_dir(&path).ok()?;
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let _ = std::fs::remove_dir(&path);
+            return None;
+        }
+        Some((path, unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn invalid_cgroup_dir_falls_back_to_command_spawn() {
+        let mut spec = bash("echo fallback", GENEROUS);
+        spec.cgroup_dir = Some(-1);
+        let outcome = run(spec, pending()).await.unwrap();
+        assert_eq!(outcome.termination, Termination::Exited(0));
+        assert_eq!(outcome.stdout.read().await.unwrap(), b"fallback\n");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_cgroup_action_starts_via_clone3_into_its_cgroup() {
+        use std::os::fd::AsRawFd;
+        if unprivileged() {
+            return;
+        }
+        let name = format!("clone3-test-{}", uuid::Uuid::new_v4());
+        let Some((cg_path, cg_fd)) = test_cgroup_dir(&name) else {
+            return;
+        };
+        let mut spec = bash(
+            "cat /proc/self/cgroup; (yes 2>/dev/null | head -n 1 >/dev/null); echo ok",
+            GENEROUS,
+        );
+        spec.cgroup_dir = Some(cg_fd.as_raw_fd());
+
+        let outcome = run(spec, pending()).await.unwrap();
+        drop(cg_fd);
+        let _ = std::fs::remove_dir(&cg_path);
+
+        assert_eq!(outcome.termination, Termination::Exited(0));
+        let stdout = String::from_utf8(outcome.stdout.read().await.unwrap()).unwrap();
+        assert!(
+            stdout.contains(&name),
+            "expected action cgroup {name} in /proc/self/cgroup, got: {stdout:?}"
+        );
+        assert_eq!(stdout.lines().last(), Some("ok"), "{stdout:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_sandboxed_cgroup_action_runs_isolated_and_handles_errors() {
+        use std::os::fd::AsRawFd;
+        if unprivileged() {
+            return;
+        }
+        let name = format!("clone3-bwrap-{}", uuid::Uuid::new_v4());
+        let Some((cg_path, cg_fd)) = test_cgroup_dir(&name) else {
+            return;
+        };
+
+        let (mut spec, _root) = sandboxed("tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '");
+        spec.isolate_network = true;
+        spec.cgroup_dir = Some(cg_fd.as_raw_fd());
+        let stdout = stdout_of(spec).await;
+        assert_eq!(stdout, "lo\n");
+
+        let mut missing = bash("true", GENEROUS);
+        missing.program = "/does/not/exist".to_string();
+        missing.cgroup_dir = Some(cg_fd.as_raw_fd());
+        assert!(run(missing, pending()).await.is_err());
+
+        let mut slow = bash("sleep 60 & sleep 60", Duration::from_millis(200));
+        slow.cgroup_dir = Some(cg_fd.as_raw_fd());
+        let outcome = run(slow, pending()).await.unwrap();
+        assert_eq!(outcome.termination, Termination::TimedOut);
+
+        drop(cg_fd);
+        let _ = std::fs::remove_dir(&cg_path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cgroup_action_with_an_action_user_runs_isolated_in_its_cgroup() {
+        use std::os::fd::AsRawFd;
+        let Some(users) = crate::action_user::ActionUsers::for_this_process() else {
+            return;
+        };
+        if unprivileged() {
+            return;
+        }
+        let name = format!("clone3-user-{}", uuid::Uuid::new_v4());
+        let Some((cg_path, cg_fd)) = test_cgroup_dir(&name) else {
+            return;
+        };
+        let action_user = users.acquire();
+        let (mut spec, root) = sandboxed(&format!(
+            "sleep 0.2; id -u; tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '; \
+             kill -TERM {} 2>/dev/null || echo refused",
+            std::process::id()
+        ));
+        crate::action_user::hand_over(root.path(), action_user.uid()).unwrap();
+        spec.sandbox.as_mut().unwrap().user = Some(action_user.uid());
+        spec.isolate_network = true;
+        spec.cgroup_dir = Some(cg_fd.as_raw_fd());
+
+        let task = tokio::spawn(stdout_of(spec));
+        let mut observed_in_cgroup = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Ok(procs) = std::fs::read_to_string(cg_path.join("cgroup.procs")) {
+                if !procs.trim().is_empty() {
+                    observed_in_cgroup = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let stdout = task.await.unwrap();
+        drop(cg_fd);
+        let _ = std::fs::remove_dir(&cg_path);
+
+        assert!(
+            observed_in_cgroup,
+            "expected sandboxed action PID in {}/cgroup.procs",
+            cg_path.display()
+        );
+        assert_eq!(stdout, "0\nlo\nrefused\n");
     }
 }

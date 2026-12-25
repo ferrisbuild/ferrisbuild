@@ -8,7 +8,6 @@ set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$here/../workspace.sh"
 repo=$ferris_workspace
-# Built on this machine; build:macos's Apple cc toolchain leaves ring's C objects out of the link.
 bzl() { (cd "$repo" && COSMOS_REMOTE=off bazel "$1" --noenable_platform_specific_config "${@:2}"); }
 state="${FERRIS_TENANCY_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/ferrisbuild-tenancy}"
 kc_home="${KEYCLOAK_HOME:-$repo/.keycloak/run}"

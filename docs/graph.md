@@ -48,7 +48,8 @@ serves compact snapshots:
 ## Local usage
 
 Authenticate once with `ferris-cli login` (or export `FERRIS_TOKEN`) and
-publish from any Bazel workspace checkout:
+publish from any Bazel workspace checkout (against a local `ferris start`
+server over `http://127.0.0.1:8088`, no login is required):
 
 ```bash
 ferris-cli graph publish --api-url https://rbe.example.com

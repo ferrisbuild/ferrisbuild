@@ -1,0 +1,38 @@
+--- a/cargo/private/cargo_build_script_runner/bin.rs
++++ b/cargo/private/cargo_build_script_runner/bin.rs
+@@ -133,7 +133,7 @@
+             .file_name()
+             .ok_or_else(|| "Failed while getting file name".to_string())?
+             .to_string_lossy();
+-        if file_name.contains("libtool") {
++        if is_apple_libtool_ar(&file_name) {
+             command.env_remove("AR");
+             command.env_remove("ARFLAGS");
+         } else {
+@@ -429,6 +429,12 @@
+         .collect()
+ }
+ 
++/// Apple's cc toolchain uses `libtool` (or `apple_support`'s `apple-support-ar-wrapper`,
++/// which delegates to `libtool`) as `ar_executable`, not POSIX `ar`.
++fn is_apple_libtool_ar(file_name: &str) -> bool {
++    file_name.contains("libtool") || file_name == "apple-support-ar-wrapper"
++}
++
+ fn main() {
+     std::process::exit(match run_buildrs() {
+         Ok(_) => 0,
+@@ -487,4 +493,13 @@
+         assert_eq!(tree["CARGO_CFG_WINDOWS"], "");
+         assert_eq!(tree["CARGO_CFG_TARGET_FAMILY"], "windows");
+     }
++
++    #[test]
++    fn apple_libtool_ar_detection() {
++        assert!(is_apple_libtool_ar("libtool"));
++        assert!(is_apple_libtool_ar("wrapped_libtool"));
++        assert!(is_apple_libtool_ar("apple-support-ar-wrapper"));
++        assert!(!is_apple_libtool_ar("ar"));
++        assert!(!is_apple_libtool_ar("llvm-ar"));
++    }
+ }

@@ -38,4 +38,4 @@ pub use graph_store::{
 pub use live::{LiveBus, LiveEvent};
 pub use service::BesService;
 pub use storage::BesStorage;
-pub use ui::{with_embedded_ui, with_embedded_ui_config};
+pub use ui::{with_embedded_ui, with_embedded_ui_config, with_embedded_ui_env, EmbeddedUiEnv};
