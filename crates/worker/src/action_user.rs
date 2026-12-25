@@ -19,6 +19,7 @@ pub const FIRST_UID: u32 = 10_000;
 
 /// Uids from [`FIRST_UID`] the user namespace must map for the pool to be
 /// used; far more than a worker runs actions at once.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const UIDS: u32 = 4096;
 
 /// The uids of the running actions.
@@ -31,12 +32,19 @@ impl ActionUsers {
     /// The pool of a worker running as root in a user namespace that maps
     /// [`UIDS`] uids from [`FIRST_UID`]; `None` otherwise, since only root
     /// can start a process under another uid, and only under a mapped one.
+    /// Off Linux this always returns `None`.
+    #[cfg(target_os = "linux")]
     pub fn for_this_process() -> Option<Self> {
-        let mapped = match std::fs::read_to_string("/proc/self/uid_map") {
-            Ok(uid_map) => maps(&uid_map, FIRST_UID, UIDS),
-            Err(_) => !cfg!(target_os = "linux"),
-        };
+        let mapped = std::fs::read_to_string("/proc/self/uid_map")
+            .ok()
+            .is_some_and(|uid_map| maps(&uid_map, FIRST_UID, UIDS));
         (unsafe { libc::geteuid() } == 0 && mapped).then(Self::default)
+    }
+
+    /// The pool of a worker running as root on Linux; always `None` off Linux.
+    #[cfg(not(target_os = "linux"))]
+    pub fn for_this_process() -> Option<Self> {
+        None
     }
 
     /// The lowest uid from [`FIRST_UID`] that no running action holds, until
@@ -78,6 +86,7 @@ impl Drop for ActionUser {
 
 /// Whether one line of `uid_map` (`inside outside count`) maps the `count`
 /// uids from `first`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn maps(uid_map: &str, first: u32, count: u32) -> bool {
     let last = u64::from(first) + u64::from(count);
     uid_map.lines().any(|line| {
@@ -163,5 +172,11 @@ mod tests {
         assert_eq!(owner("linked"), 0);
         assert_eq!(owner("link"), 0);
         assert_eq!(std::fs::metadata("/etc/hostname").unwrap().uid(), 0);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn for_this_process_is_none_off_linux() {
+        assert!(ActionUsers::for_this_process().is_none());
     }
 }

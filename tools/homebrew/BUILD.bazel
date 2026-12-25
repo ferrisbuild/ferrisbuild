@@ -1,15 +1,22 @@
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files(
-    ["render_formula.sh"],
+    [
+        "render_formula.sh",
+        "tap_readme.md",
+    ],
     visibility = ["//visibility:public"],
 )
 
 sh_test(
     name = "render_formula_test",
     srcs = ["render_formula_test.sh"],
-    data = ["render_formula.sh"],
+    data = [
+        "render_formula.sh",
+        "tap_readme.md",
+    ],
     env = {
         "FERRIS_RENDER_FORMULA": "$(rootpath render_formula.sh)",
+        "FERRIS_TAP_README": "$(rootpath tap_readme.md)",
     },
 )

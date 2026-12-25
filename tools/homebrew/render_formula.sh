@@ -72,15 +72,13 @@ linux_amd64_sha="$(lookup_sha "$linux_amd64_archive")"
 cat <<EOF
 class Ferris < Formula
   desc "Local remote cache, Build Event Service, and web UI for Bazel"
-  homepage "https://github.com/ferrisbuild/ferrisbuild"
-  version "${version}"
+  homepage "https://ferris.build"
+  url "${base_url}/${darwin_arm64_archive}"
+  sha256 "${darwin_arm64_sha}"
   license "MIT"
 
   on_macos do
-    on_arm do
-      url "${base_url}/${darwin_arm64_archive}"
-      sha256 "${darwin_arm64_sha}"
-    end
+    depends_on arch: :arm64
   end
 
   on_linux do
@@ -104,9 +102,23 @@ class Ferris < Formula
       Start a local FerrisBuild server (127.0.0.1 only, no containers):
         ferris start
 
+      Or run it as a background service:
+        brew services start ferris
+
+      When managed by brew services, stop it with:
+        brew services stop ferris
+      (ferris stop triggers an automatic restart while keep_alive is active.)
+
       Add --config=ferris and --config=ferris-bes to ~/.bazelrc:
         ferris env --write
     EOS
+  end
+
+  service do
+    run [opt_bin/"ferris", "start", "--foreground"]
+    keep_alive true
+    log_path var/"log/ferris.log"
+    error_log_path var/"log/ferris.log"
   end
 
   test do

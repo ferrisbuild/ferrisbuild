@@ -112,9 +112,20 @@ impl ResultVerifier {
         result: &ActionResult,
     ) -> CasResult<usize> {
         let cas = self.cas.for_tenant(tenant).await?;
-        let mut missing = cas.find_missing(&referenced_blobs(result)).await?.len();
+        let referenced: Vec<DigestInfo> = referenced_blobs(result)
+            .into_iter()
+            .filter(|d| !d.is_empty())
+            .collect();
+        let mut missing = if referenced.is_empty() {
+            0
+        } else {
+            cas.find_missing(&referenced).await?.len()
+        };
 
         for tree_digest in tree_digests(result) {
+            if tree_digest.is_empty() {
+                continue;
+            }
             let key = format!("{}:{}", tenant.as_str(), tree_digest.hash_to_string());
             if self.verified_trees.get(&key).await.is_some() {
                 continue;
@@ -123,8 +134,15 @@ impl ResultVerifier {
                 missing += 1;
                 continue;
             };
-            let files = tree_file_digests(&bytes)?;
-            let lost = cas.find_missing(&files).await?;
+            let files: Vec<DigestInfo> = tree_file_digests(&bytes)?
+                .into_iter()
+                .filter(|d| !d.is_empty())
+                .collect();
+            let lost = if files.is_empty() {
+                Vec::new()
+            } else {
+                cas.find_missing(&files).await?
+            };
             if lost.is_empty() {
                 self.verified_trees.insert(key, ()).await;
             } else {
@@ -189,6 +207,16 @@ impl ActionCacheService {
     pub fn into_service(self) -> ActionCacheServer<Self> {
         let max_msg_size =
             rbe_core::env::parsed_or("FERRIS_MAX_GRPC_MSG_SIZE", DEFAULT_MAX_GRPC_MSG_SIZE);
+        self.into_service_with_max_msg_size(max_msg_size)
+    }
+
+    /// The tonic server for local mode using [`DEFAULT_MAX_GRPC_MSG_SIZE`]
+    /// without reading `FERRIS_MAX_GRPC_MSG_SIZE`.
+    pub fn into_local_service(self) -> ActionCacheServer<Self> {
+        self.into_service_with_max_msg_size(DEFAULT_MAX_GRPC_MSG_SIZE)
+    }
+
+    fn into_service_with_max_msg_size(self, max_msg_size: usize) -> ActionCacheServer<Self> {
         ActionCacheServer::new(self)
             .max_decoding_message_size(max_msg_size)
             .max_encoding_message_size(max_msg_size)
@@ -893,5 +921,26 @@ mod tests {
             )),
             Some(Duration::from_millis(2_500))
         );
+    }
+
+    #[tokio::test]
+    async fn empty_output_blob_does_not_invalidate_action_cache_hit() {
+        let (_dir, store, _cas, service) = fixture().await;
+        let (action_info, action_digest) = digest_of(b"action-with-empty-output");
+        let empty_digest = Digest {
+            hash: DigestInfo::EMPTY.hash_to_string(),
+            size_bytes: 0,
+        };
+        store.put(
+            action_info,
+            CacheActionResult::new(action_info, result_with_output(empty_digest)),
+        );
+
+        let hit = service
+            .get_action_result(lookup(&action_digest))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(hit.output_files.len(), 1);
     }
 }

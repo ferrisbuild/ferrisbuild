@@ -119,6 +119,16 @@ impl ByteStreamService {
     pub fn into_service(self) -> ByteStreamServer<Self> {
         let max_msg_size =
             rbe_core::env::parsed_or("FERRIS_MAX_GRPC_MSG_SIZE", DEFAULT_MAX_GRPC_MSG_SIZE);
+        self.into_service_with_max_msg_size(max_msg_size)
+    }
+
+    /// The tonic server for local mode using [`DEFAULT_MAX_GRPC_MSG_SIZE`]
+    /// without reading `FERRIS_MAX_GRPC_MSG_SIZE`.
+    pub fn into_local_service(self) -> ByteStreamServer<Self> {
+        self.into_service_with_max_msg_size(DEFAULT_MAX_GRPC_MSG_SIZE)
+    }
+
+    fn into_service_with_max_msg_size(self, max_msg_size: usize) -> ByteStreamServer<Self> {
         ByteStreamServer::new(self)
             .max_decoding_message_size(max_msg_size)
             .max_encoding_message_size(max_msg_size)
@@ -196,7 +206,16 @@ impl ByteStream for ByteStreamService {
                     }
                 };
                 let (mut raw, mut wire) = (0u64, 0u64);
-                match backend.read_stream(&digest_info, offset, limit).await {
+                let read_stream = if digest_info.is_empty() {
+                    Ok(Some(Box::pin(futures::stream::empty())
+                        as futures::stream::BoxStream<
+                            'static,
+                            rbe_storage::cas::CasResult<Bytes>,
+                        >))
+                } else {
+                    backend.read_stream(&digest_info, offset, limit).await
+                };
+                match read_stream {
                     Ok(Some(mut stream)) => loop {
                         let chunk_result = tokio::select! {
                             next = stream.next() => next,
@@ -700,5 +719,57 @@ mod tests {
             read_window(0, -1, 10).unwrap_err().code(),
             tonic::Code::InvalidArgument
         );
+    }
+
+    #[tokio::test]
+    async fn reading_the_empty_blob_succeeds_without_being_stored() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(
+            rbe_storage::cas::backends::DiskBackend::new(temp.path())
+                .await
+                .unwrap(),
+        );
+        let service = ByteStreamService::new(backend, Arc::new(Metrics::new()));
+        let hash = DigestInfo::EMPTY.hash_to_string();
+
+        let mut identity = service
+            .read(Request::new(ReadRequest {
+                resource_name: format!("blobs/{hash}/0"),
+                read_offset: 0,
+                read_limit: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(identity.next().await.is_none());
+
+        let mut zstd_stream = service
+            .read(Request::new(ReadRequest {
+                resource_name: format!("compressed-blobs/zstd/{hash}/0"),
+                read_offset: 0,
+                read_limit: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut compressed = Vec::new();
+        while let Some(chunk) = zstd_stream.next().await {
+            compressed.extend_from_slice(&chunk.unwrap().data);
+        }
+        assert!(crate::server::compression::decompress(&compressed, 0)
+            .unwrap()
+            .is_empty());
+
+        let mut bogus = service
+            .read(Request::new(ReadRequest {
+                resource_name: format!("blobs/{}/0", "ab".repeat(32)),
+                read_offset: 0,
+                read_limit: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let err = bogus.next().await.unwrap().unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
     }
 }

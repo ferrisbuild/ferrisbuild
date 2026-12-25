@@ -44,17 +44,15 @@ rust_binary(
     ],
 )
 
-rust_binary(
-    name = "ferris-worker",
-    srcs = glob(
-        ["src/bin/**/*.rs"],
-    ),
-    crate_root = "src/bin/worker.rs",
+rust_library(
+    name = "ferris_worker_lib",
+    srcs = glob(["src/worker/**/*.rs"]),
+    crate_name = "ferris_worker",
+    crate_root = "src/worker/lib.rs",
     edition = "2021",
     proc_macro_deps = [
         "@rbe_crates//:async-trait",
     ],
-    stamp = 0,
     visibility = ["//visibility:public"],
     deps = [
         "//crates/core",
@@ -64,12 +62,28 @@ rust_binary(
         "@rbe_crates//:anyhow",
         "@rbe_crates//:chrono",
         "@rbe_crates//:fastrand",
+        "@rbe_crates//:libc",
         "@rbe_crates//:tokio",
         "@rbe_crates//:tokio-stream",
         "@rbe_crates//:tonic",
         "@rbe_crates//:tracing",
         "@rbe_crates//:tracing-subscriber",
         "@rbe_crates//:uuid",
+    ],
+)
+
+rust_binary(
+    name = "ferris-worker",
+    srcs = ["src/bin/worker.rs"],
+    crate_root = "src/bin/worker.rs",
+    edition = "2021",
+    stamp = 0,
+    visibility = ["//visibility:public"],
+    deps = [
+        ":ferris_worker_lib",
+        "//crates/worker",
+        "@rbe_crates//:anyhow",
+        "@rbe_crates//:tokio",
     ],
 )
 
@@ -127,6 +141,7 @@ rust_binary(
     visibility = ["//visibility:public"],
     deps = [
         ":ferris_cli_lib",
+        ":ferris_worker_lib",
         "//crates/core",
         "//crates/server",
         "@rbe_crates//:anyhow",
@@ -149,8 +164,53 @@ rust_test(
     env = {
         "FERRIS_BIN": "$(rootpath :ferris)",
     },
+    tags = ["no-sandbox"],
     deps = [
+        "//crates/proto",
+        "@rbe_crates//:prost",
+        "@rbe_crates//:prost-types",
+        "@rbe_crates//:sha2",
         "@rbe_crates//:tempfile",
+        "@rbe_crates//:tonic",
+    ],
+)
+
+rust_test(
+    name = "ferris_local_bwrap_test",
+    srcs = ["tests/ferris_local_bwrap.rs"],
+    data = [":ferris"] + select({
+        "//platforms:is_linux_arm64": ["//third_party/bubblewrap:bwrap.linux_arm64"],
+        "//platforms:is_linux_amd64": ["//third_party/bubblewrap:bwrap.linux_amd64"],
+        "//conditions:default": [],
+    }),
+    edition = "2021",
+    env = select({
+        "//platforms:is_linux_arm64": {
+            "FERRIS_BIN": "$(rootpath :ferris)",
+            "RBE_TEST_BWRAP": "$(rootpath //third_party/bubblewrap:bwrap.linux_arm64)",
+        },
+        "//platforms:is_linux_amd64": {
+            "FERRIS_BIN": "$(rootpath :ferris)",
+            "RBE_TEST_BWRAP": "$(rootpath //third_party/bubblewrap:bwrap.linux_amd64)",
+        },
+        "//conditions:default": {
+            "FERRIS_BIN": "$(rootpath :ferris)",
+        },
+    }),
+    tags = [
+        "no-sandbox",
+        "rbe-privileged",
+    ],
+    deps = [
+        "//crates/proto",
+        "@rbe_crates//:libc",
+        "@rbe_crates//:prost",
+        "@rbe_crates//:prost-types",
+        "@rbe_crates//:serde_json",
+        "@rbe_crates//:sha2",
+        "@rbe_crates//:tempfile",
+        "@rbe_crates//:tokio",
+        "@rbe_crates//:tonic",
     ],
 )
 
@@ -254,8 +314,12 @@ rust_test(
 
 rust_test(
     name = "worker_test",
-    crate = ":ferris-worker",
+    crate = ":ferris_worker_lib",
     edition = "2021",
+    proc_macro_deps = [
+        "@rbe_crates//:async-trait",
+    ],
+    tags = ["no-sandbox"],
     deps = ["@rbe_crates//:tempfile"],
 )
 

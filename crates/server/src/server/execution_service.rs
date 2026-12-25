@@ -754,6 +754,34 @@ impl ExecutionService {
         )
     }
 
+    /// `Execution` backed by a tenant-partitioned [`CasStore`] with explicit
+    /// local defaults, never reading `FERRIS_*` process environment variables.
+    pub fn local_with_store(
+        scheduler: Arc<MultiLevelScheduler>,
+        state_manager: Arc<StateMachineManager>,
+        l1_cache: Arc<dyn ActionCacheStore>,
+        results_store: Arc<ResultsStore>,
+        cas: Arc<CasStore>,
+    ) -> Self {
+        Self {
+            scheduler,
+            state_manager,
+            l1_cache,
+            results_store,
+            verifier: Arc::new(ResultVerifier::with_store(cas.clone())),
+            cas,
+            critical_actions: CriticalActions::default(),
+            default_action_timeout: DEFAULT_ACTION_TIMEOUT,
+            metrics: None,
+            action_cache_log: None,
+            extra_platform_properties: Vec::new(),
+            role: Role::standalone(),
+            cpu_quota: None,
+            tenant_disabled: None,
+            public_tenant: None,
+        }
+    }
+
     /// `Execution` backed by a tenant-partitioned [`CasStore`].
     pub fn with_store(
         scheduler: Arc<MultiLevelScheduler>,
@@ -850,6 +878,16 @@ impl ExecutionService {
     pub fn into_service(self) -> ExecutionServer<Self> {
         let max_msg_size =
             rbe_core::env::parsed_or("FERRIS_MAX_GRPC_MSG_SIZE", DEFAULT_MAX_GRPC_MSG_SIZE);
+        self.into_service_with_max_msg_size(max_msg_size)
+    }
+
+    /// The tonic server for local mode using [`DEFAULT_MAX_GRPC_MSG_SIZE`]
+    /// without reading `FERRIS_MAX_GRPC_MSG_SIZE`.
+    pub fn into_local_service(self) -> ExecutionServer<Self> {
+        self.into_service_with_max_msg_size(DEFAULT_MAX_GRPC_MSG_SIZE)
+    }
+
+    fn into_service_with_max_msg_size(self, max_msg_size: usize) -> ExecutionServer<Self> {
         ExecutionServer::new(self)
             .max_decoding_message_size(max_msg_size)
             .max_encoding_message_size(max_msg_size)

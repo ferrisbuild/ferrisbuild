@@ -19,18 +19,20 @@ LOCAL SERVER:
   ferris stop [--purge]        Stop local FerrisBuild (--purge deletes local state & cache)
   ferris status [--json]       Show local server status, endpoints and cache usage
   ferris ui                    Open the local FerrisBuild UI in the browser
-  ferris env [OPTIONS]         Print or write --config=ferris and --config=ferris-bes
+  ferris env [OPTIONS]         Print or write --config=ferris, -bes and -rbe
 
 START OPTIONS:
-  --port <PORT>                Loopback gRPC port (default 9094)
-  --http-port <PORT>           Loopback HTTP/UI port (default 8088)
-  --cache-gb <GIB>             Local CAS disk cap in GiB (default 4)
+  --port <PORT>                Loopback gRPC port (default $FERRIS_LOCAL_PORT or 9094)
+  --http-port <PORT>           Loopback HTTP/UI port (default $FERRIS_LOCAL_HTTP_PORT or 8088)
+  --cache-gb <GIB>             Local CAS disk cap in GiB (default $FERRIS_LOCAL_CACHE_GB or 4)
   --dir <PATH>                 State directory (default $FERRIS_LOCAL_DIR or ~/.ferris/local)
+  --worker                     Enable embedded native local worker ($FERRIS_LOCAL_WORKER)
+  --worker-slots <N>           Local worker concurrency ($FERRIS_LOCAL_WORKER_SLOTS)
   --foreground                 Run the server in the foreground instead of daemonizing
 
 ENV OPTIONS:
   --write [PATH]               Insert/update the block in PATH (default ~/.bazelrc)
-  --config <NAME>              Config prefix (default ferris; writes <NAME> and <NAME>-bes)
+  --config <NAME>              Config prefix (default ferris; writes <NAME>, <NAME>-bes, <NAME>-rbe)
   --dir <PATH>                 State directory to read active ports from
 
 CLOUD & CLI COMMANDS:
@@ -114,11 +116,152 @@ mod tests {
             .env("FERRIS_AUTH_ENABLED", "true")
             .env("FERRIS_GRPC_AUTH_ENABLED", "true")
             .env("FERRIS_CAS_S3_BUCKET", "ignored-bucket")
-            .env("FERRIS_LEADER_LEASE", "ignored-lease");
+            .env("FERRIS_LEADER_LEASE", "ignored-lease")
+            .env("FERRIS_CAS_ENDPOINT", "https://ignored-cas.example:9094")
+            .env("FERRIS_SERVER_ENDPOINT", "https://ignored-srv.example:9092")
+            .env("FERRIS_WORKER_TOKEN", "ignored-worker-token")
+            .env("FERRIS_WORKER_LABELS", "pool=contaminated")
+            .env("FERRIS_WORKER_SANDBOX", "off")
+            .env("FERRIS_WORKER_NETWORK", "on")
+            .env("FERRIS_KEEP_EXECROOT", "1")
+            .env("FERRIS_DEFAULT_ACTION_TIMEOUT_SECS", "1")
+            .env("FERRIS_EXTRA_PLATFORM_PROPERTIES", "ContaminatedProp");
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
         cmd.output().expect("running ferris binary")
+    }
+
+    fn http_get_json(port: u16, path: &str) -> serde_json::Value {
+        use std::io::{Read as _, Write as _};
+        let mut stream =
+            std::net::TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect http");
+        let req =
+            format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        serde_json::from_slice(&raw[split + 4..]).unwrap()
+    }
+
+    async fn query_exec_enabled(grpc_port: u16) -> bool {
+        use rbe_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient;
+        use rbe_proto::build::bazel::remote::execution::v2::GetCapabilitiesRequest;
+        let mut client = CapabilitiesClient::connect(format!("http://127.0.0.1:{grpc_port}"))
+            .await
+            .unwrap();
+        let caps = client
+            .get_capabilities(GetCapabilitiesRequest {
+                instance_name: String::new(),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        caps.execution_capabilities
+            .map(|c| c.exec_enabled)
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sha256_digest(bytes: &[u8]) -> rbe_proto::build::bazel::remote::execution::v2::Digest {
+        use sha2::{Digest as _, Sha256};
+        rbe_proto::build::bazel::remote::execution::v2::Digest {
+            hash: format!("{:x}", Sha256::digest(bytes)),
+            size_bytes: bytes.len() as i64,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn execute_shell_action(
+        grpc_port: u16,
+        script: &str,
+        output_file: Option<&str>,
+    ) -> rbe_proto::build::bazel::remote::execution::v2::ExecuteResponse {
+        use prost::Message as _;
+        use rbe_proto::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient;
+        use rbe_proto::build::bazel::remote::execution::v2::execution_client::ExecutionClient;
+        use rbe_proto::build::bazel::remote::execution::v2::{
+            batch_update_blobs_request, Action, BatchUpdateBlobsRequest, Command as ReapiCommand,
+            Directory, ExecuteRequest, ExecuteResponse,
+        };
+
+        let endpoint = format!("http://127.0.0.1:{grpc_port}");
+        let mut cas = ContentAddressableStorageClient::connect(endpoint.clone())
+            .await
+            .unwrap();
+        let mut exec = ExecutionClient::connect(endpoint).await.unwrap();
+
+        let empty_dir = Directory::default().encode_to_vec();
+        let empty_dir_digest = sha256_digest(&empty_dir);
+        let cmd = ReapiCommand {
+            arguments: vec!["/bin/sh".to_string(), "-c".to_string(), script.to_string()],
+            output_paths: output_file.into_iter().map(String::from).collect(),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let cmd_digest = sha256_digest(&cmd);
+        let action = Action {
+            command_digest: Some(cmd_digest.clone()),
+            input_root_digest: Some(empty_dir_digest.clone()),
+            timeout: Some(prost_types::Duration {
+                seconds: 30,
+                nanos: 0,
+            }),
+            do_not_cache: true,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let action_digest = sha256_digest(&action);
+
+        cas.batch_update_blobs(BatchUpdateBlobsRequest {
+            instance_name: String::new(),
+            requests: vec![
+                batch_update_blobs_request::Request {
+                    digest: Some(empty_dir_digest),
+                    data: empty_dir,
+                    compressor: 0,
+                },
+                batch_update_blobs_request::Request {
+                    digest: Some(cmd_digest),
+                    data: cmd,
+                    compressor: 0,
+                },
+                batch_update_blobs_request::Request {
+                    digest: Some(action_digest.clone()),
+                    data: action,
+                    compressor: 0,
+                },
+            ],
+            digest_function: 1,
+        })
+        .await
+        .unwrap();
+
+        let mut stream = exec
+            .execute(ExecuteRequest {
+                instance_name: String::new(),
+                skip_cache_lookup: true,
+                action_digest: Some(action_digest),
+                digest_function: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let mut final_op = None;
+        while let Some(op) = stream.message().await.unwrap() {
+            if op.done {
+                final_op = Some(op);
+                break;
+            }
+        }
+        let op = final_op.expect("execution stream completed with done=true");
+        let Some(rbe_proto::google::longrunning::operation::Result::Response(any)) = op.result
+        else {
+            panic!("expected ExecuteResponse, got {:?}", op.result);
+        };
+        ExecuteResponse::decode(any.value.as_slice()).unwrap()
     }
 
     #[test]
@@ -159,10 +302,25 @@ mod tests {
         let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
         assert_eq!(status_json["running"], true);
         assert_eq!(status_json["ready"], true);
+        assert_eq!(status_json["worker_requested"], false);
+        assert_eq!(status_json["worker_enabled"], false);
         let grpc_port = status_json["port"].as_u64().unwrap() as u16;
         let http_port = status_json["http_port"].as_u64().unwrap() as u16;
         assert_ne!(grpc_port, 0);
         assert_ne!(http_port, 0);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(
+            !rt.block_on(query_exec_enabled(grpc_port)),
+            "start without --worker must advertise exec_enabled=false"
+        );
+        assert_eq!(
+            http_get_json(http_port, "/api/workers"),
+            serde_json::json!([])
+        );
 
         let idempotent = run_ferris(&home, &["start"], &[]);
         assert!(
@@ -171,6 +329,23 @@ mod tests {
             String::from_utf8_lossy(&idempotent.stderr)
         );
         assert!(String::from_utf8_lossy(&idempotent.stdout).contains("already running"));
+
+        let worker_conflict = run_ferris(&home, &["start", "--worker"], &[]);
+        assert!(
+            !worker_conflict.status.success(),
+            "start --worker must fail when daemon runs without worker"
+        );
+        assert!(
+            String::from_utf8_lossy(&worker_conflict.stderr).contains("ferris stop"),
+            "{}",
+            String::from_utf8_lossy(&worker_conflict.stderr)
+        );
+
+        let worker_env_conflict = run_ferris(&home, &["start"], &[("FERRIS_LOCAL_WORKER", "true")]);
+        assert!(
+            !worker_env_conflict.status.success(),
+            "FERRIS_LOCAL_WORKER=true must fail when daemon runs without worker"
+        );
 
         let env_stdout = run_ferris(&home, &["env"], &[]);
         assert!(env_stdout.status.success());
@@ -188,6 +363,13 @@ mod tests {
             "{env_text}"
         );
         assert!(!env_text.contains("build:ferris-bes --remote_cache"));
+        assert!(
+            env_text.contains(&format!(
+                "build:ferris-rbe --remote_executor=grpc://127.0.0.1:{grpc_port}"
+            )),
+            "{env_text}"
+        );
+        assert!(env_text.contains("build:ferris-rbe --noremote_local_fallback"));
 
         let bazelrc = tmp.path().join("test.bazelrc");
         let bazelrc_arg = bazelrc.to_string_lossy().to_string();
@@ -349,5 +531,394 @@ mod tests {
                 assert!(stdout.contains(expected), "{subcmd} {flag}: {stdout}");
             }
         }
+    }
+
+    #[test]
+    fn start_propagates_twelve_factor_env_and_foreground_exits_cleanly_on_sigint() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let dir = tmp.path().join("custom-state");
+        let dir_str = dir.to_string_lossy().to_string();
+
+        let started = run_ferris(
+            &home,
+            &["start", "--port", "0", "--http-port", "0"],
+            &[
+                ("FERRIS_LOCAL_DIR", &dir_str),
+                ("FERRIS_LOCAL_CACHE_GB", "3"),
+            ],
+        );
+        assert!(
+            started.status.success(),
+            "start failed: {}",
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let status = run_ferris(
+            &home,
+            &["status", "--json"],
+            &[("FERRIS_LOCAL_DIR", &dir_str)],
+        );
+        assert!(status.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(json["running"], true);
+        assert_eq!(json["cache_gb"], 3);
+
+        let cache_conflict = run_ferris(
+            &home,
+            &["start", "--cache-gb", "5"],
+            &[("FERRIS_LOCAL_DIR", &dir_str)],
+        );
+        assert!(!cache_conflict.status.success());
+
+        let stopped = run_ferris(&home, &["stop"], &[("FERRIS_LOCAL_DIR", &dir_str)]);
+        assert!(stopped.status.success());
+
+        let fg_dir = tmp.path().join("fg-state");
+        let fg_dir_str = fg_dir.to_string_lossy().to_string();
+        let mut child = Command::new(ferris_bin())
+            .args([
+                "start",
+                "--foreground",
+                "--port",
+                "0",
+                "--http-port",
+                "0",
+                "--dir",
+                &fg_dir_str,
+            ])
+            .env("HOME", &home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !fg_dir.join("state.json").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(fg_dir.join("state.json").exists(), "foreground never bound");
+        unsafe {
+            libc::kill(child.id() as i32, libc::SIGINT);
+        }
+        let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            assert!(
+                std::time::Instant::now() < exit_deadline,
+                "foreground did not exit promptly on SIGINT"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(status.success(), "foreground exited with {status}");
+        assert!(!fg_dir.join("state.json").exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_worker_degrades_cleanly_on_missing_bwrap_or_apparmor() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let dir1 = tmp.path().join("missing-bwrap-dir");
+        let dir1_str = dir1.to_string_lossy().to_string();
+        let missing_bwrap = tmp.path().join("does-not-exist-bwrap");
+        let missing_str = missing_bwrap.to_string_lossy().to_string();
+
+        let started = run_ferris(
+            &home,
+            &[
+                "start",
+                "--worker",
+                "--port",
+                "0",
+                "--http-port",
+                "0",
+                "--dir",
+                &dir1_str,
+            ],
+            &[("FERRIS_LOCAL_WORKER_BWRAP", &missing_str)],
+        );
+        assert!(
+            started.status.success(),
+            "degraded start should succeed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&started.stdout),
+            String::from_utf8_lossy(&started.stderr)
+        );
+        let status = run_ferris(&home, &["status", "--json", "--dir", &dir1_str], &[]);
+        assert!(status.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(json["running"], true);
+        assert_eq!(json["ready"], true);
+        assert_eq!(json["worker_requested"], true);
+        assert_eq!(json["worker_enabled"], false);
+        assert!(json["worker_note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("bwrap"));
+        let grpc_port = json["port"].as_u64().unwrap() as u16;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(!rt.block_on(query_exec_enabled(grpc_port)));
+        assert!(run_ferris(&home, &["stop", "--dir", &dir1_str], &[])
+            .status
+            .success());
+
+        let fake_bwrap = tmp.path().join("fake-apparmor-bwrap");
+        fs::write(
+            &fake_bwrap,
+            "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_str = fake_bwrap.to_string_lossy().to_string();
+        let dir2 = tmp.path().join("apparmor-dir");
+        let dir2_str = dir2.to_string_lossy().to_string();
+
+        let started2 = run_ferris(
+            &home,
+            &[
+                "start",
+                "--worker",
+                "--port",
+                "0",
+                "--http-port",
+                "0",
+                "--dir",
+                &dir2_str,
+            ],
+            &[("FERRIS_LOCAL_WORKER_BWRAP", &fake_str)],
+        );
+        assert!(
+            started2.status.success(),
+            "AppArmor-degraded start should succeed: {}",
+            String::from_utf8_lossy(&started2.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&started2.stdout).contains("AppArmor"),
+            "{}",
+            String::from_utf8_lossy(&started2.stdout)
+        );
+        let status2 = run_ferris(&home, &["status", "--json", "--dir", &dir2_str], &[]);
+        let json2: serde_json::Value = serde_json::from_slice(&status2.stdout).unwrap();
+        assert_eq!(json2["worker_requested"], true);
+        assert_eq!(json2["worker_enabled"], false);
+        assert!(json2["worker_note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("AppArmor"));
+        assert!(run_ferris(&home, &["stop", "--dir", &dir2_str], &[])
+            .status
+            .success());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_worker_executes_reapi_action_ignores_contaminated_env_and_stops_cleanly() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let ferris_home = home.join(".ferris");
+        fs::create_dir_all(&ferris_home).unwrap();
+        let token_file = ferris_home.join("token.json");
+        fs::write(&token_file, r#"{"access_token":"keep-cloud-token"}"#).unwrap();
+
+        let started = run_ferris(
+            &home,
+            &[
+                "start",
+                "--worker",
+                "--worker-slots",
+                "2",
+                "--port",
+                "0",
+                "--http-port",
+                "0",
+            ],
+            &[],
+        );
+        assert!(
+            started.status.success(),
+            "start --worker failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&started.stdout),
+            String::from_utf8_lossy(&started.stderr)
+        );
+
+        let status = run_ferris(&home, &["status", "--json"], &[]);
+        assert!(status.status.success());
+        let status_json: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+        assert_eq!(status_json["worker_requested"], true);
+        assert_eq!(status_json["worker_enabled"], true);
+        assert_eq!(status_json["worker_slots"], 2);
+        assert_eq!(status_json["worker_id"], "local");
+        let grpc_port = status_json["port"].as_u64().unwrap() as u16;
+        let http_port = status_json["http_port"].as_u64().unwrap() as u16;
+
+        let slots_conflict = run_ferris(&home, &["start", "--worker", "--worker-slots", "1"], &[]);
+        assert!(!slots_conflict.status.success());
+
+        let workers = http_get_json(http_port, "/api/workers");
+        let worker_list = workers.as_array().expect("/api/workers returns array");
+        assert!(
+            worker_list.iter().any(|w| w["worker_id"] == "local"),
+            "expected local worker in {workers}"
+        );
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(rt.block_on(query_exec_enabled(grpc_port)));
+
+        let exec_resp = rt.block_on(execute_shell_action(
+            grpc_port,
+            "echo hello-seatbelt > out.txt; echo stdout-ok",
+            Some("out.txt"),
+        ));
+        let action_res = exec_resp.result.expect("action result");
+        assert_eq!(action_res.exit_code, 0);
+        assert_eq!(action_res.stdout_raw, b"stdout-ok\n");
+        assert_eq!(action_res.output_files.len(), 1);
+        let worker_dir = ferris_home.join("local/worker");
+        let leaked_execs: Vec<_> = fs::read_dir(&worker_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("exec-") || name.ends_with(".sb")
+            })
+            .collect();
+        assert!(
+            leaked_execs.is_empty(),
+            "execroot/profile must be cleaned despite FERRIS_KEEP_EXECROOT=1: {leaked_execs:?}"
+        );
+
+        let slow = rt.spawn(execute_shell_action(grpc_port, "sleep 60", None));
+        let wait_exec = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < wait_exec {
+            let has_exec = fs::read_dir(&worker_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with("exec-"));
+            if has_exec {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+
+        let stop_started = std::time::Instant::now();
+        let stopped = run_ferris(&home, &["stop"], &[]);
+        assert!(
+            stopped.status.success(),
+            "stop failed: {}",
+            String::from_utf8_lossy(&stopped.stderr)
+        );
+        assert!(
+            stop_started.elapsed() < std::time::Duration::from_secs(8),
+            "stop took {:?} (should finish well before SIGKILL)",
+            stop_started.elapsed()
+        );
+        slow.abort();
+
+        let leftover_after_stop: Vec<_> = fs::read_dir(&worker_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("exec-") || name.ends_with(".sb")
+            })
+            .collect();
+        assert!(
+            leftover_after_stop.is_empty(),
+            "leftover execroot/.sb after SIGTERM stop: {leftover_after_stop:?}"
+        );
+
+        let fg_dir = tmp.path().join("fg-worker");
+        let fg_dir_str = fg_dir.to_string_lossy().to_string();
+        let mut fg_child = Command::new(ferris_bin())
+            .args([
+                "start",
+                "--foreground",
+                "--worker",
+                "--port",
+                "0",
+                "--http-port",
+                "0",
+                "--dir",
+                &fg_dir_str,
+            ])
+            .env("HOME", &home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let state_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let fg_grpc_port = loop {
+            if let Ok(bytes) = fs::read(fg_dir.join("state.json")) {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    if val["worker_enabled"] == true {
+                        break val["port"].as_u64().unwrap() as u16;
+                    }
+                }
+            }
+            assert!(
+                std::time::Instant::now() < state_deadline,
+                "foreground worker did not register"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let fg_slow = rt.spawn(execute_shell_action(fg_grpc_port, "sleep 60", None));
+        let fg_worker_dir = fg_dir.join("worker");
+        let wait_fg_exec = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < wait_fg_exec {
+            if fs::read_dir(&fg_worker_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with("exec-"))
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        let sigint_started = std::time::Instant::now();
+        unsafe {
+            libc::kill(fg_child.id() as i32, libc::SIGINT);
+        }
+        let fg_exit = loop {
+            if let Some(st) = fg_child.try_wait().unwrap() {
+                break st;
+            }
+            assert!(
+                sigint_started.elapsed() < std::time::Duration::from_secs(8),
+                "foreground worker did not stop on SIGINT"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        fg_slow.abort();
+        assert!(fg_exit.success(), "foreground worker exited with {fg_exit}");
+        let leftover_fg: Vec<_> = fs::read_dir(&fg_worker_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("exec-") || name.ends_with(".sb")
+            })
+            .collect();
+        assert!(
+            leftover_fg.is_empty(),
+            "leftover execroot/.sb after SIGINT: {leftover_fg:?}"
+        );
+
+        let purged = run_ferris(&home, &["stop", "--purge"], &[]);
+        assert!(purged.status.success());
+        assert!(!ferris_home.join("local").exists());
+        assert_eq!(
+            fs::read_to_string(&token_file).unwrap(),
+            r#"{"access_token":"keep-cloud-token"}"#
+        );
     }
 }

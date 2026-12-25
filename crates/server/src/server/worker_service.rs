@@ -59,6 +59,7 @@ pub struct WorkerServiceImpl {
     worker_registry: Arc<WorkerRegistry>,
     execution_engine: Arc<ExecutionEngine>,
     role: Role,
+    cas_endpoint: Option<String>,
 }
 
 impl WorkerServiceImpl {
@@ -70,6 +71,7 @@ impl WorkerServiceImpl {
             worker_registry,
             execution_engine,
             role: Role::standalone(),
+            cas_endpoint: None,
         }
     }
 
@@ -80,11 +82,28 @@ impl WorkerServiceImpl {
         self
     }
 
+    /// Fixes the CAS endpoint returned in `RegistrationAck` instead of
+    /// reading `FERRIS_CAS_ENDPOINT` from the environment (used by local mode).
+    pub fn with_cas_endpoint(mut self, cas_endpoint: impl Into<String>) -> Self {
+        self.cas_endpoint = Some(cas_endpoint.into());
+        self
+    }
+
     /// The tonic server for this service, with message limits of
     /// [`DEFAULT_MAX_GRPC_MSG_SIZE`] unless `FERRIS_MAX_GRPC_MSG_SIZE` is set.
     pub fn into_service(self) -> WorkerServiceServer<Self> {
         let max_msg_size =
             rbe_core::env::parsed_or("FERRIS_MAX_GRPC_MSG_SIZE", DEFAULT_MAX_GRPC_MSG_SIZE);
+        self.into_service_with_max_msg_size(max_msg_size)
+    }
+
+    /// The tonic server for local mode using [`DEFAULT_MAX_GRPC_MSG_SIZE`]
+    /// without reading `FERRIS_MAX_GRPC_MSG_SIZE`.
+    pub fn into_local_service(self) -> WorkerServiceServer<Self> {
+        self.into_service_with_max_msg_size(DEFAULT_MAX_GRPC_MSG_SIZE)
+    }
+
+    fn into_service_with_max_msg_size(self, max_msg_size: usize) -> WorkerServiceServer<Self> {
         WorkerServiceServer::new(self)
             .max_decoding_message_size(max_msg_size)
             .max_encoding_message_size(max_msg_size)
@@ -131,6 +150,7 @@ async fn register(
     registry: &WorkerRegistry,
     outbound: &Outbound,
     caller: &Caller,
+    cas_endpoint_override: Option<&str>,
 ) -> Option<(StreamWorker, Registration)> {
     info!(
         "Worker registration: {} (type: {:?})",
@@ -197,13 +217,17 @@ async fn register(
         }
     });
 
+    let cas_endpoint = match cas_endpoint_override {
+        Some(endpoint) => endpoint.to_string(),
+        None => rbe_core::env::var("FERRIS_CAS_ENDPOINT")
+            .unwrap_or_else(|_| DEFAULT_CAS_ENDPOINT.to_string()),
+    };
     let ack = ServerMessage {
         payload: Some(server_message::Payload::Ack(RegistrationAck {
             accepted: true,
             message: "Worker registered successfully".to_string(),
             config: Some(ServerConfig {
-                cas_endpoint: rbe_core::env::var("FERRIS_CAS_ENDPOINT")
-                    .unwrap_or_else(|_| DEFAULT_CAS_ENDPOINT.to_string()),
+                cas_endpoint,
                 heartbeat_interval_sec: HEARTBEAT_INTERVAL_SECS,
             }),
         })),
@@ -395,6 +419,7 @@ impl WorkerService for WorkerServiceImpl {
         let engine = self.execution_engine.clone();
         let result_tx = engine.result_sender();
         let role = self.role.clone();
+        let cas_endpoint_override = self.cas_endpoint.clone();
 
         tokio::spawn(async move {
             let mut worker: Option<StreamWorker> = None;
@@ -442,6 +467,7 @@ impl WorkerService for WorkerServiceImpl {
                             &registry,
                             &outbound,
                             &caller,
+                            cas_endpoint_override.as_deref(),
                         )
                         .await
                         {

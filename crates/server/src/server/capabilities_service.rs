@@ -74,6 +74,16 @@ impl CapabilitiesService {
     pub fn into_service(self) -> CapabilitiesServer<Self> {
         let max_msg_size =
             rbe_core::env::parsed_or("FERRIS_MAX_GRPC_MSG_SIZE", DEFAULT_MAX_GRPC_MSG_SIZE);
+        self.into_service_with_max_msg_size(max_msg_size)
+    }
+
+    /// The tonic server for local mode using [`DEFAULT_MAX_GRPC_MSG_SIZE`]
+    /// without reading `FERRIS_MAX_GRPC_MSG_SIZE`.
+    pub fn into_local_service(self) -> CapabilitiesServer<Self> {
+        self.into_service_with_max_msg_size(DEFAULT_MAX_GRPC_MSG_SIZE)
+    }
+
+    fn into_service_with_max_msg_size(self, max_msg_size: usize) -> CapabilitiesServer<Self> {
         CapabilitiesServer::new(self)
             .max_decoding_message_size(max_msg_size)
             .max_encoding_message_size(max_msg_size)

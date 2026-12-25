@@ -24,6 +24,9 @@ use tracing::warn;
 /// `PATH` of a command whose environment does not set one.
 pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
+/// Default path to macOS's Seatbelt launcher.
+pub const DEFAULT_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
 /// What to run and under which conditions.
 #[derive(Debug, Clone)]
 pub struct ProcessSpec {
@@ -35,7 +38,8 @@ pub struct ProcessSpec {
     pub timeout: Duration,
     /// Run without network: only a loopback interface is visible.
     pub isolate_network: bool,
-    /// Run under bubblewrap instead of directly in the worker's namespaces.
+    /// Run under a per-action sandbox instead of directly in the worker's
+    /// environment.
     pub sandbox: Option<Sandbox>,
     /// Where stdout and stderr are written; created or replaced.
     pub stdout_path: PathBuf,
@@ -54,9 +58,19 @@ pub struct ProcessSpec {
 
 /// Paths an action sees read-only when they exist on the worker; a symlink is
 /// reproduced as the same symlink, so merged-`/usr` layouts keep working.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const SYSTEM_PATHS: [&str; 10] = [
     "/usr", "/etc", "/opt", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/sys",
 ];
+
+/// A per-action sandbox backend.
+#[derive(Debug, Clone)]
+pub enum Sandbox {
+    /// Linux bubblewrap (`bwrap`) namespace sandbox.
+    Bwrap(BwrapSandbox),
+    /// macOS Seatbelt (`sandbox-exec`) profile sandbox.
+    Seatbelt(SeatbeltSandbox),
+}
 
 /// A bubblewrap sandbox for one action: user, mount, IPC, UTS and cgroup
 /// namespaces of its own, no capabilities, the [`SYSTEM_PATHS`] read-only,
@@ -71,10 +85,10 @@ const SYSTEM_PATHS: [&str; 10] = [
 /// namespace of its own, `/proc/<getpid()>` would name another process. The
 /// action still cannot read other processes' `environ`, `mem` or `root`: they
 /// live in another user namespace, where it has no capabilities. Signals do
-/// not stop at a user namespace, though: with a [`Sandbox::user`] of its own,
-/// the action can signal neither the worker nor the other actions.
+/// not stop at a user namespace, though: with a [`BwrapSandbox::user`] of its
+/// own, the action can signal neither the worker nor the other actions.
 #[derive(Debug, Clone)]
-pub struct Sandbox {
+pub struct BwrapSandbox {
     pub bwrap: PathBuf,
     pub writable: PathBuf,
     pub tmp: PathBuf,
@@ -83,8 +97,9 @@ pub struct Sandbox {
     pub user: Option<u32>,
 }
 
-impl Sandbox {
+impl BwrapSandbox {
     /// The bubblewrap options that precede the command.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     fn arguments(&self, isolate_network: bool, working_dir: &Path) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "--unshare-user",
@@ -119,6 +134,109 @@ impl Sandbox {
         args.extend([self.writable.clone().into(), self.writable.clone().into()]);
         args.extend(["--chdir".into(), working_dir.into(), "--".into()]);
         args
+    }
+}
+
+/// A macOS Seatbelt (`/usr/bin/sandbox-exec`) sandbox for one action.
+///
+/// The generated profile denies operations by default, allows reads and limits
+/// writes to the canonicalized `writable` execution directory, `tmp` directory,
+/// and standard null devices. Network access is permitted only when
+/// [`ProcessSpec::isolate_network`] is `false`. The profile written at
+/// `profile_path` is removed unconditionally when the action finishes, times
+/// out, is cancelled, or fails to spawn.
+#[derive(Debug, Clone)]
+pub struct SeatbeltSandbox {
+    pub sandbox_exec: PathBuf,
+    pub writable: PathBuf,
+    pub tmp: PathBuf,
+    pub profile_path: PathBuf,
+}
+
+impl SeatbeltSandbox {
+    /// Renders the Seatbelt TinyScheme profile for canonicalized `writable`
+    /// and `tmp` paths.
+    pub fn render_profile(&self, isolate_network: bool) -> std::io::Result<String> {
+        let canonical_writable = std::fs::canonicalize(&self.writable)?;
+        let canonical_tmp = std::fs::canonicalize(&self.tmp)?;
+        render_seatbelt_profile(&canonical_writable, &canonical_tmp, isolate_network)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn write_profile(&self, isolate_network: bool) -> std::io::Result<ProfileGuard> {
+        let profile = self.render_profile(isolate_network)?;
+        if let Some(parent) = self.profile_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(&self.profile_path, profile)?;
+        Ok(ProfileGuard(self.profile_path.clone()))
+    }
+}
+
+/// Escapes `path` as a TinyScheme string literal body for Seatbelt profiles,
+/// rejecting non-UTF-8 paths and control characters that could break quoting.
+fn escape_seatbelt_string(path: &Path) -> std::io::Result<String> {
+    let text = path.to_str().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "seatbelt path is not valid UTF-8",
+        )
+    })?;
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\0' | '\n' | '\r' => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "seatbelt path contains a control character",
+                ));
+            }
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            other => escaped.push(other),
+        }
+    }
+    Ok(escaped)
+}
+
+/// Builds the Seatbelt profile text for already-canonicalized paths.
+fn render_seatbelt_profile(
+    canonical_writable: &Path,
+    canonical_tmp: &Path,
+    isolate_network: bool,
+) -> std::io::Result<String> {
+    let writable = escape_seatbelt_string(canonical_writable)?;
+    let tmp = escape_seatbelt_string(canonical_tmp)?;
+    let mut profile = format!(
+        "(version 1)\n\
+         (deny default)\n\
+         (allow process*)\n\
+         (allow signal (target same-sandbox))\n\
+         (allow sysctl-read)\n\
+         (allow file-read*)\n\
+         (allow file-write*\n\
+           (subpath \"{writable}\")\n\
+           (subpath \"{tmp}\")\n\
+           (literal \"/dev/null\")\n\
+           (literal \"/dev/zero\")\n\
+           (literal \"/dev/dtracehelper\"))\n\
+         (allow mach-lookup)\n\
+         (allow ipc-posix-shm*)\n"
+    );
+    if !isolate_network {
+        profile.push_str("(allow network*)\n");
+    }
+    Ok(profile)
+}
+
+/// Removes the generated Seatbelt profile file whenever dropped.
+struct ProfileGuard(PathBuf);
+
+impl Drop for ProfileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -210,25 +328,58 @@ impl SpawnedChild {
     }
 }
 
-fn spawn_via_command(
-    spec: &ProcessSpec,
-) -> std::io::Result<(
-    SpawnedChild,
-    tokio::task::JoinHandle<Captured>,
-    tokio::task::JoinHandle<Captured>,
-)> {
-    let mut command = match &spec.sandbox {
-        Some(sandbox) => {
-            let mut command = Command::new(&sandbox.bwrap);
-            command
-                .args(sandbox.arguments(spec.isolate_network, &spec.working_dir))
-                .arg(&spec.program);
-            if let Some(user) = sandbox.user {
-                command.uid(user).gid(user);
+struct SpawnedProcess {
+    child: SpawnedChild,
+    stdout: tokio::task::JoinHandle<Captured>,
+    stderr: tokio::task::JoinHandle<Captured>,
+    _profile_guard: Option<ProfileGuard>,
+}
+
+fn spawn_via_command(spec: &ProcessSpec) -> std::io::Result<SpawnedProcess> {
+    let (mut command, profile_guard) = match &spec.sandbox {
+        Some(Sandbox::Bwrap(sandbox)) => {
+            #[cfg(target_os = "linux")]
+            {
+                let mut command = Command::new(&sandbox.bwrap);
+                command
+                    .args(sandbox.arguments(spec.isolate_network, &spec.working_dir))
+                    .arg(&spec.program);
+                if let Some(user) = sandbox.user {
+                    command.uid(user).gid(user);
+                }
+                (command, None)
             }
-            command
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = sandbox;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "bubblewrap sandbox is only supported on Linux",
+                ));
+            }
         }
-        None => Command::new(&spec.program),
+        Some(Sandbox::Seatbelt(sandbox)) => {
+            #[cfg(target_os = "macos")]
+            {
+                let guard = sandbox.write_profile(spec.isolate_network)?;
+                let mut command = Command::new(&sandbox.sandbox_exec);
+                command
+                    .arg("-f")
+                    .arg(&sandbox.profile_path)
+                    .arg("--")
+                    .arg(&spec.program);
+                (command, Some(guard))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = sandbox;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "Seatbelt sandbox is only supported on macOS",
+                ));
+            }
+        }
+        None => (Command::new(&spec.program), None),
     };
     command
         .args(&spec.args)
@@ -260,16 +411,15 @@ fn spawn_via_command(
         spec.stderr_path.clone(),
         spec.capture_limit,
     ));
-    Ok((SpawnedChild::Tokio(child), stdout, stderr))
+    Ok(SpawnedProcess {
+        child: SpawnedChild::Tokio(child),
+        stdout,
+        stderr,
+        _profile_guard: profile_guard,
+    })
 }
 
-fn spawn_process(
-    spec: &ProcessSpec,
-) -> std::io::Result<(
-    SpawnedChild,
-    tokio::task::JoinHandle<Captured>,
-    tokio::task::JoinHandle<Captured>,
-)> {
+fn spawn_process(spec: &ProcessSpec) -> std::io::Result<SpawnedProcess> {
     #[cfg(target_os = "linux")]
     if let Some(cgroup_dir) = spec.cgroup_dir {
         match clone_cgroup::spawn(spec, cgroup_dir) {
@@ -284,7 +434,12 @@ fn spawn_process(
                     spec.stderr_path.clone(),
                     spec.capture_limit,
                 ));
-                return Ok((SpawnedChild::Pidfd(child), stdout, stderr));
+                return Ok(SpawnedProcess {
+                    child: SpawnedChild::Pidfd(child),
+                    stdout,
+                    stderr,
+                    _profile_guard: None,
+                });
             }
             Err(clone_cgroup::SpawnError::Fallback(err)) => {
                 tracing::debug!(
@@ -304,15 +459,20 @@ fn spawn_process(
 ///
 /// When the process cannot be spawned (missing program, bad working
 /// directory, network isolation unavailable) or waiting on it fails. Under a
-/// sandbox, bubblewrap is what is spawned: a sandbox it cannot set up, or a
-/// program missing inside it, is an exit code of 1 with bubblewrap's reason
-/// on stderr.
+/// sandbox, the sandbox launcher is what is spawned: a sandbox it cannot set
+/// up, or a program missing inside it, surfaces as a non-zero exit code with
+/// the launcher's reason on stderr.
 pub async fn run(
     spec: ProcessSpec,
     cancel: impl Future<Output = ()>,
 ) -> std::io::Result<ProcessOutcome> {
     let started = Instant::now();
-    let (mut child, stdout, stderr) = spawn_process(&spec)?;
+    let SpawnedProcess {
+        mut child,
+        stdout,
+        stderr,
+        _profile_guard,
+    } = spawn_process(&spec)?;
     let spawn_duration = started.elapsed();
     let group = child.group_id();
 
@@ -799,12 +959,18 @@ mod clone_cgroup {
         }
 
         let (exec_program, argv_os, user) = match &spec.sandbox {
-            Some(sandbox) => {
+            Some(super::Sandbox::Bwrap(sandbox)) => {
                 let mut argv = vec![sandbox.bwrap.as_os_str().to_os_string()];
                 argv.extend(sandbox.arguments(spec.isolate_network, &spec.working_dir));
                 argv.push(OsString::from(&spec.program));
                 argv.extend(spec.args.iter().map(OsString::from));
                 (sandbox.bwrap.as_os_str().to_os_string(), argv, sandbox.user)
+            }
+            Some(super::Sandbox::Seatbelt(_)) => {
+                return Err(SpawnError::Io(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "Seatbelt sandbox is only supported on macOS",
+                )));
             }
             None => {
                 let mut argv = Vec::with_capacity(1 + spec.args.len());
@@ -1259,14 +1425,22 @@ mod tests {
         std::fs::write(root.path().join("other/input"), "another action's").unwrap();
         let mut spec = bash(script, GENEROUS);
         spec.working_dir = exec.clone();
-        spec.sandbox = Some(Sandbox {
+        spec.sandbox = Some(Sandbox::Bwrap(BwrapSandbox {
             bwrap: std::fs::canonicalize(std::env::var("RBE_TEST_BWRAP").expect("RBE_TEST_BWRAP"))
                 .unwrap(),
             writable: exec.clone(),
             tmp: exec.join(".tmp"),
             user: None,
-        });
+        }));
         (spec, root)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn set_bwrap_user(spec: &mut ProcessSpec, user: u32) {
+        match spec.sandbox.as_mut() {
+            Some(Sandbox::Bwrap(bwrap)) => bwrap.user = Some(user),
+            other => panic!("expected bwrap sandbox, got {other:?}"),
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1338,6 +1512,45 @@ echo "BLOCKED"
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn rootless_bwrap_runs_without_uid_mapping_or_cgroups_with_and_without_network() {
+        if unprivileged() {
+            return;
+        }
+        let caller_uid = unsafe { libc::getuid() };
+
+        let (mut with_net, _root_net) = sandboxed(
+            "id -u; echo ok > out.txt; echo tmp > /tmp/t.txt; \
+             touch /usr/should-fail 2>/dev/null && echo WROTE_USR; echo DONE",
+        );
+        with_net.isolate_network = false;
+        with_net.cgroup_dir = None;
+        with_net.cgroup_procs = None;
+        let exec = with_net.working_dir.clone();
+        let stdout_net = stdout_of(with_net).await;
+        assert_eq!(stdout_net, format!("{caller_uid}\nDONE\n"));
+        assert_eq!(
+            std::fs::read_to_string(exec.join("out.txt")).unwrap(),
+            "ok\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(exec.join(".tmp/t.txt")).unwrap(),
+            "tmp\n"
+        );
+
+        let (mut no_net, _root_iso) = sandboxed(
+            "id -u; tail -n +3 /proc/net/dev | cut -d: -f1 | tr -d ' '; \
+             if (exec 3<>/dev/tcp/1.1.1.1/80) 2>/dev/null; then echo REACHED; exit 1; fi; \
+             echo BLOCKED",
+        );
+        no_net.isolate_network = true;
+        no_net.cgroup_dir = None;
+        no_net.cgroup_procs = None;
+        let stdout_iso = stdout_of(no_net).await;
+        assert_eq!(stdout_iso, format!("{caller_uid}\nlo\nBLOCKED\n"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn an_action_with_a_uid_of_its_own_signals_neither_the_worker_nor_another_action() {
         let Some(users) = crate::action_user::ActionUsers::for_this_process() else {
             return;
@@ -1348,7 +1561,7 @@ echo "BLOCKED"
         let sandboxed_as = |script: &str, user: u32| {
             let (mut spec, root) = sandboxed(script);
             crate::action_user::hand_over(root.path(), user).unwrap();
-            spec.sandbox.as_mut().unwrap().user = Some(user);
+            set_bwrap_user(&mut spec, user);
             (spec, root)
         };
         let (victim_user, killer_user) = (users.acquire(), users.acquire());
@@ -1507,7 +1720,7 @@ echo "BLOCKED"
             std::process::id()
         ));
         crate::action_user::hand_over(root.path(), action_user.uid()).unwrap();
-        spec.sandbox.as_mut().unwrap().user = Some(action_user.uid());
+        set_bwrap_user(&mut spec, action_user.uid());
         spec.isolate_network = true;
         spec.cgroup_dir = Some(cg_fd.as_raw_fd());
 
@@ -1533,5 +1746,132 @@ echo "BLOCKED"
             cg_path.display()
         );
         assert_eq!(stdout, "0\nlo\nrefused\n");
+    }
+
+    #[test]
+    fn seatbelt_profile_escapes_paths_and_toggles_network() {
+        let writable = Path::new("/private/tmp/dir \"with\" \\slash");
+        let tmp = Path::new("/private/tmp/exec/.tmp");
+
+        let isolated = render_seatbelt_profile(writable, tmp, true).unwrap();
+        assert!(isolated.contains("(deny default)"));
+        assert!(isolated.contains("(subpath \"/private/tmp/dir \\\"with\\\" \\\\slash\")"));
+        assert!(isolated.contains("(subpath \"/private/tmp/exec/.tmp\")"));
+        assert!(!isolated.contains("(allow network*)"));
+
+        let networked = render_seatbelt_profile(writable, tmp, false).unwrap();
+        assert!(networked.contains("(allow network*)"));
+
+        let bad_newline = Path::new("/private/tmp/bad\n(allow default)");
+        assert!(render_seatbelt_profile(bad_newline, tmp, true).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn seatbelt_sandboxed(
+        script: &str,
+        timeout: Duration,
+    ) -> (ProcessSpec, tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let exec = root.path().join("exec");
+        let tmp = exec.join(".tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let profile_path = root.path().join("exec.sb");
+        let mut spec = bash(script, timeout);
+        spec.working_dir = exec.clone();
+        spec.env
+            .push(("TMPDIR".to_string(), tmp.display().to_string()));
+        spec.sandbox = Some(Sandbox::Seatbelt(SeatbeltSandbox {
+            sandbox_exec: PathBuf::from(DEFAULT_SANDBOX_EXEC),
+            writable: exec,
+            tmp,
+            profile_path: profile_path.clone(),
+        }));
+        (spec, root, profile_path)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_writes_only_its_execution_directory_and_tmp_and_cleans_profile() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("escape.txt");
+        let script = format!(
+            "echo ok > made; echo tmp > \"$TMPDIR/made\"; \
+             if (echo bad > \"{}\") 2>/dev/null; then echo WROTE_OUTSIDE; exit 1; fi; \
+             echo BLOCKED",
+            outside_file.display()
+        );
+        let (spec, _root, profile_path) = seatbelt_sandboxed(&script, GENEROUS);
+        let exec = spec.working_dir.clone();
+
+        let outcome = run(spec, pending()).await.unwrap();
+        let stderr = String::from_utf8_lossy(&outcome.stderr.read().await.unwrap()).into_owned();
+        assert_eq!(outcome.termination, Termination::Exited(0), "{stderr}");
+        assert_eq!(outcome.stdout.read().await.unwrap(), b"BLOCKED\n");
+        assert_eq!(std::fs::read_to_string(exec.join("made")).unwrap(), "ok\n");
+        assert_eq!(
+            std::fs::read_to_string(exec.join(".tmp/made")).unwrap(),
+            "tmp\n"
+        );
+        assert!(!outside_file.exists());
+        assert!(!profile_path.exists(), "Seatbelt profile file leaked");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_blocks_network_when_isolated_and_allows_when_not_isolated() {
+        let probe = "python3 -c \"import socket; s = socket.socket(); s.settimeout(1); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])\"";
+
+        let (mut isolated, _root_iso, profile_iso) = seatbelt_sandboxed(probe, GENEROUS);
+        isolated.isolate_network = true;
+        let iso_outcome = run(isolated, pending()).await.unwrap();
+        assert_ne!(iso_outcome.termination, Termination::Exited(0));
+        assert!(
+            !profile_iso.exists(),
+            "Seatbelt profile leaked when isolated"
+        );
+
+        let (mut allowed, _root_ok, profile_ok) = seatbelt_sandboxed(probe, GENEROUS);
+        allowed.isolate_network = false;
+        let ok_outcome = run(allowed, pending()).await.unwrap();
+        let stderr = String::from_utf8_lossy(&ok_outcome.stderr.read().await.unwrap()).into_owned();
+        assert_eq!(ok_outcome.termination, Termination::Exited(0), "{stderr}");
+        let port: u16 = String::from_utf8(ok_outcome.stdout.read().await.unwrap())
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(port > 0);
+        assert!(!profile_ok.exists(), "Seatbelt profile leaked when allowed");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn seatbelt_timeout_and_cancellation_kill_children_and_clean_profile() {
+        let (mut timed, _root_to, profile_to) =
+            seatbelt_sandboxed("sleep 60 & sleep 60", Duration::from_millis(200));
+        timed.isolate_network = true;
+        let to_outcome = run(timed, pending()).await.unwrap();
+        assert_eq!(to_outcome.termination, Termination::TimedOut);
+        assert!(to_outcome.duration < Duration::from_secs(10));
+        assert!(
+            !profile_to.exists(),
+            "Seatbelt profile leaked after timeout"
+        );
+
+        let (mut cancelled_spec, _root_cancel, profile_cancel) =
+            seatbelt_sandboxed("sleep 60", GENEROUS);
+        cancelled_spec.isolate_network = true;
+        let cancel_outcome = run(
+            cancelled_spec,
+            tokio::time::sleep(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cancel_outcome.termination, Termination::Cancelled);
+        assert!(cancel_outcome.duration < Duration::from_secs(10));
+        assert!(
+            !profile_cancel.exists(),
+            "Seatbelt profile leaked after cancellation"
+        );
     }
 }

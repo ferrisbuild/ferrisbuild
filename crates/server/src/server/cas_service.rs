@@ -85,6 +85,19 @@ impl CasService {
     pub fn into_service(self) -> ContentAddressableStorageServer<Self> {
         let max_msg_size =
             rbe_core::env::parsed_or("FERRIS_MAX_GRPC_MSG_SIZE", DEFAULT_MAX_GRPC_MSG_SIZE);
+        self.into_service_with_max_msg_size(max_msg_size)
+    }
+
+    /// The tonic server for local mode using [`DEFAULT_MAX_GRPC_MSG_SIZE`]
+    /// without reading `FERRIS_MAX_GRPC_MSG_SIZE`.
+    pub fn into_local_service(self) -> ContentAddressableStorageServer<Self> {
+        self.into_service_with_max_msg_size(DEFAULT_MAX_GRPC_MSG_SIZE)
+    }
+
+    fn into_service_with_max_msg_size(
+        self,
+        max_msg_size: usize,
+    ) -> ContentAddressableStorageServer<Self> {
         ContentAddressableStorageServer::new(self)
             .max_decoding_message_size(max_msg_size)
             .max_encoding_message_size(max_msg_size)
@@ -125,13 +138,18 @@ impl CasService {
         let mut seen = HashSet::from([root]);
         let mut pending = VecDeque::from([root]);
         while let Some(digest) = pending.pop_front() {
-            let Some(bytes) = backend.read(&digest).await.map_err(Self::to_status)? else {
-                if digest == root {
-                    return Err(Status::not_found(format!(
-                        "root directory {digest} not found"
-                    )));
-                }
-                continue;
+            let bytes = if digest.is_empty() {
+                Bytes::new()
+            } else {
+                let Some(bytes) = backend.read(&digest).await.map_err(Self::to_status)? else {
+                    if digest == root {
+                        return Err(Status::not_found(format!(
+                            "root directory {digest} not found"
+                        )));
+                    }
+                    continue;
+                };
+                bytes
             };
             let directory = Directory::decode(bytes).map_err(|e| {
                 Status::invalid_argument(format!("blob {digest} is not a Directory: {e}"))
@@ -208,17 +226,27 @@ impl ContentAddressableStorage for CasService {
                 .iter()
                 .map(Self::to_digest_info)
                 .collect::<Result<Vec<_>, _>>()?;
-            let missing_infos = backend
-                .find_missing(&digest_infos)
-                .await
-                .map_err(Self::to_status)?;
+            let to_check: Vec<DigestInfo> = digest_infos
+                .iter()
+                .copied()
+                .filter(|d| !d.is_empty())
+                .collect();
+            let missing_infos = if to_check.is_empty() {
+                Vec::new()
+            } else {
+                backend
+                    .find_missing(&to_check)
+                    .await
+                    .map_err(Self::to_status)?
+            };
 
-            let missing_hashes: std::collections::HashSet<String> =
-                missing_infos.iter().map(|d| d.hash_to_string()).collect();
+            let missing_set: HashSet<DigestInfo> = missing_infos.into_iter().collect();
             let missing: Vec<Digest> = req
                 .blob_digests
                 .into_iter()
-                .filter(|d| missing_hashes.contains(&d.hash))
+                .zip(digest_infos)
+                .filter(|(_, info)| missing_set.contains(info))
+                .map(|(digest, _)| digest)
                 .collect();
 
             info!(
@@ -425,31 +453,45 @@ impl ContentAddressableStorage for CasService {
             }
         };
 
-        let responses: Vec<batch_read_blobs_response::Response> = match backend
-            .batch_read(&digest_infos)
-            .await
-        {
+        let to_read: Vec<DigestInfo> = digest_infos
+            .iter()
+            .copied()
+            .filter(|d| !d.is_empty())
+            .collect();
+        let backend_results = if to_read.is_empty() {
+            Ok(Vec::new())
+        } else {
+            backend.batch_read(&to_read).await
+        };
+
+        let responses: Vec<batch_read_blobs_response::Response> = match backend_results {
             Ok(batch_results) => {
-                let data_by_hash: HashMap<String, Option<Bytes>> = batch_results
-                    .into_iter()
-                    .map(|(digest, data)| (digest.hash_to_string(), data))
-                    .collect();
+                let data_by_digest: HashMap<DigestInfo, Option<Bytes>> =
+                    batch_results.into_iter().collect();
                 let responses: Vec<_> = ordered_digests
                     .into_iter()
-                    .map(|(digest, _, hash)| match data_by_hash.get(&hash) {
-                        Some(Some(data)) => found_response(digest, data),
-                        Some(None) => read_response(
-                            digest,
-                            Vec::new(),
-                            rpc_status(Code::NotFound, format!("Blob not found: {}", hash)),
-                        ),
-                        None => {
-                            tracing::error!("Missing result for blob {} in batch response", hash);
-                            read_response(
+                    .map(|(digest, info, hash)| {
+                        if info.is_empty() {
+                            return found_response(digest, &Bytes::new());
+                        }
+                        match data_by_digest.get(&info) {
+                            Some(Some(data)) => found_response(digest, data),
+                            Some(None) => read_response(
                                 digest,
                                 Vec::new(),
-                                rpc_status(Code::Unknown, MISSING_BATCH_RESULT),
-                            )
+                                rpc_status(Code::NotFound, format!("Blob not found: {}", hash)),
+                            ),
+                            None => {
+                                tracing::error!(
+                                    "Missing result for blob {} in batch response",
+                                    hash
+                                );
+                                read_response(
+                                    digest,
+                                    Vec::new(),
+                                    rpc_status(Code::Unknown, MISSING_BATCH_RESULT),
+                                )
+                            }
                         }
                     })
                     .collect();
@@ -464,8 +506,16 @@ impl ContentAddressableStorage for CasService {
                 tracing::error!("BatchReadBlobs backend failure: {}", e);
                 ordered_digests
                     .into_iter()
-                    .map(|(digest, _, _)| {
-                        read_response(digest, Vec::new(), rpc_status(Code::Unknown, e.to_string()))
+                    .map(|(digest, info, _)| {
+                        if info.is_empty() {
+                            found_response(digest, &Bytes::new())
+                        } else {
+                            read_response(
+                                digest,
+                                Vec::new(),
+                                rpc_status(Code::Unknown, e.to_string()),
+                            )
+                        }
                     })
                     .collect()
             }
@@ -785,5 +835,51 @@ mod tests {
             }))
             .await;
         assert_eq!(missing.err().unwrap().code(), Code::NotFound);
+    }
+
+    #[tokio::test]
+    async fn empty_blob_is_implicitly_present_in_find_missing_batch_read_and_get_tree() {
+        let (_temp, service) = service().await;
+        let empty = Digest {
+            hash: DigestInfo::EMPTY.hash_to_string(),
+            size_bytes: 0,
+        };
+        let bogus_zero = Digest {
+            hash: "ab".repeat(32),
+            size_bytes: 0,
+        };
+
+        let missing = service
+            .find_missing_blobs(Request::new(FindMissingBlobsRequest {
+                instance_name: String::new(),
+                blob_digests: vec![empty.clone(), bogus_zero.clone()],
+                digest_function: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .missing_blob_digests;
+        assert_eq!(missing, vec![bogus_zero.clone()]);
+
+        let read = service
+            .batch_read_blobs(Request::new(BatchReadBlobsRequest {
+                instance_name: String::new(),
+                digests: vec![empty.clone(), bogus_zero],
+                acceptable_compressors: vec![compression::ZSTD],
+                digest_function: 0,
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .responses;
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].status.as_ref().unwrap().code, Code::Ok as i32);
+        assert!(read[0].data.is_empty());
+        assert_eq!(read[0].compressor, compression::IDENTITY);
+        assert_eq!(read[1].status.as_ref().unwrap().code, Code::NotFound as i32);
+
+        let pages = tree(&service, &empty, 0, "").await;
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].directories, vec![Directory::default()]);
     }
 }

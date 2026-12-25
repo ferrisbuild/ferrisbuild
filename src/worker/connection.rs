@@ -41,6 +41,20 @@ impl Default for ConnectionConfig {
 }
 
 impl ConnectionConfig {
+    /// Loopback connection settings for an embedded local worker, never
+    /// reading `FERRIS_*` process environment variables.
+    pub fn local() -> Self {
+        Self {
+            keepalive_interval_secs: 20,
+            tcp_keepalive_secs: 30,
+            connection_timeout_secs: 5,
+            max_reconnect_attempts: 20,
+            reconnect_base_delay_ms: 50,
+            reconnect_max_delay_ms: 1_000,
+            reconnect_jitter_factor: 0.1,
+        }
+    }
+
     /// An unset variable takes its default; an unparsable one takes its
     /// default and logs a warning.
     pub fn from_env() -> Self {

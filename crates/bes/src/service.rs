@@ -110,6 +110,16 @@ impl BesService {
     pub fn into_service(self) -> PublishBuildEventServer<Self> {
         let max_msg_size =
             rbe_core::env::parsed_or("FERRIS_MAX_GRPC_MSG_SIZE", DEFAULT_MAX_GRPC_MESSAGE_BYTES);
+        self.into_service_with_max_msg_size(max_msg_size)
+    }
+
+    /// The Tonic server for local mode using [`DEFAULT_MAX_GRPC_MESSAGE_BYTES`]
+    /// without reading `FERRIS_MAX_GRPC_MSG_SIZE`.
+    pub fn into_local_service(self) -> PublishBuildEventServer<Self> {
+        self.into_service_with_max_msg_size(DEFAULT_MAX_GRPC_MESSAGE_BYTES)
+    }
+
+    fn into_service_with_max_msg_size(self, max_msg_size: usize) -> PublishBuildEventServer<Self> {
         PublishBuildEventServer::new(self)
             .max_decoding_message_size(max_msg_size)
             .max_encoding_message_size(max_msg_size)

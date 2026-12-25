@@ -307,6 +307,9 @@ impl Materializer {
     /// The `Directory` for `digest`, from the blob cache or else from the CAS,
     /// verified and cached on the way.
     async fn fetch_directory(&self, digest: &DigestInfo) -> CasResult<Directory> {
+        if digest.is_empty() {
+            return Ok(Directory::default());
+        }
         trace!("Fetching directory {}", digest.hash_to_string());
 
         let data = match self.blob_cache.read(digest).await? {
@@ -405,6 +408,15 @@ impl Materializer {
 
         if self.validate_existing_file(&file_path, &digest).await? {
             trace!("File {} already exists and is valid", file_path.display());
+            return Ok(Placement::Reused);
+        }
+
+        if digest.is_empty() {
+            let _ = fs::remove_file(&file_path).await;
+            fs::write(&file_path, &[])
+                .await
+                .map_err(io_at("write empty file", &file_path))?;
+            set_executable(&file_path, file_node.is_executable).await?;
             return Ok(Placement::Reused);
         }
 
@@ -1659,5 +1671,72 @@ mod tests {
         assert_eq!(fetched.files.len(), 50_000);
         assert_eq!(fetched.files[0].name, "input_00000.txt");
         assert_eq!(fetched.files[49_999].name, "input_49999.txt");
+    }
+
+    #[tokio::test]
+    async fn materializes_empty_input_root_and_empty_inputs_without_cas_blobs() {
+        use rbe_proto::build::bazel::remote::execution::v2::{Digest, DirectoryNode};
+        let (temp, cas, materializer) = disk_materializer().await;
+
+        let empty_root = temp.path().join("exec-empty-root");
+        let materialized = materializer
+            .materialize_directory_recursive(&DigestInfo::EMPTY, &empty_root)
+            .await
+            .unwrap();
+        assert!(empty_root.is_dir());
+        assert_eq!(materialized.file_count, 0);
+        assert_eq!(materialized.dir_count, 1);
+        assert_eq!(materialized.bytes_downloaded, 0);
+
+        let empty_digest = Digest {
+            hash: DigestInfo::EMPTY.hash_to_string(),
+            size_bytes: 0,
+        };
+        let root_with_empties = put_directory(
+            cas.as_ref(),
+            &Directory {
+                files: vec![
+                    FileNode {
+                        name: "empty.txt".into(),
+                        digest: Some(empty_digest.clone()),
+                        is_executable: false,
+                        node_properties: None,
+                    },
+                    FileNode {
+                        name: "empty.sh".into(),
+                        digest: Some(empty_digest.clone()),
+                        is_executable: true,
+                        node_properties: None,
+                    },
+                ],
+                directories: vec![DirectoryNode {
+                    name: "empty_dir".into(),
+                    digest: Some(empty_digest),
+                }],
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let exec_dir = temp.path().join("exec-with-empties");
+        let summary = materializer
+            .materialize_directory_recursive(&root_with_empties, &exec_dir)
+            .await
+            .unwrap();
+        assert_eq!(summary.file_count, 2);
+        assert_eq!(summary.dir_count, 2);
+        assert_eq!(summary.bytes_downloaded, 0);
+        assert_eq!(std::fs::read(exec_dir.join("empty.txt")).unwrap(), b"");
+        assert_eq!(std::fs::read(exec_dir.join("empty.sh")).unwrap(), b"");
+        assert!(exec_dir.join("empty_dir").is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(exec_dir.join("empty.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0);
+        }
     }
 }

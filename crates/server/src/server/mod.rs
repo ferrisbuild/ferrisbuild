@@ -1456,12 +1456,21 @@ impl RbeServer {
         if let Some(journal) = journal {
             bes_service = bes_service.with_journal(journal, self.config.bes_journal_flush);
         }
-        let mut grpc_router = server_builder
-            .add_service(byte_stream_service.into_service())
-            .add_service(action_cache_service.into_service())
-            .add_service(cas_service.into_service())
-            .add_service(capabilities_service.into_service())
-            .add_service(bes_service.into_service());
+        let mut grpc_router = if local_mode {
+            server_builder
+                .add_service(byte_stream_service.into_local_service())
+                .add_service(action_cache_service.into_local_service())
+                .add_service(cas_service.into_local_service())
+                .add_service(capabilities_service.into_local_service())
+                .add_service(bes_service.into_local_service())
+        } else {
+            server_builder
+                .add_service(byte_stream_service.into_service())
+                .add_service(action_cache_service.into_service())
+                .add_service(cas_service.into_service())
+                .add_service(capabilities_service.into_service())
+                .add_service(bes_service.into_service())
+        };
         if self.config.exec_enabled {
             let critical_actions = if local_mode {
                 critical_actions::CriticalActions::default()
@@ -1472,13 +1481,23 @@ impl RbeServer {
                 }
                 actions
             };
-            let execution_service = execution_service::ExecutionService::with_store(
-                self.scheduler.clone(),
-                self.state_manager.clone(),
-                action_cache_store,
-                self.results_store.clone(),
-                cas_store.clone(),
-            )
+            let execution_service = if local_mode {
+                execution_service::ExecutionService::local_with_store(
+                    self.scheduler.clone(),
+                    self.state_manager.clone(),
+                    action_cache_store,
+                    self.results_store.clone(),
+                    cas_store.clone(),
+                )
+            } else {
+                execution_service::ExecutionService::with_store(
+                    self.scheduler.clone(),
+                    self.state_manager.clone(),
+                    action_cache_store,
+                    self.results_store.clone(),
+                    cas_store.clone(),
+                )
+            }
             .with_critical_actions(critical_actions)
             .with_verifier(result_verifier)
             .with_metrics(metrics.clone())
@@ -1487,14 +1506,22 @@ impl RbeServer {
             .with_cpu_quota(self.cpu_quota.clone())
             .with_tenant_disabled(tenant_disabled.clone())
             .with_public_tenant(public_tenant.clone());
-            let worker_service = worker_service::WorkerServiceImpl::new(
+            let mut worker_service = worker_service::WorkerServiceImpl::new(
                 self.worker_registry.clone(),
                 self.execution_engine.clone(),
             )
             .with_role(self.role.clone());
-            grpc_router = grpc_router
-                .add_service(execution_service.into_service())
-                .add_service(worker_service.into_service());
+            if local_mode {
+                worker_service = worker_service
+                    .with_cas_endpoint(format!("http://127.0.0.1:{}", bound_grpc_addr.port()));
+                grpc_router = grpc_router
+                    .add_service(execution_service.into_local_service())
+                    .add_service(worker_service.into_local_service());
+            } else {
+                grpc_router = grpc_router
+                    .add_service(execution_service.into_service())
+                    .add_service(worker_service.into_service());
+            }
         }
         if let Some(proxy_cache) = &self.proxy_cache {
             let mut remote_asset_service = remote_asset_service::RemoteAssetService::new(
@@ -2441,6 +2468,145 @@ mod tests {
         assert!(!dir.path().join("github-status").exists());
 
         let _ = stop_tx.send(());
+        handle.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_mode_with_exec_enabled_isolates_worker_and_execution_env() {
+        let _env = EnvGuard::set(&[
+            (
+                "FERRIS_CAS_ENDPOINT",
+                "https://contaminated-cas.example:9094",
+            ),
+            ("FERRIS_DEFAULT_ACTION_TIMEOUT_SECS", "1"),
+            ("FERRIS_EXTRA_PLATFORM_PROPERTIES", "ContaminatedProp"),
+            ("FERRIS_MAX_GRPC_MSG_SIZE", "64"),
+        ])
+        .await;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut config = RbeServerConfig::local(dir.path().to_string_lossy(), 0, 0, 1);
+        config.exec_enabled = true;
+        let server = RbeServer::new(config).await.unwrap();
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            server
+                .run_with_shutdown(
+                    async move {
+                        let _ = stop_rx.await;
+                    },
+                    Some(bound_tx),
+                )
+                .await
+                .map_err(|e| e.to_string())
+        });
+        let addrs = bound_rx.await.unwrap();
+        let grpc_url = format!("http://{}", addrs.grpc);
+
+        let mut caps_client = rbe_proto::build::bazel::remote::execution::v2::capabilities_client::CapabilitiesClient::connect(grpc_url.clone())
+            .await
+            .unwrap();
+        let caps = caps_client
+            .get_capabilities(
+                rbe_proto::build::bazel::remote::execution::v2::GetCapabilitiesRequest {
+                    instance_name: String::new(),
+                },
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(
+            caps.execution_capabilities
+                .expect("execution capabilities")
+                .exec_enabled
+        );
+
+        let mut worker_client =
+            rbe_proto::ferris::rbe::worker::worker_service_client::WorkerServiceClient::connect(
+                grpc_url.clone(),
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let mut inbound = worker_client
+            .stream_work(tokio_stream::wrappers::ReceiverStream::new(rx))
+            .await
+            .unwrap()
+            .into_inner();
+        tx.send(rbe_proto::ferris::rbe::worker::WorkerMessage {
+            payload: Some(
+                rbe_proto::ferris::rbe::worker::worker_message::Payload::Registration(
+                    rbe_proto::ferris::rbe::worker::WorkerRegistration {
+                        worker_id: "local-test".to_string(),
+                        worker_type: "default".to_string(),
+                        labels: vec!["os=linux".to_string()],
+                        capabilities: Some(rbe_proto::ferris::rbe::worker::WorkerCapabilities {
+                            memory_mb: 1024,
+                            cpu_millicores: 2000,
+                            max_concurrent: 1,
+                        }),
+                        running: vec![],
+                    },
+                ),
+            ),
+        })
+        .await
+        .unwrap();
+
+        let ack_msg = inbound.message().await.unwrap().expect("registration ack");
+        let Some(rbe_proto::ferris::rbe::worker::server_message::Payload::Ack(ack)) =
+            ack_msg.payload
+        else {
+            panic!("expected Ack, got {ack_msg:?}");
+        };
+        assert!(ack.accepted);
+        let ack_cfg = ack.config.expect("server config in ack");
+        assert_eq!(
+            ack_cfg.cas_endpoint,
+            format!("http://127.0.0.1:{}", addrs.grpc.port())
+        );
+
+        let payload = vec![b'x'; 256];
+        let payload_hash = {
+            use sha2::Digest as _;
+            format!("{:x}", sha2::Sha256::digest(&payload))
+        };
+        let mut cas_client = rbe_proto::build::bazel::remote::execution::v2::content_addressable_storage_client::ContentAddressableStorageClient::connect(grpc_url)
+            .await
+            .unwrap();
+        let batch_resp = cas_client
+            .batch_update_blobs(
+                rbe_proto::build::bazel::remote::execution::v2::BatchUpdateBlobsRequest {
+                    instance_name: String::new(),
+                    requests: vec![
+                        rbe_proto::build::bazel::remote::execution::v2::batch_update_blobs_request::Request {
+                            digest: Some(rbe_proto::build::bazel::remote::execution::v2::Digest {
+                                hash: payload_hash,
+                                size_bytes: payload.len() as i64,
+                            }),
+                            data: payload,
+                            compressor: 0,
+                        },
+                    ],
+                    digest_function: 1,
+                },
+            )
+            .await
+            .expect("CAS upload > 64 bytes must ignore FERRIS_MAX_GRPC_MSG_SIZE=64 in local mode")
+            .into_inner();
+        assert_eq!(batch_resp.responses.len(), 1);
+        assert_eq!(
+            batch_resp.responses[0]
+                .status
+                .as_ref()
+                .map(|s| s.code)
+                .unwrap_or(-1),
+            0
+        );
+
+        let _ = stop_tx.send(());
+        drop(tx);
         handle.await.unwrap().unwrap();
     }
 }

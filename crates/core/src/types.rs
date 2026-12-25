@@ -71,6 +71,23 @@ pub struct DigestInfo {
 }
 
 impl DigestInfo {
+    /// The SHA-256 digest of the zero-byte blob, which REAPI treats as always
+    /// present in the CAS without requiring an upload.
+    pub const EMPTY: Self = Self {
+        hash: [
+            0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+            0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+            0x78, 0x52, 0xb8, 0x55,
+        ],
+        size: 0,
+    };
+
+    /// Whether this digest is the REAPI empty blob (size 0 and the SHA-256 of
+    /// empty bytes).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::EMPTY
+    }
+
     /// A digest from a 64-character hex SHA-256 (either case) and a size.
     ///
     /// # Errors
@@ -217,6 +234,19 @@ mod tests {
             digest.hash_to_string(),
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
         );
+    }
+
+    #[test]
+    fn empty_digest_matches_empty_bytes_and_rejects_mismatched_hash_or_size() {
+        assert_eq!(DigestInfo::EMPTY, DigestInfo::from_bytes(b""));
+        assert!(DigestInfo::EMPTY.is_empty());
+
+        let wrong_hash_zero_size = DigestInfo::new(&"ab".repeat(32), 0).unwrap();
+        assert!(!wrong_hash_zero_size.is_empty());
+
+        let empty_hash_nonzero_size =
+            DigestInfo::new(&DigestInfo::EMPTY.hash_to_string(), 1).unwrap();
+        assert!(!empty_hash_nonzero_size.is_empty());
     }
 
     #[test]
